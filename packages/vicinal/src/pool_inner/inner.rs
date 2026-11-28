@@ -193,6 +193,9 @@ impl PoolInner {
 ///
 /// The final wait always waits for active participation to end; it does not join policy-owned
 /// threads. Both binding panics and ordinary errors share this cleanup barrier.
+// Worker cleanup cannot finish its participation and queue barriers if binding failure cleanup
+// is removed, leaving the surrounding construction fixture blocked.
+#[cfg_attr(test, mutants::skip)]
 fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.stop_workers();
     runtime.wait_for_binding_workers();
@@ -202,6 +205,9 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 /// Releases builder-owned initialization state before converting the selected primary failure.
 ///
 /// Ref: docs/implementation.md, "Affinity and failure coordination".
+// Returning no error after a retained failure makes failed construction continue into waiters
+// with no result boundary to propagate the retained payload.
+#[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     let failure = runtime.take_failure();
     runtime.release_thread_init();
@@ -229,6 +235,9 @@ fn cleanup_failure(result: ThreadResult<()>, runtime: &PoolRuntime) -> Option<Pa
 }
 
 /// Reports cleanup failures without letting a tracing panic bypass remaining cleanup.
+// This function changes only emitted diagnostics; the dedicated tracing integration target covers
+// the event that the library-only mutation boundary cannot observe.
+#[cfg_attr(test, mutants::skip)]
 fn report_cleanup_failure(failures: &mut PanicFailures) {
     let message = extract_panic_message(failures.latest());
     failures.record_diagnostic(|| {

@@ -224,6 +224,9 @@ impl Scheduler {
     }
 
     /// Prepares a task without a result channel, retaining captures across allocation failure.
+    // Omitting admission strands every fire-and-forget synchronization fixture because no task
+    // can reach the worker that publishes its completion signal.
+    #[cfg_attr(test, mutants::skip)]
     fn spawn_internal_and_forget<F>(&self, task: &mut Option<F>, urgent: bool)
     where
         F: FnOnce() + Send + 'static,

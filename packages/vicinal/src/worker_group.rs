@@ -223,6 +223,9 @@ impl WorkerGroup {
         }
     }
 
+    // Lifecycle events are covered by the process-isolated tracing integration target; omitting
+    // only their emission is not observable through the library-only mutation tests.
+    #[cfg_attr(test, mutants::skip)]
     /// Records the start of a worker while preserving destination-specific trace fields.
     fn trace_worker_started(&self, worker_index: u32) {
         if let Some(group) = self.state.destination {
@@ -245,6 +248,9 @@ impl WorkerGroup {
         }
     }
 
+    // Lifecycle events are covered by the process-isolated tracing integration target; omitting
+    // only their emission is not observable through the library-only mutation tests.
+    #[cfg_attr(test, mutants::skip)]
     /// Records the end of a worker while preserving destination-specific trace fields.
     fn trace_worker_exiting(&self, worker_index: u32) {
         if let Some(group) = self.state.destination {
@@ -646,6 +652,9 @@ impl WorkerGroupState {
         self.tasks_spawned.fetch_add(1, Ordering::Relaxed);
     }
 
+    // A missed initialization wake leaves a readiness waiter blocked until another unrelated
+    // transition, which cannot be detected deterministically without a real-time timeout.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn notify_initialization_failure(&self) {
         let progress = self
             .initialization

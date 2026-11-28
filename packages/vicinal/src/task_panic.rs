@@ -100,6 +100,10 @@ impl TaskPanic {
 }
 
 impl Drop for TaskPanic {
+    // The tracing integration target observes the diagnostic emitted on this path. A no-op here
+    // still drops the payload field, so library-only mutation tests cannot distinguish the
+    // diagnostic path from ordinary field destruction without installing a competing subscriber.
+    #[cfg_attr(test, mutants::skip)]
     fn drop(&mut self) {
         if let Some(payload) = self.payload.take() {
             discard_panic(payload);
@@ -119,6 +123,10 @@ pub(crate) fn extract_panic_message(payload: &Box<dyn Any + Send>) -> String {
 }
 
 /// Drops a captured panic and re-raises a destructor panic after reporting it.
+// The tracing integration target asserts the diagnostic emitted on this path. A no-op still drops
+// the argument, so library-only mutation tests cannot distinguish reporting from ordinary argument
+// destruction without installing a competing subscriber.
+#[cfg_attr(test, mutants::skip)]
 pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
     if let Err(replacement) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         let mut failures = PanicFailures::new(replacement);
@@ -133,6 +141,9 @@ pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
 }
 
 /// Drops task state after a failure and returns any incidental cleanup panic.
+// None would leave a destructor panic without a cleanup failure that the owning boundary must
+// propagate, stranding failure-handling fixtures that wait for that propagation.
+#[cfg_attr(test, mutants::skip)]
 pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
     let payload = catch_unwind(AssertUnwindSafe(|| drop(task))).err()?;
     let message = extract_panic_message(&payload);
@@ -150,6 +161,11 @@ pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::any::Any;
+    use std::panic::panic_any;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -174,5 +190,25 @@ mod tests {
         let message = extract_panic_message(&payload);
 
         assert_eq!(message, "unknown panic payload");
+    }
+
+    #[test]
+    fn diagnostic_callback_runs_and_its_panic_becomes_primary() {
+        let callback_ran = Arc::new(AtomicBool::new(false));
+        let mut failures = PanicFailures::new(Box::new("original"));
+        failures.record_diagnostic({
+            let callback_ran = Arc::clone(&callback_ran);
+            move || callback_ran.store(true, Ordering::Relaxed)
+        });
+        failures.record_diagnostic(|| panic_any("diagnostic"));
+
+        assert!(callback_ran.load(Ordering::Relaxed));
+        let latest = failures.into_latest();
+        assert_eq!(
+            latest
+                .downcast::<&'static str>()
+                .expect("the diagnostic callback supplies a string payload"),
+            Box::new("diagnostic")
+        );
     }
 }

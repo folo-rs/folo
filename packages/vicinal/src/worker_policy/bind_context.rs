@@ -110,6 +110,7 @@ mod tests {
         let pool = Pool::builder().hardware(hardware.clone()).build().unwrap();
         let context = BindContext::new(&hardware, Some(&eager), &pool.inner.groups, "formatting");
 
+        assert_eq!(context.pool_name(), "formatting");
         _ = format!("{context:?}");
     }
 }

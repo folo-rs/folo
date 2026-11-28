@@ -75,6 +75,9 @@ impl PoolRuntime {
         })
     }
 
+    // Pool IDs identify diagnostic events; the dedicated tracing integration target checks their
+    // presence separately from the library-only mutation boundary.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn pool_id(&self) -> u64 {
         self.pool_id
     }
@@ -94,6 +97,8 @@ impl PoolRuntime {
         drop(callback);
     }
 
+    // A false shutdown predicate prevents workers from leaving their terminal-state wait.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn is_shutdown(&self) -> bool {
         // Acquisition observes terminal state published by stop_workers.
         self.shutdown.load(Ordering::Acquire)
@@ -478,6 +483,18 @@ mod tests {
         fn enter(&self, _span: &Id) {}
 
         fn exit(&self, _span: &Id) {}
+    }
+
+    #[test]
+    fn ending_worker_binding_rejects_later_reservations() {
+        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+
+        runtime.begin_worker_binding();
+        assert!(runtime.reserve_binding_worker());
+        runtime.complete_binding_worker();
+        runtime.end_worker_binding();
+
+        assert!(!runtime.reserve_binding_worker());
     }
 
     #[test]

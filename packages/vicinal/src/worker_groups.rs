@@ -361,4 +361,43 @@ mod tests {
         _ = format!("{worker:?}");
         drop(worker);
     }
+
+    #[test]
+    fn registry_reports_and_iterates_its_groups() {
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
+        let pool = Pool::builder().hardware(hardware).build().unwrap();
+        let groups = &pool.inner.groups;
+
+        assert!(groups.is_empty());
+        assert_eq!(groups.len(), 0);
+
+        let group = groups.add();
+        assert!(!groups.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups
+                .iter()
+                .next()
+                .expect("the registry retains its group")
+                .id(),
+            group.id()
+        );
+        assert_eq!(
+            groups
+                .into_iter()
+                .next()
+                .expect("borrowing iteration retains the group")
+                .id(),
+            group.id()
+        );
+        assert_eq!(
+            groups
+                .clone()
+                .into_iter()
+                .next()
+                .expect("owned iteration retains the group")
+                .id(),
+            group.id()
+        );
+    }
 }
