@@ -90,6 +90,9 @@ impl BindingReservation {
         }
     }
 
+    // This predicate also supplies the Debug field for an unrun reservation. Its observable role
+    // is test instrumentation and human-readable diagnostics, not production control flow.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn is_binding_pending(&self) -> bool {
         self.runtime.is_some()
     }

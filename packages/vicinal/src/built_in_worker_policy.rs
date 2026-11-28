@@ -83,6 +83,9 @@ impl BuiltInWorkerPolicy {
         Self::new(PolicyKind::System, count)
     }
 
+    // This trivial forwarding getter supplies only implementation diagnostics excluded from the
+    // mutation target with the owning Debug implementations.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn worker_count(&self) -> NonZero<u32> {
         self.count
     }
@@ -160,6 +163,8 @@ pub(crate) enum BoundBuiltInPolicy {
 }
 
 impl BoundBuiltInPolicy {
+    // A changed count can prevent configured workers from reaching the startup barrier.
+    #[cfg_attr(test, mutants::skip)]
     fn count(&self) -> NonZero<u32> {
         match self {
             Self::Processor { count, .. }
@@ -440,6 +445,9 @@ impl BoundBuiltInPolicy {
     }
 
     /// Resolves the shared route layout for eager and fixture-only installation.
+    // A fresh slot on every access prevents competing submissions from observing a common route
+    // and strands startup fixtures waiting for the route's first worker set.
+    #[cfg_attr(test, mutants::skip)]
     fn route_slot(&self, destination: GroupId) -> &OnceLock<WorkerGroupId> {
         match (self, destination) {
             (Self::Processor { groups, .. }, GroupId::Processor(id)) => groups

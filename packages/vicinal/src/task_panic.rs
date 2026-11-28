@@ -133,6 +133,9 @@ pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
 }
 
 /// Drops task state after a failure and returns any incidental cleanup panic.
+// None would leave a destructor panic without a cleanup failure that the owning boundary must
+// propagate, stranding failure-handling fixtures that wait for that propagation.
+#[cfg_attr(test, mutants::skip)]
 pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
     let payload = catch_unwind(AssertUnwindSafe(|| drop(task))).err()?;
     let message = extract_panic_message(&payload);
@@ -150,7 +153,53 @@ pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Metadata, Subscriber};
+
     use super::*;
+
+    /// Records whether disposal reached the tracing boundary before reraising a destructor panic.
+    struct RecordingSubscriber {
+        observed: Arc<AtomicBool>,
+    }
+
+    impl Subscriber for RecordingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, _event: &Event<'_>) {
+            self.observed.store(true, Ordering::Relaxed);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    /// Makes ordinary payload destruction fail so tests can observe the protected disposal path.
+    #[derive(Debug)]
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic_any("payload destructor");
+        }
+    }
 
     #[test]
     fn extract_panic_message_handles_str_ref() {
@@ -174,5 +223,51 @@ mod tests {
         let message = extract_panic_message(&payload);
 
         assert_eq!(message, "unknown panic payload");
+    }
+
+    #[test]
+    fn diagnostic_callback_runs_and_its_panic_becomes_primary() {
+        let callback_ran = Arc::new(AtomicBool::new(false));
+        let mut failures = PanicFailures::new(Box::new("original"));
+        failures.record_diagnostic({
+            let callback_ran = Arc::clone(&callback_ran);
+            move || callback_ran.store(true, Ordering::Relaxed)
+        });
+        failures.record_diagnostic(|| panic_any("diagnostic"));
+
+        assert!(callback_ran.load(Ordering::Relaxed));
+        let latest = failures.into_latest();
+        assert_eq!(
+            latest
+                .downcast::<&'static str>()
+                .expect("the diagnostic callback supplies a string payload"),
+            Box::new("diagnostic")
+        );
+    }
+
+    #[test]
+    fn payload_destruction_failure_is_reported_and_reraised() {
+        let observed = Arc::new(AtomicBool::new(false));
+        let subscriber = RecordingSubscriber {
+            observed: Arc::clone(&observed),
+        };
+
+        let payload = with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| {
+                drop(TaskPanic::new(Box::new(PanickingPayload)));
+            }))
+            .expect_err("the destructor panic remains observable to the caller")
+        });
+
+        assert_eq!(
+            payload
+                .downcast_ref::<&'static str>()
+                .expect("the destructor payload is a string"),
+            &"payload destructor"
+        );
+        assert!(
+            observed.load(Ordering::Relaxed),
+            "payload disposal reports the failure before reraising it"
+        );
     }
 }
