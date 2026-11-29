@@ -118,7 +118,7 @@ impl PoolRuntime {
         let mut groups = self.groups.lock().expect(NEVER_POISONED);
         if self.is_poisoned() {
             drop(groups);
-            panic!("worker groups cannot be added after pool failure");
+            panic!("cannot add a worker group to a poisoned pool");
         }
 
         groups.push(RegisteredGroup {
@@ -184,7 +184,7 @@ impl PoolRuntime {
         self.workers.lock().expect(NEVER_POISONED).binding = false;
     }
 
-    /// Waits until policy-binding workers initialize or the pool fails.
+    /// Waits for binding-time worker reservations to resolve unless the pool is poisoned.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn wait_for_binding_workers(&self) {
         let mut workers = self.workers.lock().expect(NEVER_POISONED);

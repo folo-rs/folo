@@ -439,7 +439,7 @@ impl WorkerGroup {
             }
             if self.runtime.is_poisoned() {
                 drop(progress);
-                panic!("worker pool failed before readiness");
+                panic!("worker pool was poisoned before the workers were ready");
             }
             if self.runtime.is_shutdown() {
                 return;

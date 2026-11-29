@@ -56,8 +56,7 @@ impl WorkerGroups {
     ///
     /// # Panics
     ///
-    /// Panics after the pool has permanently failed. A cleanly shut-down registry can
-    /// still be used by a policy to construct and immediately abandon a submission.
+    /// Panics if the pool is poisoned. Clean shutdown alone does not prevent group creation.
     #[must_use]
     #[inline]
     pub fn add(&self) -> WorkerGroup {
@@ -71,7 +70,7 @@ impl WorkerGroups {
     ///
     /// # Panics
     ///
-    /// Panics if the pool has permanently failed.
+    /// Panics if the pool is poisoned.
     #[must_use]
     #[inline]
     pub fn add_labeled(&self, label: impl Into<Arc<str>>) -> WorkerGroup {
