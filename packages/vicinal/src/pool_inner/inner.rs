@@ -15,7 +15,9 @@ use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
 
-use crate::worker_policy::{BindContext, BoundPolicy, WorkerGroups, WorkerPolicyBinding};
+use crate::worker_policy::{
+    BindContext, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicyBinding,
+};
 use crate::{BuildError, PanicFailures, PoolRuntime, ThreadInit, validate_eager_processors};
 #[cfg(test)]
 use crate::{SubmissionTarget, WorkerEntry};
@@ -31,7 +33,7 @@ pub(crate) struct PoolInner {
     #[cfg(test)]
     // Test fixtures own these OS-thread handles independently of pool participation.
     pub(crate) worker_handles: Mutex<Vec<JoinHandle<()>>>,
-    pub(crate) policy: Box<dyn BoundPolicy>,
+    policy: Option<Box<dyn BoundPolicy>>,
     // Identifies the bound policy in diagnostics without invoking its formatter.
     policy_type: &'static str,
     pub(crate) runtime: Arc<PoolRuntime>,
@@ -108,7 +110,7 @@ impl PoolInner {
             hardware: hardware.clone(),
             #[cfg(test)]
             worker_handles: Mutex::new(Vec::new()),
-            policy,
+            policy: Some(policy),
             policy_type,
             runtime,
         })
@@ -158,6 +160,14 @@ impl PoolInner {
         panic!("worker pool is poisoned");
     }
 
+    /// Selects a route through the immutable bound policy without exposing its ownership slot.
+    pub(crate) fn select_group(&self) -> WorkerGroupId {
+        self.policy
+            .as_deref()
+            .expect("the bound policy remains owned until the last pool handle is destroyed")
+            .select_group(&self.groups)
+    }
+
     /// Publishes shutdown, contains queue cleanup and waits for all participating workers.
     ///
     /// This owns pool destruction cleanup; policy-owned operating-system threads may perform
@@ -178,6 +188,18 @@ impl PoolInner {
                 self.runtime.fail(PanicFailures::new(payload));
             }
         });
+        self.runtime.release_thread_init();
+    }
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        if let Some(policy) = self.policy.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy)))
+        {
+            self.runtime.fail(PanicFailures::new(payload));
+        }
+        self.runtime.release_thread_init();
     }
 }
 

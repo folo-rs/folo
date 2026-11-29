@@ -91,7 +91,7 @@ impl PoolRuntime {
         self.thread_init.lock().expect(NEVER_POISONED).clone()
     }
 
-    /// Releases the initializer on the failed builder after participating workers have left.
+    /// Releases the initializer after participating workers have left its owning lifecycle.
     pub(crate) fn release_thread_init(&self) {
         let callback = self.thread_init.lock().expect(NEVER_POISONED).take();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(callback))) {
@@ -260,7 +260,7 @@ impl PoolRuntime {
     ///
     /// Ref: docs/implementation.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
-        let (message, secondary) = {
+        let (message, secondary, retained_secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             match &mut *failure {
                 FailureState::Vacant => {
@@ -269,21 +269,33 @@ impl PoolRuntime {
                     // Publication and permanent admission rejection become one decision for
                     // submissions and reentrant cleanup. Tracing runs only after this release.
                     self.poisoned.store(true, Ordering::Release);
-                    (Some(message), None)
+                    (Some(message), None, None)
                 }
                 FailureState::Retained(retained) => {
+                    let message = extract_panic_message(failures.primary());
                     retained.append(failures);
-                    (None, None)
+                    (None, None, Some(message))
                 }
                 FailureState::Unavailable => {
                     drop(failure);
-                    (None, Some(failures))
+                    (None, Some(failures), None)
                 }
             }
         };
 
         if let Some(secondary) = secondary {
             self.report_secondary_failure(secondary);
+            return;
+        }
+
+        if let Some(message) = retained_secondary
+            && let Some(diagnostic) = self.record_secondary_diagnostic(&message)
+        {
+            let mut failure = self.failure.lock().expect(NEVER_POISONED);
+            match &mut *failure {
+                FailureState::Retained(retained) => retained.append(diagnostic),
+                _ => drop(diagnostic),
+            }
             return;
         }
 
@@ -386,6 +398,20 @@ impl PoolRuntime {
                 "secondary worker pool infrastructure failure"
             );
         });
+    }
+
+    /// Emits a secondary diagnostic while its primary payload remains in the retained failure.
+    fn record_secondary_diagnostic(&self, message: &str) -> Option<PanicFailures> {
+        catch_unwind(AssertUnwindSafe(|| {
+            error!(
+                target: POOL_LOG_TARGET,
+                pool_id = self.pool_id,
+                message,
+                "secondary worker pool infrastructure failure"
+            );
+        }))
+        .err()
+        .map(PanicFailures::new)
     }
 
     /// Drains every registered queue outside the registry lock after terminal publication.

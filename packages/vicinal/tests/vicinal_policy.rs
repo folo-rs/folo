@@ -140,6 +140,54 @@ impl WorkerPolicy for UpdateFailurePolicy {
     }
 }
 
+/// Starts a worker lazily and blocks its first policy update before allowing it to fail.
+#[derive(Debug)]
+struct GatedSetupPolicy {
+    group: Arc<OnceLock<WorkerGroup>>,
+    entered: Sender<()>,
+    release: Arc<Mutex<Receiver<()>>>,
+}
+
+impl WorkerPolicy for GatedSetupPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add_labeled("gated-setup");
+        self.group.set(group.clone()).unwrap();
+        Ok(BoundGatedSetupPolicy {
+            group,
+            started: OnceLock::new(),
+            entered: self.entered,
+            release: self.release,
+        })
+    }
+}
+
+/// Routes work before waiting for the policy-owned lazy worker to finish setup.
+#[derive(Debug)]
+struct BoundGatedSetupPolicy {
+    group: WorkerGroup,
+    started: OnceLock<()>,
+    entered: Sender<()>,
+    release: Arc<Mutex<Receiver<()>>>,
+}
+
+impl BoundPolicy for BoundGatedSetupPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        self.started.get_or_init(|| {
+            let worker = self.group.add_worker().on_update({
+                let entered = self.entered.clone();
+                let release = Arc::clone(&self.release);
+                move || {
+                    entered.send(()).unwrap();
+                    release.lock().unwrap().recv().unwrap();
+                    panic!("injected worker setup failure");
+                }
+            });
+            _ = spawn(move || worker.run());
+        });
+        self.group.id()
+    }
+}
+
 impl BoundPolicy for BoundUpdatingPolicy {
     fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
         self.group
@@ -316,13 +364,21 @@ fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
 
             let payload = catch_unwind(AssertUnwindSafe(|| match variant {
                 0 => {
-                    _ = scheduler.spawn(move || drop(RejectedCapture));
+                    let capture = RejectedCapture;
+                    _ = scheduler.spawn(move || drop(capture));
                 }
                 1 => {
-                    _ = scheduler.spawn_urgent(move || drop(RejectedCapture));
+                    let capture = RejectedCapture;
+                    _ = scheduler.spawn_urgent(move || drop(capture));
                 }
-                2 => scheduler.spawn_and_forget(move || drop(RejectedCapture)),
-                3 => scheduler.spawn_urgent_and_forget(move || drop(RejectedCapture)),
+                2 => {
+                    let capture = RejectedCapture;
+                    scheduler.spawn_and_forget(move || drop(capture));
+                }
+                3 => {
+                    let capture = RejectedCapture;
+                    scheduler.spawn_urgent_and_forget(move || drop(capture));
+                }
                 _ => unreachable!(),
             }))
             .unwrap_err();
@@ -337,6 +393,50 @@ fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
             assert_panics(|| scheduler.spawn_and_forget(|| ()));
             assert_panics(|| scheduler.spawn_urgent_and_forget(|| ()));
         }
+    });
+}
+
+#[test]
+fn lazy_setup_failure_happens_after_queue_admission() {
+    with_watchdog(|| {
+        let group = Arc::new(OnceLock::new());
+        let (entered, setup_entered) = channel();
+        let (release, setup_release) = channel();
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(GatedSetupPolicy {
+                group: Arc::clone(&group),
+                entered,
+                release: Arc::new(Mutex::new(setup_release)),
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        let task = scheduler.spawn(|| panic!("queued task must not execute"));
+        setup_entered.recv().unwrap();
+        assert_eq!(
+            group.get().unwrap().queue_len(),
+            1,
+            "submission returns only after the task enters the queue"
+        );
+
+        release.send(()).unwrap();
+        let error = block_on(task).unwrap_err();
+        assert!(error.is_cancel());
+        assert!(!error.is_panic());
+
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str)),
+            Some("injected worker setup failure")
+        );
     });
 }
 

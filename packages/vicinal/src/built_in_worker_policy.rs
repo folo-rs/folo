@@ -370,24 +370,25 @@ impl BoundBuiltInPolicy {
         if member.load(Ordering::Acquire) {
             return;
         }
+
+        let existing = current.iter().map(Processor::id).collect::<BTreeSet<_>>();
         *current = self
             .hardware
             .all_processors()
             .to_builder()
             .filter(|processor| {
                 target.group.contains(processor)
-                    && (processor.id() == target.processor
-                        || membership(members, processor.id()).load(Ordering::Acquire))
+                    && (processor.id() == target.processor || existing.contains(&processor.id()))
             })
             .take_all()
             .expect("the filter includes the policy's sampled processor");
-        drop(current);
 
-        // Worker callbacks acquire this update revision before reading the new mask. Publish it
-        // before the member becomes visible on established submission paths, so another submitter
-        // cannot enqueue work that reaches workers with an older affinity cursor.
+        // Keep the snapshot, update revision and membership bit in one serialized publication.
+        // A competing submitter either observes the member as ready or rebuilds from this
+        // snapshot after acquiring the write lock, so it cannot erase an earlier processor.
         route.group.enqueue_update();
         member.store(true, Ordering::Release);
+        drop(current);
     }
 
     fn mark_initial_members(members: &[(ProcessorId, AtomicBool)], affinity: &ProcessorSet) {

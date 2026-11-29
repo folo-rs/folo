@@ -11,6 +11,7 @@ fn formats_lifecycle_and_failure_events() {
     with_watchdog(move || {
         lifecycle::exercise(&capture);
         failures::worker_failure(&capture);
+        failures::owner_destruction(&capture);
     });
 }
 

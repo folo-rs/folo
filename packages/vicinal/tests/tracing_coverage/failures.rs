@@ -2,9 +2,15 @@
 
 use std::sync::mpsc;
 
+use many_cpus::SystemHardware;
+use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use testing::{TracingCapture, assert_panics, assert_panics_with};
+use vicinal::Pool;
 use vicinal::policies::WorkersPerProcessor;
+use vicinal::worker_policy::{
+    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+};
 
 use crate::fixtures::{PanicOnDrop, pool};
 
@@ -46,5 +52,63 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
         entry.contains("task cleanup failed")
             && entry.contains("vicinal::task:")
             && entry.contains("rejected capture canary")
+    }));
+}
+
+/// Verifies that last-owner user-state destruction logs instead of unwinding.
+pub(crate) fn owner_destruction(capture: &TracingCapture) {
+    #[derive(Debug)]
+    struct DroppingPolicy;
+
+    impl WorkerPolicy for DroppingPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for DroppingPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            unreachable!("the destruction fixture has no submissions")
+        }
+    }
+
+    impl Drop for DroppingPolicy {
+        fn drop(&mut self) {
+            panic!("bound policy destruction canary");
+        }
+    }
+
+    struct DroppingInitializer;
+
+    impl Drop for DroppingInitializer {
+        fn drop(&mut self) {
+            panic!("initializer destruction canary");
+        }
+    }
+
+    let first_entry = capture.snapshot().len();
+    let initializer = DroppingInitializer;
+    let pool = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(DroppingPolicy)
+        .thread_init(move || {
+            _ = &initializer;
+        })
+        .build()
+        .unwrap();
+
+    drop(pool);
+
+    let snapshot = capture.snapshot();
+    let entries = snapshot.get(first_entry..).unwrap();
+    assert!(entries.iter().any(|entry| {
+        entry.contains("infrastructure failed") && entry.contains("initializer destruction canary")
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.contains("secondary worker pool infrastructure failure")
+            && entry.contains("bound policy destruction canary")
     }));
 }

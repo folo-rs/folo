@@ -199,7 +199,7 @@ impl Scheduler {
         }
 
         let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-        let group = self.inner.policy.select_group(&self.inner.groups);
+        let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
 
@@ -248,7 +248,7 @@ impl Scheduler {
         }
 
         let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-        let group = self.inner.policy.select_group(&self.inner.groups);
+        let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
 
         let wrapped = wrap_task_and_forget(
@@ -488,7 +488,7 @@ mod tests {
             for joined in [false, true] {
                 let pool = fake_pool();
                 let scheduler = pool.scheduler();
-                let group = pool.inner.policy.select_group(&pool.inner.groups);
+                let group = pool.inner.select_group();
                 let state = pool.inner.groups.resolve(group);
 
                 assert_panics(|| {
@@ -518,7 +518,7 @@ mod tests {
         with_watchdog(|| {
             let pool = fake_pool();
             let scheduler = pool.scheduler();
-            let group = pool.inner.policy.select_group(&pool.inner.groups);
+            let group = pool.inner.select_group();
             let state = pool.inner.groups.resolve(group);
 
             assert_panics(|| {

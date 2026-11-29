@@ -354,8 +354,9 @@ pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Error as IoError;
-    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{Sender, channel};
 
     use many_cpus::fake::HardwareBuilder;
     use ohno::ErrorExt;
@@ -371,6 +372,49 @@ mod tests {
 
     /// Detects accidental application callbacks in owner and scheduler diagnostics.
     struct PanickingDebugPolicy;
+
+    /// Identifies the initializer payload released by the final pool owner.
+    struct InitializerDropFailure;
+
+    /// Identifies a secondary panic from destruction of the bound policy.
+    struct PolicyDropFailure;
+
+    /// Reports a real panic from dropping the callback captured by `thread_init`.
+    struct PanickingInitializer {
+        dropped: Sender<()>,
+    }
+
+    impl Drop for PanickingInitializer {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any(InitializerDropFailure);
+        }
+    }
+
+    /// Reports a real panic when the last `PoolInner` owner releases its bound policy.
+    #[derive(Debug)]
+    struct PanickingOwnedPolicy {
+        dropped: Sender<()>,
+    }
+
+    impl WorkerPolicy for PanickingOwnedPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for PanickingOwnedPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            unreachable!("the destruction fixture never submits work")
+        }
+    }
+
+    impl Drop for PanickingOwnedPolicy {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any(PolicyDropFailure);
+        }
+    }
 
     impl fmt::Debug for PanickingDebugPolicy {
         fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -442,5 +486,34 @@ mod tests {
             .unwrap();
         assert!(default.inner.runtime.pool_name().starts_with("vicinal-"));
         assert_eq!(named.inner.runtime.pool_name(), "named");
+    }
+
+    #[test]
+    fn last_owner_contains_policy_and_initializer_destruction() {
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
+        let (initializer_dropped, initializer_drop) = channel();
+        let (policy_dropped, policy_drop) = channel();
+        let initializer = PanickingInitializer {
+            dropped: initializer_dropped,
+        };
+        let pool = Pool::builder()
+            .hardware(hardware)
+            .worker_policy(PanickingOwnedPolicy {
+                dropped: policy_dropped,
+            })
+            .thread_init(move || {
+                _ = &initializer;
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap();
+        initializer_drop.recv().unwrap();
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert!(payload.is::<InitializerDropFailure>());
+
+        catch_unwind(AssertUnwindSafe(|| drop(scheduler))).unwrap();
+        policy_drop.recv().unwrap();
     }
 }

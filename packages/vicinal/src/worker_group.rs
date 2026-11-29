@@ -219,7 +219,7 @@ impl WorkerGroup {
                 &self.state,
                 worker_index,
                 applied_revision,
-                update,
+                &mut update,
             );
 
             self.trace_worker_exiting(worker_index);
@@ -233,6 +233,11 @@ impl WorkerGroup {
             if let Some(before_exit) = self.state.before_failure_exit.get() {
                 before_exit();
             }
+        }
+        if let Some(update) = update.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(update)))
+        {
+            self.runtime.fail(PanicFailures::new(payload));
         }
     }
 

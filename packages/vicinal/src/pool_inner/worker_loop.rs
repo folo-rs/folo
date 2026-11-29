@@ -18,7 +18,7 @@ pub(crate) fn worker_loop_with(
     state: &WorkerGroupState,
     worker_index: u32,
     mut revision: usize,
-    mut update: Option<Box<dyn FnMut() + Send>>,
+    update: &mut Option<Box<dyn FnMut() + Send>>,
 ) {
     let core = WorkerCore::new(
         &state.urgent_queue,
@@ -30,7 +30,7 @@ pub(crate) fn worker_loop_with(
             break;
         }
 
-        refresh_update(state, &mut revision, &mut update);
+        refresh_update(state, &mut revision, update);
 
         let outcome = core.run_one_iteration_with(
             || {
@@ -38,7 +38,7 @@ pub(crate) fn worker_loop_with(
                     return false;
                 }
 
-                refresh_update(state, &mut revision, &mut update);
+                refresh_update(state, &mut revision, update);
 
                 !runtime.is_shutdown()
             },
@@ -94,13 +94,91 @@ pub(crate) fn refresh_update(
     revision: &mut usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) {
-    let latest = state.update_revision.load(Ordering::Acquire);
-    if latest == *revision {
-        return;
+    loop {
+        let latest = state.update_revision.load(Ordering::Acquire);
+        if latest == *revision {
+            return;
+        }
+
+        if let Some(update) = update.as_deref_mut() {
+            update();
+        }
+        *revision = latest;
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{ErasedTaskHandle, VicinalTask, init_task};
+
+    /// Observes whether the final pending update ran before this dequeued task started.
+    struct ObserveUpdate {
+        applied: Arc<AtomicUsize>,
+        observed: Arc<AtomicUsize>,
     }
 
-    if let Some(update) = update.as_deref_mut() {
-        update();
+    impl VicinalTask for ObserveUpdate {
+        fn call(self: Pin<&mut Self>) {
+            self.observed
+                .store(self.applied.load(Ordering::Acquire), Ordering::Release);
+        }
     }
-    *revision = latest;
+
+    #[test]
+    fn update_published_during_post_dequeue_callback_precedes_task() {
+        let state = Arc::new(WorkerGroupState::new(Arc::from("updates")));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        let task: ErasedTaskHandle = init_task(
+            slot,
+            ObserveUpdate {
+                applied: Arc::clone(&applied),
+                observed: Arc::clone(&observed),
+            },
+        );
+        state.regular_queue.lock().unwrap().push_back(task);
+        state.update_revision.store(1, Ordering::Release);
+
+        let mut revision = 0;
+        let mut calls = 0_u8;
+        let mut update: Option<Box<dyn FnMut() + Send>> = Some(Box::new({
+            let state = Arc::clone(&state);
+            let applied = Arc::clone(&applied);
+            move || {
+                calls = calls
+                    .checked_add(1)
+                    .expect("the test publishes only one nested update");
+                if calls == 1 {
+                    state.update_revision.fetch_add(1, Ordering::Release);
+                }
+                applied.store(calls.into(), Ordering::Release);
+            }
+        }));
+        let core = WorkerCore::new(
+            &state.urgent_queue,
+            &state.regular_queue,
+            &state.shutdown_flag,
+        );
+
+        let outcome = core
+            .run_one_iteration_with(
+                || {
+                    refresh_update(&state, &mut revision, &mut update);
+                    true
+                },
+                |_| panic!("the test task has no infrastructure failure"),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, IterationResult::ExecutedRegular);
+        assert_eq!(revision, 2);
+        assert_eq!(observed.load(Ordering::Acquire), 2);
+    }
 }

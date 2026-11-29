@@ -1,11 +1,17 @@
 //! Panic payload ownership and bounded disposal during task and pool cleanup.
 
 use std::any::Any;
+use std::collections::VecDeque;
+use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use tracing::error;
 
 use crate::TASK_LOG_TARGET;
+
+// Ordinary payload chains require at most a few attempts. This finite budget prevents a
+// deliberately recursive destructor from turning terminal cleanup into an unbounded panic loop.
+const PANIC_DISPOSAL_ATTEMPTS: usize = 8;
 
 /// Retains the first infrastructure panic through terminal cleanup and reporting.
 ///
@@ -150,18 +156,34 @@ pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
 
 /// Drops an infrastructure payload without allowing secondary destruction to escape the owner.
 pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
-    if let Err(replacement) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        let replacement_message = extract_panic_message(&replacement);
-        let diagnostic = catch_unwind(AssertUnwindSafe(|| {
+    let mut pending = VecDeque::from([payload]);
+
+    for _ in 0..PANIC_DISPOSAL_ATTEMPTS {
+        let Some(payload) = pending.pop_front() else {
+            return;
+        };
+        let replacement = catch_unwind(AssertUnwindSafe(|| drop(payload))).err();
+        let Some(replacement) = replacement else {
+            continue;
+        };
+
+        let message = extract_panic_message(&replacement);
+        pending.push_back(replacement);
+        if let Err(diagnostic) = catch_unwind(AssertUnwindSafe(|| {
             error!(
                 target: TASK_LOG_TARGET,
-                message = replacement_message,
+                message,
                 "panic payload destruction failed"
             );
-        }));
-        for failure in [Some(replacement), diagnostic.err()].into_iter().flatten() {
-            _ = catch_unwind(AssertUnwindSafe(|| drop(failure)));
+        })) {
+            pending.push_back(diagnostic);
         }
+    }
+
+    for payload in pending {
+        // The payload crossed the exceptional-disposal budget. Forgetting this terminal
+        // remainder prevents another destructor from escaping or recursively extending cleanup.
+        forget(payload);
     }
 }
 
@@ -235,5 +257,29 @@ mod tests {
                 .expect("the original failure remains the primary payload"),
             Box::new("original")
         );
+    }
+
+    #[test]
+    fn recursive_payload_disposal_is_bounded() {
+        /// Produces another panicking payload until its finite depth reaches zero.
+        struct RecursivePayload(usize);
+
+        impl Drop for RecursivePayload {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    panic_any(Box::new(Self(
+                        self.0
+                            .checked_sub(1)
+                            .expect("a nonzero depth always supports one decrement"),
+                    )));
+                }
+            }
+        }
+
+        discard_panic_safely(Box::new(RecursivePayload(
+            PANIC_DISPOSAL_ATTEMPTS
+                .checked_add(4)
+                .expect("the bounded test depth fits in process memory"),
+        )));
     }
 }

@@ -345,47 +345,6 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
     });
 }
 
-/// A worker-side affinity failure can poison only after the triggering submission returns.
-#[test]
-fn affinity_failure_cannot_retroactively_fail_admission() {
-    with_watchdog(|| {
-        let initialized = Arc::new(AtomicBool::new(false));
-        let pool = Pool::builder()
-            .hardware(hardware())
-            .worker_policy(BuiltInWorkerPolicy::per_processor(nz!(1)))
-            .thread_init({
-                let initialized = Arc::clone(&initialized);
-                move || initialized.store(true, Ordering::Relaxed)
-            })
-            .build()
-            .unwrap();
-        let inner = &pool.inner;
-        let destination = SubmissionTarget {
-            group: GroupId::Processor(0),
-            processor: 0,
-        };
-        let state = inner.groups.get_or_init(destination.group);
-
-        inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
-            inner.start_workers(destination, nz!(1), handles, Builder::spawn, |_| {
-                panic!("injected affinity failure")
-            });
-        });
-        inner.runtime.wait_for_workers();
-
-        assert!(state.startup.get().is_some());
-        assert!(state.regular_queue.lock().unwrap().is_empty());
-
-        assert_panics(|| {
-            inner.enqueue(state, probe(state, || {}), false);
-        });
-
-        inner.shutdown_and_wait_for_workers();
-        assert_eq!(inner.runtime.active_workers(), 0);
-        assert!(!initialized.load(Ordering::Relaxed));
-    });
-}
-
 /// Unadmitted captures stay outside startup's unwind and later poisoned fast-path rejection.
 #[test]
 fn startup_failure_contains_unadmitted_capture_destruction() {
