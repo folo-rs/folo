@@ -44,9 +44,12 @@ use crate::{
 /// The pool becomes permanently poisoned: every subsequent submission panics synchronously,
 /// including through retained schedulers after the pool is dropped.
 ///
-/// A failure detected during submission panics on that call. A worker-side failure may
-/// occur after the triggering submission returns and is propagated when the pool is dropped.
-/// Task panics retain their separate joined/fire-and-forget behavior and do not poison the pool.
+/// The failure site emits an error event immediately. The first submission to observe a poisoned
+/// pool resumes the original panic payload; later submissions panic with a generic message.
+/// This exactly-once claim remains available after the pool owner is dropped. A worker-side
+/// failure can therefore occur after the triggering submission returns without changing that
+/// call's result. Task panics retain their separate joined/fire-and-forget behavior and do not
+/// poison the pool.
 ///
 /// # Example
 ///
@@ -286,7 +289,6 @@ fn allocate_task<T: VicinalTask>(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::mem::forget;
     use std::panic;
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -356,10 +358,9 @@ mod tests {
             .unwrap()
     }
 
-    fn assert_incidental_panic(f: impl FnOnce()) {
+    fn assert_primary_panic(f: impl FnOnce()) {
         let payload = panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_err();
-        assert!(payload.is::<PanickingPayload>());
-        forget(payload);
+        assert!(!payload.is::<PanickingPayload>());
     }
 
     /// Rejected capture cleanup must remain contained even through a retained poisoned scheduler.
@@ -378,7 +379,7 @@ mod tests {
             }
         })));
 
-        assert_incidental_panic(|| submit(&scheduler, capture));
+        assert_primary_panic(|| submit(&scheduler, capture));
 
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
@@ -420,7 +421,7 @@ mod tests {
         let capture = OnDrop(Some(Box::new(|| panic::panic_any(PanickingPayload))));
 
         CLOCK.with_borrow_mut(|_| {
-            assert_incidental_panic(|| {
+            assert_primary_panic(|| {
                 _ = scheduler.spawn(move || drop(capture));
             });
         });
@@ -446,7 +447,7 @@ mod tests {
         let capture = OnDrop(Some(Box::new(|| panic::panic_any(PanickingPayload))));
 
         CLOCK.with_borrow_mut(|_| {
-            assert_incidental_panic(|| {
+            assert_primary_panic(|| {
                 _ = scheduler.spawn(move || drop(capture));
             });
         });
@@ -496,7 +497,7 @@ mod tests {
                 });
 
                 let capture = OnDrop(Some(Box::new(|| panic::panic_any(PanickingPayload))));
-                assert_incidental_panic(|| {
+                assert_primary_panic(|| {
                     if joined {
                         _ = scheduler.spawn(move || drop(capture));
                     } else {

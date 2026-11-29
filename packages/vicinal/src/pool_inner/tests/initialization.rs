@@ -255,7 +255,7 @@ fn initialization_panic_stops_the_pool() {
         assert!(!executed.load(Ordering::Relaxed));
         assert!(pool.inner.runtime.is_poisoned());
 
-        assert_panics(|| drop(pool));
+        drop(pool);
         assert_panics(|| scheduler.spawn(|| {}));
         assert_panics(|| scheduler.spawn_urgent(|| {}));
         assert_panics(|| scheduler.spawn_and_forget(|| {}));

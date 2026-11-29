@@ -45,8 +45,10 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool; all further
-/// submissions then panic synchronously, even after the pool is dropped.
+/// An infrastructure failure stops and permanently poisons the entire pool. The first later
+/// [`Scheduler::spawn`][crate::Scheduler] call resumes the original panic payload; subsequent
+/// submissions use a generic poisoned-pool panic. This claim remains available after the pool
+/// owner is dropped. Pool destruction reports cleanup failures but never propagates their panics.
 ///
 /// To ensure all tasks complete, await their join handles before dropping the pool.
 ///
@@ -110,7 +112,16 @@ impl Default for Pool {
 impl Drop for Pool {
     #[cfg_attr(test, mutants::skip)] // Removing shutdown strands sleeping workers.
     fn drop(&mut self) {
-        self.inner.shutdown_and_wait_for_workers();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.inner.shutdown_and_wait_for_workers();
+        })) {
+            self.inner.runtime.fail(crate::PanicFailures::new(payload));
+            // The production shutdown path contains user cleanup panics. This second pass only
+            // guards internal cleanup invariants from unwinding out of the owner's destructor.
+            _ = catch_unwind(AssertUnwindSafe(|| {
+                self.inner.shutdown_and_wait_for_workers();
+            }));
+        }
     }
 }
 

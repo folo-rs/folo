@@ -5,8 +5,10 @@
 
 use std::error::Error;
 use std::io::Error as IoError;
-use std::sync::OnceLock;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::spawn;
 
 use futures::executor::block_on;
@@ -14,10 +16,10 @@ use many_cpus::SystemHardware;
 use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use ohno::ErrorExt;
-use testing::with_watchdog;
+use testing::{assert_panics, with_watchdog};
 use vicinal::Pool;
 use vicinal::worker_policy::{
-    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+    BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
 
 testing::init_tracing!();
@@ -44,6 +46,103 @@ impl BoundPolicy for LazySingleGroupPolicy {
             });
             group.id()
         })
+    }
+}
+
+/// Publishes a policy-owned value through the public worker update callback.
+#[derive(Debug)]
+struct UpdatingPolicy {
+    group: Arc<OnceLock<WorkerGroup>>,
+    desired: Arc<AtomicUsize>,
+    applied: Arc<AtomicUsize>,
+    invocations: Arc<AtomicUsize>,
+    entered: Sender<()>,
+    release: Arc<Mutex<Receiver<()>>>,
+    refreshed: Sender<()>,
+}
+
+impl WorkerPolicy for UpdatingPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add_labeled("updating");
+        self.group
+            .set(group.clone())
+            .unwrap_or_else(|_| panic!("the test policy binds its group once"));
+        let worker = group.add_worker().on_update({
+            let desired = Arc::clone(&self.desired);
+            let applied = Arc::clone(&self.applied);
+            let invocations = Arc::clone(&self.invocations);
+            let entered = self.entered;
+            let release = Arc::clone(&self.release);
+            let refreshed = self.refreshed;
+            let mut invocation = 0_u8;
+            move || {
+                invocations.fetch_add(1, Ordering::Release);
+                if invocation == 1 {
+                    entered.send(()).unwrap();
+                    release.lock().unwrap().recv().unwrap();
+                }
+                applied.store(desired.load(Ordering::Acquire), Ordering::Release);
+                if invocation == 2 {
+                    refreshed.send(()).unwrap();
+                }
+                invocation = invocation
+                    .checked_add(1)
+                    .expect("the test schedules only a handful of worker updates");
+            }
+        });
+        _ = spawn(move || worker.run());
+        Ok(BoundUpdatingPolicy { group: group.id() })
+    }
+}
+
+/// Routes to the policy's single update-enabled group.
+#[derive(Debug)]
+struct BoundUpdatingPolicy {
+    group: WorkerGroupId,
+}
+
+/// Distinguishes the original worker failure from rejection and secondary cleanup panics.
+struct OriginalInfrastructureFailure;
+
+/// Makes its rejected task capture fail while a scheduler claims a retained pool failure.
+struct RejectedCapture;
+
+impl Drop for RejectedCapture {
+    fn drop(&mut self) {
+        panic!("secondary rejection cleanup failed");
+    }
+}
+
+/// Allows a test to poison a worker after construction without creating a private runtime hook.
+#[derive(Debug)]
+struct UpdateFailurePolicy {
+    group: Arc<OnceLock<WorkerGroup>>,
+    trigger: Arc<AtomicBool>,
+    failing: Sender<()>,
+}
+
+impl WorkerPolicy for UpdateFailurePolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add_labeled("failure");
+        self.group.set(group.clone()).unwrap();
+        let worker = group.add_worker().on_update({
+            let trigger = Arc::clone(&self.trigger);
+            let failing = self.failing;
+            move || {
+                if trigger.swap(false, Ordering::AcqRel) {
+                    failing.send(()).unwrap();
+                    panic_any(OriginalInfrastructureFailure);
+                }
+            }
+        });
+        _ = spawn(move || worker.run());
+        Ok(BoundUpdatingPolicy { group: group.id() })
+    }
+}
+
+impl BoundPolicy for BoundUpdatingPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        self.group
     }
 }
 
@@ -136,6 +235,109 @@ fn foreign_eager_hardware_returns_build_error() {
         .build();
 
     _ = result.unwrap_err();
+}
+
+#[test]
+fn worker_updates_run_before_initialization_and_after_coalesced_requests() {
+    with_watchdog(|| {
+        let group = Arc::new(OnceLock::new());
+        let desired = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let (entered, update_entered) = channel();
+        let (release, update_release) = channel();
+        let (refreshed, update_refreshed) = channel();
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(UpdatingPolicy {
+                group: Arc::clone(&group),
+                desired: Arc::clone(&desired),
+                applied: Arc::clone(&applied),
+                invocations: Arc::clone(&invocations),
+                entered,
+                release: Arc::new(Mutex::new(update_release)),
+                refreshed,
+            })
+            .thread_init({
+                let applied = Arc::clone(&applied);
+                let invocations = Arc::clone(&invocations);
+                move || {
+                    assert_eq!(invocations.load(Ordering::Acquire), 1);
+                    assert_eq!(applied.load(Ordering::Acquire), 0);
+                }
+            })
+            .build()
+            .unwrap();
+
+        let scheduler = pool.scheduler();
+        desired.store(1, Ordering::Release);
+        group.get().unwrap().enqueue_update();
+        update_entered.recv().unwrap();
+
+        desired.store(2, Ordering::Release);
+        group.get().unwrap().enqueue_update();
+        release.send(()).unwrap();
+        update_refreshed.recv().unwrap();
+
+        assert_eq!(block_on(scheduler.spawn(|| ())).unwrap(), ());
+        assert_eq!(invocations.load(Ordering::Acquire), 3);
+        assert_eq!(applied.load(Ordering::Acquire), 2);
+    });
+}
+
+#[test]
+fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
+    with_watchdog(|| {
+        for variant in 0..4 {
+            let group = Arc::new(OnceLock::new());
+            let trigger = Arc::new(AtomicBool::new(false));
+            let (failing, failure_started) = channel();
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(UpdateFailurePolicy {
+                    group: Arc::clone(&group),
+                    trigger: Arc::clone(&trigger),
+                    failing,
+                })
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+
+            trigger.store(true, Ordering::Release);
+            group.get().unwrap().enqueue_update();
+            failure_started.recv().unwrap();
+            drop(pool);
+
+            let payload = catch_unwind(AssertUnwindSafe(|| match variant {
+                0 => {
+                    _ = scheduler.spawn(move || drop(RejectedCapture));
+                }
+                1 => {
+                    _ = scheduler.spawn_urgent(move || drop(RejectedCapture));
+                }
+                2 => scheduler.spawn_and_forget(move || drop(RejectedCapture)),
+                3 => scheduler.spawn_urgent_and_forget(move || drop(RejectedCapture)),
+                _ => unreachable!(),
+            }))
+            .unwrap_err();
+            assert!(payload.is::<OriginalInfrastructureFailure>());
+
+            assert_panics(|| {
+                _ = scheduler.spawn(|| ());
+            });
+            assert_panics(|| {
+                _ = scheduler.spawn_urgent(|| ());
+            });
+            assert_panics(|| scheduler.spawn_and_forget(|| ()));
+            assert_panics(|| scheduler.spawn_urgent_and_forget(|| ()));
+        }
+    });
 }
 
 ::testing::set_allocator!();

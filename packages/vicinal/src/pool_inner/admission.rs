@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::mem::take;
 use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(test)]
 use std::ptr::eq as ptr_eq;
 use std::sync::Arc;
@@ -24,23 +24,45 @@ impl PoolInner {
     /// Holds caller-owned state outside fallible preparation and poisoned rejection.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn submit<T, R>(&self, task: T, action: impl FnOnce(&mut Option<T>) -> R) -> R {
+        if self.runtime.is_poisoned() {
+            self.reject_poisoned(task);
+        }
+
         let mut task = Some(task);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            assert!(
-                !self.runtime.is_poisoned(),
-                "submission reached the scheduler after the pool published permanent failure"
-            );
-            action(&mut task)
-        }));
+        let result = catch_unwind(AssertUnwindSafe(|| action(&mut task)));
 
         match result {
             Ok(result) => result,
             Err(payload) => {
-                self.stop_admission();
+                // Inner submission boundaries already claimed a first cause and retained no
+                // caller-owned state. Let that exact payload continue through outer boundaries.
+                if self.runtime.is_poisoned() && task.is_none() {
+                    resume_unwind(payload);
+                }
+
+                let failures = self.runtime.fail_for_submission(payload);
                 let cleanup = task.and_then(discard_task_after_failure);
-                self.poison(payload, cleanup);
+                Self::poison(failures, cleanup);
             }
         }
+    }
+
+    /// Rejects admission after the original failure has already been published.
+    fn reject_poisoned<T>(&self, task: T) -> ! {
+        let mut failures = self.runtime.take_failure();
+        let cleanup = discard_task_after_failure(task);
+        if let Some(retained) = &mut failures {
+            if let Some(cleanup) = cleanup {
+                retained.append(cleanup);
+            }
+        } else {
+            drop(cleanup);
+        }
+
+        if let Some(failures) = failures {
+            failures.resume();
+        }
+        panic!("worker pool is poisoned");
     }
 
     /// Admits a prepared task directly to policy-selected group storage.
@@ -78,9 +100,9 @@ impl PoolInner {
         let admitted = match admitted {
             Ok(admitted) => admitted,
             Err(payload) => {
-                self.stop_admission();
+                let failures = self.runtime.fail_for_submission(payload);
                 let cleanup = task.take().and_then(discard_task_after_failure);
-                self.poison(payload, cleanup);
+                Self::poison(failures, cleanup);
             }
         };
 
@@ -91,6 +113,7 @@ impl PoolInner {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
+                    label = state.label.as_ref(),
                     urgent,
                     "spawned task"
                 );
@@ -99,6 +122,7 @@ impl PoolInner {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
+                    label = state.label.as_ref(),
                     "abandoned task during shutdown"
                 );
             }
@@ -141,12 +165,12 @@ impl PoolInner {
             }
         }
         if let Err(payload) = result {
-            self.stop_admission();
+            let failures = self.runtime.fail_for_submission(payload);
             let cleanup = discard_task_after_failure(
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );
-            self.poison(payload, cleanup);
+            Self::poison(failures, cleanup);
         }
 
         let selected = self.groups.group_id(target.group);

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -335,7 +334,7 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
         assert_eq!(inner.worker_handles.lock().unwrap().len(), 1);
         inner.runtime.wait_for_workers();
         assert_eq!(inner.runtime.active_workers(), 0);
-        assert_eq!(state.startup.get(), Some(&Err(())));
+        assert!(state.startup.get().is_some());
 
         assert_panics(|| {
             inner.enqueue(state, probe(state, || {}), false);
@@ -346,9 +345,9 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
     });
 }
 
-/// A spawned thread is not ready until affinity setup succeeds and acknowledges readiness.
+/// A worker-side affinity failure can poison only after the triggering submission returns.
 #[test]
-fn affinity_failure_is_reported_before_admission() {
+fn affinity_failure_cannot_retroactively_fail_admission() {
     with_watchdog(|| {
         let initialized = Arc::new(AtomicBool::new(false));
         let pool = Pool::builder()
@@ -367,16 +366,15 @@ fn affinity_failure_is_reported_before_admission() {
         };
         let state = inner.groups.get_or_init(destination.group);
 
-        assert_panics(|| {
-            inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
-                inner.start_workers(destination, nz!(1), handles, Builder::spawn, |_| {
-                    panic!("injected affinity failure")
-                });
+        inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
+            inner.start_workers(destination, nz!(1), handles, Builder::spawn, |_| {
+                panic!("injected affinity failure")
             });
         });
+        inner.runtime.wait_for_workers();
 
-        assert_eq!(state.startup.get(), Some(&Err(())));
-        assert_eq!(state.get_tasks_spawned(), 0);
+        assert!(state.startup.get().is_some());
+        assert!(state.regular_queue.lock().unwrap().is_empty());
 
         assert_panics(|| {
             inner.enqueue(state, probe(state, || {}), false);
@@ -410,8 +408,7 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     }))
     .unwrap_err();
 
-    assert!(payload.is::<PanickingPayload>());
-    forget(payload);
+    assert!(payload.is::<StartupFailure>());
     assert!(inner.runtime.is_poisoned());
     assert!(state.task_pool.lock().unwrap().is_empty());
 
@@ -434,8 +431,14 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     }))
     .unwrap_err();
 
-    assert!(payload.is::<PanickingPayload>());
-    forget(payload);
+    assert!(
+        payload
+            .downcast_ref::<String>()
+            .is_some_and(|message| message.contains("worker pool is poisoned"))
+            || payload
+                .downcast_ref::<&str>()
+                .is_some_and(|message| message.contains("worker pool is poisoned"))
+    );
     assert!(dropped.load(Ordering::Relaxed));
     assert!(!executed.load(Ordering::Relaxed));
     assert!(state.task_pool.lock().unwrap().is_empty());

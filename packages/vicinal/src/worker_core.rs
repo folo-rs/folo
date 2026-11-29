@@ -33,7 +33,8 @@ impl<'a> WorkerCore<'a> {
 
     #[cfg(test)]
     pub(crate) fn run_one_iteration(&self) -> IterationResult {
-        self.run_one_iteration_with(|| true, || {}).unwrap()
+        self.run_one_iteration_with(|| true, |_| {})
+            .unwrap_or(IterationResult::Shutdown)
     }
 
     /// Refreshes worker affinity and checks whether execution can start after dequeueing,
@@ -43,8 +44,8 @@ impl<'a> WorkerCore<'a> {
     pub(crate) fn run_one_iteration_with(
         &self,
         before_task: impl FnOnce() -> bool,
-        stop_pool: impl FnOnce(),
-    ) -> Result<IterationResult, PanicFailures> {
+        stop_pool: impl FnMut(PanicFailures),
+    ) -> Result<IterationResult, ()> {
         // We first check with Relaxed to minimize overhead, as this will be called often.
         if self.shutdown_flag.load(Ordering::Relaxed) {
             // Acquire ordering synchronizes with Release in signal_shutdown, ensuring we see
@@ -94,8 +95,8 @@ pub(crate) enum IterationResult {
 fn execute_task(
     mut task: ErasedTaskHandle,
     before_task: impl FnOnce() -> bool,
-    stop_pool: impl FnOnce(),
-) -> Result<bool, PanicFailures> {
+    mut stop_pool: impl FnMut(PanicFailures),
+) -> Result<bool, ()> {
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if before_task() {
             task.as_pin_mut().call();
@@ -106,14 +107,13 @@ fn execute_task(
     })) {
         Ok(executed) => Ok(executed),
         Err(payload) => {
-            // Publish terminal state before a capture destructor can re-enter submission.
-            // Only state publication occurs here; worker entry owns draining and propagation.
-            stop_pool();
-            let mut failures = PanicFailures::new(payload);
+            // Retain the original and stop admission before a dequeued capture destructor can
+            // re-enter submission. The cleanup failure is a separate secondary publication.
+            stop_pool(PanicFailures::new(payload));
             if let Some(cleanup) = discard_task_after_failure(task) {
-                failures.append(cleanup);
+                stop_pool(cleanup);
             }
-            Err(failures)
+            Err(())
         }
     }
 }
@@ -121,7 +121,6 @@ fn execute_task(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::mem::forget;
     use std::pin::Pin;
     use std::sync::atomic::AtomicU32;
 
@@ -205,7 +204,7 @@ mod tests {
                         drop(regular.try_lock().unwrap());
                         false
                     },
-                    || panic!("clean shutdown must not poison the pool"),
+                    |_| panic!("clean shutdown must not poison the pool"),
                 )
                 .unwrap(),
                 IterationResult::Shutdown
@@ -215,9 +214,7 @@ mod tests {
         }
     }
 
-    /// Releases the task before propagating the incidental cleanup panic.
-    ///
-    /// The capture's `PanickingPayload` takes precedence over the preparation panic.
+    /// Retains the preparation panic before the task capture's secondary destruction.
     #[test]
     fn boundary_failure_contains_panicking_capture_and_payload() {
         /// Identifies the injected pinning failure while task cleanup crosses the boundary.
@@ -235,20 +232,19 @@ mod tests {
             ));
             let core = WorkerCore::new(&urgent, &regular, &shutdown);
 
-            let payload = core
-                .run_one_iteration_with(
-                    || {
-                        drop(urgent.try_lock().unwrap());
-                        drop(regular.try_lock().unwrap());
-                        panic::panic_any(AffinityFailure);
-                    },
-                    || {},
-                )
-                .unwrap_err()
-                .into_latest();
+            let mut failures = None;
+            core.run_one_iteration_with(
+                || {
+                    drop(urgent.try_lock().unwrap());
+                    drop(regular.try_lock().unwrap());
+                    panic::panic_any(AffinityFailure);
+                },
+                |failure| PanicFailures::accumulate(&mut failures, failure),
+            )
+            .unwrap_err();
+            let payload = failures.unwrap().into_primary();
 
-            assert!(payload.is::<PanickingPayload>());
-            forget(payload);
+            assert!(payload.is::<AffinityFailure>());
             assert!(queue.lock().unwrap().is_empty());
             assert!(pool.is_empty());
         }
@@ -265,12 +261,20 @@ mod tests {
         );
         let task = alloc_task(&pool, wrapped);
 
-        let payload = CLOCK
-            .with_borrow_mut(|_| execute_task(task, || true, || {}))
-            .unwrap_err()
-            .into_latest();
-        assert!(payload.is::<PanickingPayload>());
-        forget(payload);
+        let mut failures = None;
+        CLOCK
+            .with_borrow_mut(|_| {
+                execute_task(
+                    task,
+                    || true,
+                    |failure| {
+                        PanicFailures::accumulate(&mut failures, failure);
+                    },
+                )
+            })
+            .unwrap_err();
+        let payload = failures.unwrap().into_primary();
+        assert!(!payload.is::<PanickingPayload>());
 
         assert!(pool.is_empty());
     }

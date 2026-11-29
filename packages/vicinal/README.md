@@ -16,6 +16,7 @@ region. A system policy shares a fixed count across all submitting processors, r
 of region. The pool coordinates worker participation and the queues shared by schedulers.
 Built-in policies start workers on first use of a destination by default. Opt into eager
 initialization to prepare selected destinations during pool construction.
+Lazy submission does not wait for a started worker to enter the pool or finish initialization.
 
 ## Example
 
@@ -118,6 +119,12 @@ existing workers can drain the backlog. It has no maximum worker count and never
 Policy selection happens before admission, so `queue_len()` reports existing backlog rather
 than reserving capacity for the current task.
 
+Use `WorkerGroups::add_labeled()` when a group needs a diagnostic label. Labels describe a group
+in tracing events but do not route tasks and need not be unique. Configure a worker with
+`Worker::on_update(callback)` to apply policy-owned state on entry and at task boundaries. Change
+the state before calling `WorkerGroup::enqueue_update()`; Vicinal wakes idle workers without
+waiting for them or interrupting a running task.
+
 ## Eager initialization
 
 [`PoolBuilder::eager(processors)`] takes ownership of a nonempty `ProcessorSet` from the pool's
@@ -187,11 +194,13 @@ Await required work before dropping the pool.
 Do not release the last pool owner from one of its worker callbacks; capture a scheduler
 for follow-up submissions and retain the pool owner until required work finishes.
 
-Infrastructure failures, including worker startup and affinity refresh, log the failure
-and stop the entire pool. Queued joined tasks are cancelled recoverably; queued fire-and-forget
-tasks release their captures. Executing tasks may finish.
-The pool remains poisoned and every later submission panics synchronously, including
-after the pool is dropped. Task panics do not poison the pool.
+Infrastructure failures, including worker startup and affinity refresh, log an error at the
+failure site and stop the entire pool. Queued joined tasks are cancelled recoverably; queued
+fire-and-forget tasks release their captures. Executing tasks may finish.
+
+The pool remains poisoned after its owner is dropped. The first later spawn call resumes the
+original panic payload; other spawn calls use a generic poisoned-pool panic. Dropping the pool
+never propagates the original panic or cleanup failures. Task panics do not poison the pool.
 
 ## Platform support
 

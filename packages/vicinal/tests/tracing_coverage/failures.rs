@@ -23,8 +23,12 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
     entered.recv().unwrap();
     drop(result);
     release.send(()).unwrap();
+    drop(pool);
+
     assert_panics_with(
-        || drop(pool),
+        || {
+            _ = scheduler.spawn(|| ());
+        },
         |message| assert!(message.contains("result disposal canary")),
     );
 
@@ -42,9 +46,5 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
         entry.contains("task cleanup failed")
             && entry.contains("vicinal::task:")
             && entry.contains("rejected capture canary")
-    }));
-    assert!(entries.iter().any(|entry| {
-        entry.contains("failure during worker pool cleanup")
-            && entry.contains("result disposal canary")
     }));
 }

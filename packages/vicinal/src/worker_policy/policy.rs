@@ -12,8 +12,9 @@ use crate::worker_policy::{BindContext, BindError, WorkerGroupId, WorkerGroups};
 /// before a pool exists while requiring thread-safe state only from the bound value.
 ///
 /// A policy reserves a worker with
-/// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker], moves the returned
-/// [`Worker`][crate::worker_policy::Worker] into a thread, applies its intended affinity and calls
+/// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker], configures an
+/// optional [`Worker::on_update`][crate::worker_policy::Worker::on_update] callback, moves the
+/// returned [`Worker`][crate::worker_policy::Worker] into a thread and calls
 /// [`Worker::run`][crate::worker_policy::Worker::run]. That method blocks until the worker leaves
 /// the pool.
 /// `Debug` lets callers format configuration values directly. Builder diagnostics report only whether
@@ -39,8 +40,8 @@ use crate::worker_policy::{BindContext, BindError, WorkerGroupId, WorkerGroups};
 ///
 /// impl WorkerPolicy for OneGroupPolicy {
 ///     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-///         let group = context.groups().add();
-///         let worker = group.add_worker();
+///         let group = context.groups().add_labeled("one-group");
+///         let worker = group.add_worker().on_update(|| {});
 ///         _ = Builder::new()
 ///             .spawn(move || worker.run())
 ///             .map_err(BindError::new)?;

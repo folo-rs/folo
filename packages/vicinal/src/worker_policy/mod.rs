@@ -9,7 +9,9 @@
 //! shared queues for its tasks, while [`WorkerGroupId`] is the stable value returned by
 //! [`BoundPolicy::select_group`] on the hot path. Reserving a [`Worker`] is separate from routing:
 //! the policy owns the operating-system thread, must run the reservation in that thread and may
-//! drop an unrun reservation to cancel a binding-time readiness target.
+//! drop an unrun reservation to cancel a binding-time readiness target. A policy can label groups
+//! with [`WorkerGroups::add_labeled`] and attach state refreshes through
+//! [`Worker::on_update`] and [`WorkerGroup::enqueue_update`].
 
 mod bind_context;
 mod bind_error;

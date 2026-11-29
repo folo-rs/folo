@@ -25,7 +25,7 @@ pub(crate) fn exercise(capture: &TracingCapture) {
         capture,
         WorkersPerProcessor::new(nz!(1)),
         "",
-        "Processor",
+        "p0",
         [borrowed, Box::new(String::from("owned panic canary"))],
         &["borrowed panic canary", "owned panic canary"],
     );
@@ -33,7 +33,7 @@ pub(crate) fn exercise(capture: &TracingCapture) {
         capture,
         WorkersPerMemoryRegion::new(nz!(1)),
         "logging\ncanary",
-        "MemoryRegion",
+        "r0",
         [Box::new(42_i32), Box::new(String::from("regional panic"))],
         &[],
     );
@@ -61,7 +61,7 @@ fn exercise_payload_destruction() {
     drop(pool);
 }
 
-/// Checks shared lifecycle events and the expected destination-specific `group` label.
+/// Checks shared lifecycle events and the policy-supplied diagnostic label.
 fn exercise_policy(
     capture: &TracingCapture,
     policy: impl WorkerPolicy,
@@ -102,20 +102,23 @@ fn exercise_policy(
 
     let snapshot = capture.snapshot();
     let entries = snapshot.get(first_entry..).unwrap();
-    let group_field = format!("group={group}");
+    let group_field = format!("label={group:?}");
     let lifecycle_messages = [
         "worker thread started",
         "worker thread exiting",
         "executed task",
     ];
     for message in lifecycle_messages {
-        assert!(entries.iter().any(|entry| {
-            entry.contains(message)
-                && entry.contains("vicinal::pool_inner::inner:")
-                && entry.contains(&group_field)
-                && entry.contains("worker_index=")
-                && entry.contains("pool_id=")
-        }));
+        assert!(
+            entries.iter().any(|entry| {
+                entry.contains(message)
+                    && entry.contains("vicinal::pool_inner::inner:")
+                    && entry.contains(&group_field)
+                    && entry.contains("worker_index=")
+                    && entry.contains("pool_id=")
+            }),
+            "missing {message} lifecycle event in {entries:#?}"
+        );
     }
     for urgent in [false, true] {
         let urgent_field = format!("urgent={urgent}");

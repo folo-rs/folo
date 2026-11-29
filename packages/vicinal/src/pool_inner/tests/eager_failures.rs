@@ -438,7 +438,7 @@ fn eager_rejection_prioritizes_initializer_drop_panic() {
 }
 
 #[test]
-fn worker_failure_prioritizes_bound_policy_drop_panic() {
+fn worker_failure_survives_bound_policy_drop_panic() {
     /// Distinguishes the worker initializer failure from policy cleanup.
     struct InitializationFailure;
 
@@ -451,13 +451,13 @@ fn worker_failure_prioritizes_bound_policy_drop_panic() {
         .worker_policy(PanickingBoundDropPolicy { dropped })
         .thread_init(|| panic_any(InitializationFailure));
 
-    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
+    let error = builder.build().unwrap_err();
     policy_dropped.recv().unwrap();
-    assert!(payload.is::<PolicyDropFailure>());
+    assert!(error.find_source::<BuildPanicked>().is_some());
 }
 
 #[test]
-fn worker_failure_prioritizes_initializer_drop_panic() {
+fn worker_failure_survives_initializer_drop_panic() {
     /// Distinguishes the worker initializer failure from destructor cleanup.
     struct InitializationFailure;
 
@@ -479,10 +479,10 @@ fn worker_failure_prioritizes_initializer_drop_panic() {
             panic_any(InitializationFailure);
         });
 
-    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
+    let error = builder.build().unwrap_err();
     initializer_dropped.recv().unwrap();
     drop(observer);
-    assert!(payload.is::<PolicyDropFailure>());
+    assert!(error.find_source::<BuildPanicked>().is_some());
 }
 
 #[test]

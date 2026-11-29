@@ -178,7 +178,7 @@ fn shutdown_waits_for_failure_publication_to_finish() {
         assert_eq!(shutdown_completion.try_recv(), Err(TryRecvError::Empty));
 
         release_failure.send(()).unwrap();
-        assert!(shutdown.join().unwrap().is_err());
+        shutdown.join().unwrap().unwrap();
         worker.join().unwrap();
         assert_eq!(count_before_run, 0);
         assert_eq!(count_during_initialization, 1);

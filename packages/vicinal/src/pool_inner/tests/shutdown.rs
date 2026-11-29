@@ -1,9 +1,7 @@
 //! Clean shutdown, retained schedulers and resource-release boundaries.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::future::Future;
-use std::mem::forget;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +11,6 @@ use std::thread::spawn;
 
 use futures::FutureExt;
 use futures::executor::block_on;
-use many_cpus::Processor;
 use new_zealand::nz;
 use testing::{assert_panics, with_watchdog};
 
@@ -228,17 +225,17 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
         }
     }));
 
-    assert_panics(|| drop(pool));
+    drop(pool);
 
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
     assert!(state.urgent_queue.lock().unwrap().is_empty());
     assert!(state.regular_queue.lock().unwrap().is_empty());
 }
 
-/// A secondary payload destructor panic takes precedence over the retained failure.
+/// Secondary cleanup panics do not replace the first failure retained for schedulers.
 #[test]
-fn shutdown_prioritizes_secondary_payload_destruction() {
-    /// Marks the earlier retained payload that the next queued cleanup panic supersedes.
+fn shutdown_retains_the_first_cleanup_failure() {
+    /// Marks the first retained cleanup payload.
     struct FirstFailure;
 
     let policy = TestPolicy::new(0);
@@ -250,6 +247,7 @@ fn shutdown_prioritizes_secondary_payload_destruction() {
     let group = policy.group();
     let state = group.state();
     let inner = Arc::clone(&pool.inner);
+    let scheduler = pool.scheduler();
     state.urgent_queue.lock().unwrap().extend([
         probe(state, || panic::panic_any(FirstFailure)),
         probe(state, || panic::panic_any(PanickingPayload)),
@@ -263,16 +261,17 @@ fn shutdown_prioritizes_secondary_payload_destruction() {
         }
     }));
 
-    let payload = panic::catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap_err();
+    drop(pool);
 
-    assert!(payload.is::<PanickingPayload>());
-    forget(payload);
+    let payload = panic::catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert!(payload.is::<FirstFailure>());
+    _ = panic::catch_unwind(AssertUnwindSafe(|| drop(payload)));
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
     assert!(state.task_pool.lock().unwrap().is_empty());
     assert!(inner.runtime.is_poisoned());
 }
 
-/// A superseded runtime payload cannot unwind past shutdown while a worker participates.
+/// Pool destruction waits for workers before a submission claims the retained payload.
 #[test]
 fn shutdown_waits_for_workers_before_disposing_of_retained_failures() {
     /// Releases the running task even if payload disposal incorrectly precedes the wait.
@@ -293,6 +292,7 @@ fn shutdown_waits_for_workers_before_disposing_of_retained_failures() {
             .build()
             .unwrap();
         let inner = Arc::clone(&pool.inner);
+        let scheduler = pool.scheduler();
         let worker = policy.group().add_worker();
         let worker = spawn(move || worker.run());
         let (entered, arrival) = mpsc::channel();
@@ -333,19 +333,21 @@ fn shutdown_waits_for_workers_before_disposing_of_retained_failures() {
             .runtime
             .fail(PanicFailures::new(Box::new("retained primary panic")));
 
-        let shutdown = spawn(move || panic::catch_unwind(AssertUnwindSafe(|| drop(pool))));
+        let shutdown = spawn(move || drop(pool));
         let first = events.recv().unwrap();
         release.send(()).unwrap();
-        let result = shutdown.join().unwrap();
+        shutdown.join().unwrap();
         worker.join().unwrap();
 
         assert_eq!(first, ShutdownEvent::WaitingForWorker);
+        block_on(running).unwrap();
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        let disposal = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))).unwrap_err();
+        assert!(disposal.is::<PayloadDropFailure>());
         assert_eq!(
             events.try_recv().unwrap(),
             ShutdownEvent::DisposingPayload { active_workers: 0 }
         );
-        assert!(result.unwrap_err().is::<PayloadDropFailure>());
-        block_on(running).unwrap();
     });
 }
 
@@ -453,22 +455,11 @@ fn system_post_shutdown_submissions_do_not_expand_or_restart() {
         assert_retained_scheduler(&scheduler);
 
         let state = inner.groups.get_or_init(GroupId::System);
-        assert_eq!(state.affinity_revision.load(Ordering::Acquire), 1);
+        assert_eq!(state.update_revision.load(Ordering::Acquire), 0);
         assert!(state.regular_queue.lock().unwrap().is_empty());
         assert!(state.urgent_queue.lock().unwrap().is_empty());
         assert_eq!(inner.runtime.active_workers(), 0);
-        assert_eq!(
-            state
-                .affinity
-                .read()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(Processor::id)
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([0])
-        );
+        assert_eq!(state.label.as_ref(), "s");
     });
 }
 
@@ -495,9 +486,7 @@ fn post_shutdown_submissions_do_not_expand_or_activate() {
     }
 
     let existing = inner.groups.get_or_init(GroupId::MemoryRegion(2));
-    assert_eq!(existing.affinity_revision.load(Ordering::Acquire), 1);
-    let unused = inner.groups.get_or_init(GroupId::MemoryRegion(5));
-    assert!(unused.startup.get().is_none());
-    assert_eq!(unused.affinity_revision.load(Ordering::Acquire), 0);
+    assert_eq!(existing.update_revision.load(Ordering::Acquire), 0);
+    assert_eq!(inner.groups.len(), 1);
     assert_eq!(inner.runtime.active_workers(), 0);
 }

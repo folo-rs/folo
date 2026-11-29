@@ -1,6 +1,6 @@
 //! Shared pool ownership, policy binding and terminal cleanup.
 
-use std::any::{Any, type_name};
+use std::any::type_name;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
@@ -10,18 +10,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-use std::thread::Result as ThreadResult;
 #[cfg(test)]
 use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
-use tracing::error;
 
 use crate::worker_policy::{BindContext, BoundPolicy, WorkerGroups, WorkerPolicyBinding};
-use crate::{
-    BuildError, PanicFailures, PoolRuntime, ThreadInit, extract_panic_message,
-    validate_eager_processors,
-};
+use crate::{BuildError, PanicFailures, PoolRuntime, ThreadInit, validate_eager_processors};
 #[cfg(test)]
 use crate::{SubmissionTarget, WorkerEntry};
 
@@ -98,7 +93,9 @@ impl PoolInner {
         // an already-poisoned pool.
         if runtime.is_poisoned() {
             runtime.wait_for_workers();
-            drop(policy);
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy))) {
+                runtime.fail(PanicFailures::new(payload));
+            }
             let error = runtime_build_error(&runtime)
                 .expect("poisoned construction retains the selected primary failure");
             return Err(error);
@@ -117,7 +114,7 @@ impl PoolInner {
         })
     }
 
-    #[cfg_attr(test, mutants::skip)]
+    #[cfg(test)]
     pub(crate) fn stop_admission(&self) {
         self.runtime.stop_admission();
     }
@@ -145,18 +142,20 @@ impl PoolInner {
         group.start_workers_with(destination, &Arc::new(affinity), count, handles, spawn, pin);
     }
 
-    /// Terminates admission, drains accepted work and propagates the selected primary failure.
+    /// Propagates the failure claimed by the current submission after terminal cleanup.
     ///
     /// Ref: docs/implementation.md, "Task storage" and "Affinity and failure coordination".
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn poison(&self, failure: Box<dyn Any + Send>, cleanup: Option<PanicFailures>) -> ! {
-        let mut failures = self.runtime.fail_for_submission(failure, cleanup);
-        self.runtime.drain_groups(|result| {
-            if let Some(cleanup) = cleanup_failure(result, &self.runtime) {
+    pub(crate) fn poison(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> ! {
+        if let Some(mut failures) = failures {
+            if let Some(cleanup) = cleanup {
                 failures.append(cleanup);
             }
-        });
-        failures.resume();
+            failures.resume();
+        }
+        drop(cleanup);
+
+        panic!("worker pool is poisoned");
     }
 
     /// Publishes shutdown, contains queue cleanup and waits for all participating workers.
@@ -167,25 +166,18 @@ impl PoolInner {
     pub(crate) fn shutdown_and_wait_for_workers(&self) {
         self.runtime.stop_workers();
 
-        let mut failures = self.runtime.take_failure();
-        if let Some(retained) = &mut failures {
-            report_cleanup_failure(retained);
-        }
         self.runtime.drain_groups(|result| {
-            if let Some(cleanup) = cleanup_failure(result, &self.runtime) {
-                PanicFailures::accumulate(&mut failures, cleanup);
+            if let Err(payload) = result {
+                self.runtime.fail(PanicFailures::new(payload));
             }
         });
         self.runtime.wait_for_workers();
 
-        if let Some(mut retained) = self.runtime.take_failure() {
-            report_cleanup_failure(&mut retained);
-            PanicFailures::accumulate(&mut failures, retained);
-        }
-
-        if let Some(failures) = failures {
-            failures.resume();
-        }
+        self.runtime.drain_groups(|result| {
+            if let Err(payload) = result {
+                self.runtime.fail(PanicFailures::new(payload));
+            }
+        });
     }
 }
 
@@ -211,7 +203,7 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     let failure = runtime.take_failure();
     runtime.release_thread_init();
-    failure.map(|failures| BuildError::from_panic(failures.into_latest()))
+    failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -223,24 +215,4 @@ impl Debug for PoolInner {
             .field("policy_type", &self.policy_type)
             .finish_non_exhaustive()
     }
-}
-
-/// Records each cleanup failure and continues the required terminal-state cleanup.
-fn cleanup_failure(result: ThreadResult<()>, runtime: &PoolRuntime) -> Option<PanicFailures> {
-    let payload = result.err()?;
-    runtime.stop_admission();
-    let mut failures = PanicFailures::new(payload);
-    report_cleanup_failure(&mut failures);
-    Some(failures)
-}
-
-/// Reports cleanup failures without letting a tracing panic bypass remaining cleanup.
-// This function changes only emitted diagnostics; the dedicated tracing integration target covers
-// the event that the library-only mutation boundary cannot observe.
-#[cfg_attr(test, mutants::skip)]
-fn report_cleanup_failure(failures: &mut PanicFailures) {
-    let message = extract_panic_message(failures.latest());
-    failures.record_diagnostic(|| {
-        error!(message, "failure during worker pool cleanup");
-    });
 }

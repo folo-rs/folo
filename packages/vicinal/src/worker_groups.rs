@@ -2,17 +2,15 @@
 
 use std::any::type_name;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-#[cfg(test)]
-use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::ptr::NonNull;
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter as VecIntoIter;
 
+#[cfg(test)]
+use crate::GroupId;
 use crate::worker_policy::WorkerGroup;
-use crate::{GroupId, NEVER_POISONED, PoolRuntime, WorkerGroupState};
+use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 
 // The starting value is arbitrary: identities need uniqueness only, and a registry
 // receives its owner at construction rather than using a numeric initialization sentinel.
@@ -46,8 +44,6 @@ impl WorkerGroups {
                 owner,
                 runtime,
                 groups: Mutex::new(Vec::new()),
-                #[cfg(test)]
-                before_membership_selection: OnceLock::new(),
             }),
         }
     }
@@ -65,11 +61,25 @@ impl WorkerGroups {
     #[must_use]
     #[inline]
     pub fn add(&self) -> WorkerGroup {
-        self.add_inner(None)
+        self.add_labeled("unlabeled")
     }
 
-    fn add_inner(&self, destination: Option<GroupId>) -> WorkerGroup {
-        let state = Arc::new(WorkerGroupState::new(destination));
+    /// Adds one destination with a policy-supplied diagnostic label.
+    ///
+    /// The label describes the group in tracing events. It does not route tasks and need not be
+    /// unique.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool has permanently failed.
+    #[must_use]
+    #[inline]
+    pub fn add_labeled(&self, label: impl Into<Arc<str>>) -> WorkerGroup {
+        self.add_inner(label.into())
+    }
+
+    fn add_inner(&self, label: Arc<str>) -> WorkerGroup {
+        let state = Arc::new(WorkerGroupState::new(label));
         let id = WorkerGroupId {
             owner: self.inner.owner,
             state: NonNull::from(Arc::as_ref(&state)),
@@ -78,26 +88,15 @@ impl WorkerGroups {
             Arc::clone(&self.inner.runtime),
             GroupRegistration { id, state },
         );
-        #[cfg(test)]
-        if let Some(before_membership) = self.inner.before_membership_selection.get() {
-            assert!(
-                group
-                    .state()
-                    .before_membership_selection
-                    .set(Arc::clone(before_membership))
-                    .is_ok(),
-                "a newly created group has no membership hook"
-            );
-        }
-
         let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
         groups.push(group.clone());
 
         group
     }
 
+    #[cfg(test)]
     pub(crate) fn add_for(&self, destination: GroupId) -> WorkerGroup {
-        self.add_inner(Some(destination))
+        self.add_labeled(destination.to_string())
     }
 
     /// Returns the current number of task destinations in this registry.
@@ -143,20 +142,6 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_before_membership_selection(
-        &self,
-        hook: impl Fn() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
-    ) {
-        assert!(
-            self.inner
-                .before_membership_selection
-                .set(Arc::new(hook))
-                .is_ok(),
-            "test membership hook is installed once"
-        );
-    }
-
-    #[cfg(test)]
     pub(crate) fn initialized(&self) -> InitializedGroups<'_> {
         let ids = self
             .inner
@@ -196,7 +181,7 @@ impl WorkerGroups {
             .lock()
             .expect(NEVER_POISONED)
             .iter()
-            .find(|group| group.state().destination == Some(destination))
+            .find(|group| group.state().label.as_ref() == destination.to_string())
             .map(WorkerGroup::id);
 
         existing.unwrap_or_else(|| self.add_for(destination).id())
@@ -286,8 +271,6 @@ struct WorkerGroupsInner {
     owner: u64,
     runtime: Arc<PoolRuntime>,
     groups: Mutex<Vec<WorkerGroup>>,
-    #[cfg(test)]
-    before_membership_selection: OnceLock<Arc<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
 }
 
 #[cfg(test)]
