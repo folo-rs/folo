@@ -113,6 +113,32 @@ impl Drop for RejectedCapture {
     }
 }
 
+/// Distinguishes a late uninvoked worker update's destructor panic.
+struct LateUpdateFailure;
+
+/// Retains a group so a reservation can enter `Worker::run` after clean shutdown.
+struct LateUpdateCapture;
+
+impl Drop for LateUpdateCapture {
+    fn drop(&mut self) {
+        panic_any(LateUpdateFailure);
+    }
+}
+
+/// Exposes a bound group without starting any workers.
+#[derive(Debug)]
+struct ObservedGroupPolicy {
+    group: Arc<OnceLock<WorkerGroup>>,
+}
+
+impl WorkerPolicy for ObservedGroupPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add_labeled("late-worker");
+        self.group.set(group.clone()).unwrap();
+        Ok(BoundUpdatingPolicy { group: group.id() })
+    }
+}
+
 /// Allows a test to poison a worker after construction without creating a private runtime hook.
 #[derive(Debug)]
 struct UpdateFailurePolicy {
@@ -438,6 +464,39 @@ fn lazy_setup_failure_happens_after_queue_admission() {
             Some("injected worker setup failure")
         );
     });
+}
+
+#[test]
+fn late_worker_run_contains_uninvoked_update_destruction() {
+    let group = Arc::new(OnceLock::new());
+    let pool = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(ObservedGroupPolicy {
+            group: Arc::clone(&group),
+        })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    let group = group.get().unwrap().clone();
+    let invoked = Arc::new(AtomicBool::new(false));
+    drop(pool);
+
+    let worker = group.add_worker().on_update({
+        let capture = LateUpdateCapture;
+        let invoked = Arc::clone(&invoked);
+        move || {
+            _ = &capture;
+            invoked.store(true, Ordering::Release);
+        }
+    });
+    catch_unwind(AssertUnwindSafe(|| worker.run())).unwrap();
+    assert!(!invoked.load(Ordering::Acquire));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert!(payload.is::<LateUpdateFailure>());
 }
 
 ::testing::set_allocator!();

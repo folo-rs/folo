@@ -156,6 +156,7 @@ impl WorkerGroup {
         update: Option<Box<dyn FnMut() + Send>>,
     ) {
         if self.runtime.begin_worker().is_break() {
+            self.discard_update(update);
             return;
         }
         let exit = WorkerExitGuard {
@@ -234,7 +235,13 @@ impl WorkerGroup {
                 before_exit();
             }
         }
-        if let Some(update) = update.take()
+        self.discard_update(update);
+    }
+
+    /// Contains failure from dropping an update callback that the worker never executes or owns
+    /// after leaving the worker loop.
+    fn discard_update(&self, update: Option<Box<dyn FnMut() + Send>>) {
+        if let Some(update) = update
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(update)))
         {
             self.runtime.fail(PanicFailures::new(payload));

@@ -291,10 +291,18 @@ impl PoolRuntime {
         if let Some(message) = retained_secondary
             && let Some(diagnostic) = self.record_secondary_diagnostic(&message)
         {
-            let mut failure = self.failure.lock().expect(NEVER_POISONED);
-            match &mut *failure {
-                FailureState::Retained(retained) => retained.append(diagnostic),
-                _ => drop(diagnostic),
+            let disposal = {
+                let mut failure = self.failure.lock().expect(NEVER_POISONED);
+                match &mut *failure {
+                    FailureState::Retained(retained) => {
+                        retained.append(diagnostic);
+                        None
+                    }
+                    _ => Some(diagnostic),
+                }
+            };
+            if let Some(diagnostic) = disposal {
+                drop(diagnostic);
             }
             return;
         }

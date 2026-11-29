@@ -1,5 +1,6 @@
 //! Worker-side policy updates and wake coordination around individual task execution.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
 use event_listener::{Listener, listener};
@@ -30,7 +31,9 @@ pub(crate) fn worker_loop_with(
             break;
         }
 
-        refresh_update(state, &mut revision, update);
+        if refresh_update(runtime, state, &mut revision, update).is_break() {
+            break;
+        }
 
         let outcome = core.run_one_iteration_with(
             || {
@@ -38,7 +41,9 @@ pub(crate) fn worker_loop_with(
                     return false;
                 }
 
-                refresh_update(state, &mut revision, update);
+                if refresh_update(runtime, state, &mut revision, update).is_break() {
+                    return false;
+                }
 
                 !runtime.is_shutdown()
             },
@@ -90,14 +95,19 @@ pub(crate) fn worker_loop_with(
 /// callback therefore remains newer than the captured cursor and runs at the next boundary.
 #[cfg_attr(test, mutants::skip)]
 pub(crate) fn refresh_update(
+    runtime: &PoolRuntime,
     state: &WorkerGroupState,
     revision: &mut usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
-) {
+) -> ControlFlow<()> {
     loop {
+        if runtime.is_shutdown() {
+            return ControlFlow::Break(());
+        }
+
         let latest = state.update_revision.load(Ordering::Acquire);
         if latest == *revision {
-            return;
+            return ControlFlow::Continue(());
         }
 
         if let Some(update) = update.as_deref_mut() {
@@ -166,11 +176,14 @@ mod tests {
             &state.regular_queue,
             &state.shutdown_flag,
         );
+        let runtime = PoolRuntime::new(0, "updates".to_string(), None);
 
         let outcome = core
             .run_one_iteration_with(
                 || {
-                    refresh_update(&state, &mut revision, &mut update);
+                    assert!(
+                        refresh_update(&runtime, &state, &mut revision, &mut update).is_continue()
+                    );
                     true
                 },
                 |_| panic!("the test task has no infrastructure failure"),
@@ -180,5 +193,52 @@ mod tests {
         assert_eq!(outcome, IterationResult::ExecutedRegular);
         assert_eq!(revision, 2);
         assert_eq!(observed.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
+        let state = Arc::new(WorkerGroupState::new(Arc::from("shutdown-update")));
+        let runtime = PoolRuntime::new(0, "shutdown-update".to_string(), None);
+        let applied = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        state.regular_queue.lock().unwrap().push_back(init_task(
+            slot,
+            ObserveUpdate {
+                applied: Arc::clone(&applied),
+                observed: Arc::clone(&observed),
+            },
+        ));
+        state.update_revision.store(1, Ordering::Release);
+
+        let mut revision = 0;
+        let mut update: Option<Box<dyn FnMut() + Send>> = Some(Box::new({
+            let state = Arc::clone(&state);
+            let runtime = Arc::clone(&runtime);
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::Release);
+                state.update_revision.fetch_add(1, Ordering::Release);
+                runtime.stop_workers();
+            }
+        }));
+        let core = WorkerCore::new(
+            &state.urgent_queue,
+            &state.regular_queue,
+            &state.shutdown_flag,
+        );
+
+        let outcome = core
+            .run_one_iteration_with(
+                || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
+                |_| panic!("clean shutdown must not poison this test runtime"),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, IterationResult::Shutdown);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(observed.load(Ordering::Acquire), 0);
+        assert!(runtime.is_shutdown());
     }
 }
