@@ -32,18 +32,18 @@ form a strong cycle. Cleanup may clone registered group-state handles, but ordin
 routing resolves IDs to registry-owned state without changing a reference count.
 
 The default configuration uses two workers per processor, an internal tuning choice rather
-than a numeric API promise. Thread names use `p` or `r` before the destination ID to identify
-the policy compactly: `{pool_name}-p{processor_id}-{worker_index}` or
+than a numeric API promise. Thread names prefix the processor ID with `p` or the memory region
+ID with `r` to identify the group's locality: `{pool_name}-p{processor_id}-{worker_index}` or
 `{pool_name}-r{memory_region_id}-{worker_index}`. System workers use
 `{pool_name}-s-{worker_index}` because they have no processor or region identity.
 Default pool names include an incrementing pool counter. Only the inclusion of a caller's
 chosen name is contractual; its position and the rest of the naming scheme are
 implementation details.
 
-The built-ins share policy-local routing code. Each submission samples one processor and derives
-its regional destination from the same topology entry. The policy caches the group handle for
-updates and returns its copyable ID for routing. The registry need not understand a processor,
-region or system destination: a policy supplies a label for diagnostics and its own thread names.
+The built-ins share policy-local routing code. Each submission samples one processor; regional
+routing reads the memory region from that same topology entry. The policy caches the group handle
+for updates and returns its copyable ID for routing. The registry need not know which processors
+a group serves: the policy supplies a diagnostic label and names its own threads.
 This keeps routing, affinity and naming choices available equally to built-in and custom policies.
 
 Each group owns its queues, wake and shutdown signals, task storage, result channels and
@@ -156,7 +156,7 @@ reservation to reach the end of `thread_init()` or be cancelled by dropping the 
 Callbacks can overlap across groups. A callback panic stops all groups and ends the reservation
 wait. The builder still waits for participating workers to leave before converting the selected
 primary failure into a `BuildError`.
-An eager thread creation refusal instead returns a `BindError` carrying the destination and
+An eager thread creation refusal instead returns a `BindError` carrying the group's locality and
 original I/O error. The failed-binding path stops and waits for participating workers before
 returning a `BuildError`. Lazy thread creation refusals still use the submission failure path.
 
@@ -248,9 +248,9 @@ those scenarios solely to mutate these coordination boundaries.
 
 The Criterion `vicinal/initialization` group compares lazy and eager startup separately from
 steady-state dispatch. Both modes use the same fixed processor-local worker count and a caller
-pinned to the eager selection's single processor. This keeps the first submission on an already
-selected destination rather than measuring lazy expansion of an eager pool. No application
-initialization callback runs, so the comparison isolates the library's startup costs.
+pinned to the eager selection's single processor. The first submission therefore uses a group
+started during construction rather than starting another group. No application initialization
+callback runs, so the comparison isolates the library's startup costs.
 
 The `create` cases time `PoolBuilder::build()`, including eager worker readiness. Builder
 configuration and processor-selection cloning happen outside measurement. The `first_task` cases

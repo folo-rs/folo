@@ -27,10 +27,10 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// [`policies::WorkersPerSystem`][crate::policies::WorkersPerSystem] can instead share a fixed
 /// worker count across each submitting memory region or across the system. A custom
 /// [`WorkerPolicy`][crate::worker_policy::WorkerPolicy] can select and create groups independently.
-/// Built-in workers start on first submission unless
-/// [`PoolBuilder::eager`] selects destinations for them to initialize during construction.
-/// Shared workers use the initial selection plus processors included by policy selection in
-/// their pool and destination, refreshing affinity at task boundaries without adding workers.
+/// Built-in policies start a group's workers on first use unless [`PoolBuilder::eager`]
+/// requests their initialization during construction. A shared group's affinity starts with its
+/// initial processors and expands as the policy selects the group for new submitting processors.
+/// The group's worker count stays fixed, and its workers refresh their affinity at task boundaries.
 /// A pool's policy does not change after construction.
 ///
 /// # Lifetime
@@ -192,7 +192,7 @@ impl PoolBuilder {
     /// remains unchanged.
     ///
     /// This is an initial selection, not a permanent restriction. Later submissions from other
-    /// eligible processors start missing destinations lazily or expand shared-worker affinity.
+    /// eligible processors create worker groups on first use or expand a shared group's affinity.
     /// The selection must belong to the pool's
     /// [`many_cpus::SystemHardware`](https://docs.rs/many_cpus/latest/many_cpus/struct.SystemHardware.html)
     /// instance.

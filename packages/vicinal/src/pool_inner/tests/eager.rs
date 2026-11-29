@@ -48,7 +48,7 @@ fn assert_ready(kind: PolicyKind) {
             .all_processors()
             .filter(|processor| [0, 3, 8].contains(&processor.id()))
             .unwrap();
-        // take_exact preserves repeated entries, but they still identify the same destinations.
+        // take_exact preserves repeated processors, but they still select the same worker groups.
         let mut selection = processors.processors().clone();
         selection.push(selection.first().clone());
         let processors = processors.to_builder().take_exact(selection);
@@ -365,7 +365,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
     });
 }
 
-/// Construction cannot serialize callbacks to completion, even across destination boundaries.
+/// Worker initializers in different groups can run concurrently during construction.
 #[test]
 fn eager_initializers_overlap_across_groups() {
     with_watchdog(|| {

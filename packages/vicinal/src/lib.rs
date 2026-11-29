@@ -40,15 +40,14 @@
 //! locality groups as memory regions. A system with uniform memory access may contain only one
 //! region.
 //!
-//! A worker policy defines how tasks are distributed between worker threads and on which
-//! processors those threads may execute. The default processor-local policy creates worker
-//! threads for the processor that submits the first task. Work submitted from another processor
-//! uses another set of worker threads created for that processor. Implement custom policies with
+//! A worker policy selects a [worker group][worker_policy::WorkerGroup] for each task. Workers
+//! in a group take tasks from that group's queues. The default policy uses one worker group per
+//! submitting processor and pins its workers to that processor. Implement custom policies with
 //! the types in [`worker_policy`].
 //!
-//! [`policies::WorkersPerMemoryRegion`] creates one set of worker threads per submitting region.
+//! [`policies::WorkersPerMemoryRegion`] uses one worker group per submitting memory region.
 //! Submissions from processors in that region share those workers.
-//! [`policies::WorkersPerSystem`] creates one set of worker threads for the entire pool, so the
+//! [`policies::WorkersPerSystem`] uses one worker group for the entire pool, so the
 //! same workers handle submissions from every region.
 //!
 //! Placement and concurrency are separate choices. The worker count controls how many tasks may

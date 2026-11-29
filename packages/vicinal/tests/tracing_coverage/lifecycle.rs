@@ -13,7 +13,7 @@ use vicinal::worker_policy::WorkerPolicy;
 
 use crate::fixtures::{PanickingPayload, pool};
 
-/// Exercises both destination formatters, priorities and task-panic payload representations.
+/// Exercises worker group labels, task priorities and task-panic payload representations.
 ///
 /// Tracing targets must follow their owning component so internal helpers share its log filters.
 pub(crate) fn exercise(capture: &TracingCapture) {

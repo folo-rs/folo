@@ -191,7 +191,7 @@ fn shared_worker_refreshes_affinity_expanded_during_initialization() {
     });
 }
 
-/// A callback can submit to its own destination without waiting on its startup acknowledgment.
+/// A worker initializer can submit work to its own group before initialization finishes.
 #[test]
 fn initializer_can_submit_to_its_pool() {
     with_watchdog(|| {

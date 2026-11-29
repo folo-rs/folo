@@ -10,8 +10,7 @@ the set of processors on which a worker is permitted to run.
 
 ## Worker policies
 
-A worker group is a task destination with its own queues; its participating workers consume
-only those queues.
+A worker group owns its task queues. Workers in the group take tasks only from those queues.
 
 `vicinal::worker_policy::WorkerPolicy` assigns tasks to worker groups and decides when groups
 and workers are created. The `vicinal::policies` module supplies processor,
@@ -87,7 +86,7 @@ The built-in policies assign a task using one processor observation during task 
 regional routing derives the `many_cpus` memory region from that same processor.
 Processor-policy workers are pinned to the sampled processor. Regional workers share work
 from every submitting processor in the selected region. System workers share work from every
-submitting processor in the pool, treating the whole system as one locality group.
+submitting processor in the pool, treating the whole system as one worker group.
 
 Each shared worker group starts with an optional eager processor selection and accumulates
 processors when their task submissions reach the built-in policy selection step. Without eager
@@ -257,6 +256,7 @@ reporting channel.
 Construction is the exception: `PoolBuilder::build()` waits for workers reserved during
 binding to initialize or for their reservations to be cancelled. A binding or worker startup
 failure stops construction. The builder waits for participating workers to leave and returns
-`BuildError`, never a partial pool. An eager thread creation refusal retains the destination
-and original I/O error in its source chain. Initialization side effects are not reversible,
-and the pool cannot forcibly terminate a callback that does not return.
+`BuildError`, never a partial pool. If the operating system refuses to start an eager worker,
+the error identifies the group's locality and retains the original I/O error in its source chain.
+Initialization side effects are not reversible, and the pool cannot forcibly terminate a callback
+that does not return.

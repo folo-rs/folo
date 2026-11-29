@@ -80,7 +80,7 @@ pub trait WorkerPolicy: Debug + 'static {
         Self: Sized;
 }
 
-/// Owns the state that selects task destinations for one completed pool.
+/// Selects a worker group for each task submitted to one pool.
 ///
 /// Schedulers can call this value concurrently and retain it until the pool shuts down, which is
 /// why `Send + Sync` and the unwind-safety traits are part of the contract. `Debug`
@@ -90,7 +90,7 @@ pub trait WorkerPolicy: Debug + 'static {
 /// creation and worker startup are cold paths and may retain or clone
 /// [`WorkerGroup`][crate::worker_policy::WorkerGroup] handles.
 pub trait BoundPolicy: Debug + Send + Sync + UnwindSafe + RefUnwindSafe + 'static {
-    /// Selects the destination for one submitted task that reaches routing.
+    /// Selects the worker group for a submitted task.
     ///
     /// Return an ID created by the supplied [`WorkerGroups`]. The scheduler calls this before
     /// admitting the task, so selection alone does not reserve queue capacity or guarantee that

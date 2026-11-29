@@ -26,7 +26,7 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
             BuiltInWorkerPolicy::per_memory_region(nz!(WORKERS)),
         ] {
             let hardware = hardware();
-            let target = policy.destination(&hardware);
+            let target = policy.submission_target(&hardware);
             let initialized = Arc::new(AtomicUsize::new(0));
             let (failed, failure) = channel();
             let pool = Pool::builder()

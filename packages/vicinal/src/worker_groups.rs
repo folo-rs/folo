@@ -16,7 +16,7 @@ use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 // receives its owner at construction rather than using a numeric initialization sentinel.
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Owns the worker-group destinations created for one pool.
+/// A registry of the worker groups in one pool.
 ///
 /// This is the registry a bound policy receives during routing. It can create new groups during
 /// binding or selection, and a retained clone can add groups later. Every group and
@@ -48,7 +48,7 @@ impl WorkerGroups {
         }
     }
 
-    /// Adds one task destination and returns its participation and observation handle.
+    /// Creates a worker group and returns its handle.
     ///
     /// To include a worker in binding-time readiness, reserve it with
     /// [`WorkerGroup::add_worker`] during binding before spawning its thread. Move the returned
@@ -64,7 +64,7 @@ impl WorkerGroups {
         self.add_labeled("unlabeled")
     }
 
-    /// Adds one destination with a policy-supplied diagnostic label.
+    /// Creates a worker group with a policy-supplied diagnostic label.
     ///
     /// The label describes the group in tracing events. It does not route tasks and need not be
     /// unique.
@@ -94,18 +94,13 @@ impl WorkerGroups {
         group
     }
 
-    #[cfg(test)]
-    pub(crate) fn add_for(&self, destination: GroupId) -> WorkerGroup {
-        self.add_labeled(destination.to_string())
-    }
-
-    /// Returns the current number of task destinations in this registry.
+    /// Returns the number of worker groups in this registry.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.groups.lock().expect(NEVER_POISONED).len()
     }
 
-    /// Returns whether this registry has no task destinations.
+    /// Returns whether this registry has no worker groups.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -156,35 +151,37 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_or_init(&self, destination: GroupId) -> &WorkerGroupState {
-        self.resolve(self.group_id(destination))
+    pub(crate) fn get_or_init(&self, locality: GroupId) -> &WorkerGroupState {
+        self.resolve(self.group_id(locality))
     }
 
     #[cfg(test)]
-    pub(crate) fn group(&self, destination: GroupId) -> WorkerGroup {
-        let id = self.group_id(destination);
+    pub(crate) fn group(&self, locality: GroupId) -> WorkerGroup {
+        let id = self.group_id(locality);
         self.inner
             .groups
             .lock()
             .expect(NEVER_POISONED)
             .iter()
             .find(|group| group.id() == id)
-            .expect("this ID came from the destination's group_id lookup in this registry")
+            .expect("this registry retains the group whose ID it returned")
             .clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn group_id(&self, destination: GroupId) -> WorkerGroupId {
+    pub(crate) fn group_id(&self, locality: GroupId) -> WorkerGroupId {
+        // These fixtures use the built-in policy's label to find the group for a locality.
+        let label = locality.to_string();
         let existing = self
             .inner
             .groups
             .lock()
             .expect(NEVER_POISONED)
             .iter()
-            .find(|group| group.state().label.as_ref() == destination.to_string())
+            .find(|group| group.state().label.as_ref() == label)
             .map(WorkerGroup::id);
 
-        existing.unwrap_or_else(|| self.add_for(destination).id())
+        existing.unwrap_or_else(|| self.add_labeled(label).id())
     }
 }
 

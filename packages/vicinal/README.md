@@ -13,9 +13,9 @@ the calling thread's current logical processor; this is the task's submitting pr
 Tasks execute synchronously on that processor by default.
 A regional policy shares a fixed worker count across submitting processors in each memory
 region. A system policy shares a fixed count across all submitting processors, regardless
-of region. The pool coordinates worker participation and the queues shared by schedulers.
-Built-in policies start workers on first use of a destination by default. Opt into eager
-initialization to prepare selected destinations during pool construction.
+of region. A worker group owns the queues from which its workers take tasks.
+By default, built-in policies start a group's workers on the first submission to that group.
+Eager initialization starts the groups for the selected processors during pool construction.
 Lazy submission does not wait for a started worker to enter the pool or finish initialization.
 
 ## Example
@@ -92,10 +92,10 @@ async fn system_wide() -> Result<(), AppError> {
 ```
 
 The regional count is per region, not per processor. The system count is per pool, not per
-region. Shared workers start with the eagerly selected processors in their destination,
-or on the first submitting processor.
-New submitting processors expand the destination's permitted set without adding
-workers; processors neither selected nor submitting remain excluded.
+region. A shared group's initial affinity is the eager selection for that group, or the
+first submitting processor if the group starts lazily. Submissions from new processors
+expand the group's permitted set without adding workers; processors neither selected nor
+submitting remain excluded.
 Membership is per pool and cumulative.
 Workers refresh affinity at task boundaries, without preempting running tasks. They may
 move within their permitted set even during one task. Regional workers never steal work from
@@ -129,7 +129,7 @@ waiting for them or interrupting a running task.
 
 [`PoolBuilder::eager(processors)`] takes ownership of a nonempty `ProcessorSet` from the pool's
 hardware instance without starting any workers. [`PoolBuilder::build()`] binds the policy with
-that selection. Built-in policies start the configured workers for the selected destinations.
+that selection. Built-in policies start the configured number of workers in each selected group.
 The calling thread's affinity remains unchanged.
 Custom policies create their own threads and may ignore the selection. They must run or drop
 each [`Worker`] reserved during `bind()`, without waiting for `build()` to return. Before
@@ -147,7 +147,7 @@ same-pool work or shut down their pool. Initializers for binding-time workers mu
 on `build()` returning, including to publish the pool's scheduler.
 
 The selection is initial membership, not a permanent limit. Later submissions from other eligible
-processors still create missing destinations or expand shared affinity. Choose a processor set
+processors create missing worker groups or expand a shared group's affinity. Choose a processor set
 once and reuse it for the application and pool rather than independently choosing quota-sized
 subsets. Eager construction prepares workers, not task-specific allocations or application caches.
 

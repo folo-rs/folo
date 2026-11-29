@@ -130,18 +130,16 @@ impl PoolInner {
         spawn: impl FnMut(Builder, WorkerEntry) -> io::Result<JoinHandle<()>>,
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
     ) {
-        let destination = target.group;
+        let locality = target.group;
         let affinity = self
             .hardware
             .all_processors()
             .to_builder()
-            .filter(|processor| {
-                processor.id() == target.processor && destination.contains(processor)
-            })
+            .filter(|processor| processor.id() == target.processor && locality.contains(processor))
             .take_all()
-            .unwrap_or_else(|| panic!("no eligible processors for worker group {destination:?}"));
-        let group = self.groups.group(destination);
-        group.start_workers_with(destination, &Arc::new(affinity), count, handles, spawn, pin);
+            .unwrap_or_else(|| panic!("no eligible processors for worker group {locality:?}"));
+        let group = self.groups.group(locality);
+        group.start_workers_with(locality, &Arc::new(affinity), count, handles, spawn, pin);
     }
 
     /// Propagates the failure claimed by the current submission after terminal cleanup.

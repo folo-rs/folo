@@ -124,7 +124,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
     const WORKERS: u32 = 2;
 
     with_watchdog(move || {
-        let (policy, destination) = match kind {
+        let (policy, group_label) = match kind {
             PolicyKind::Processor => (BuiltInWorkerPolicy::per_processor(nz!(WORKERS)), "p0"),
             PolicyKind::MemoryRegion => {
                 (BuiltInWorkerPolicy::per_memory_region(nz!(WORKERS)), "r0")
@@ -177,7 +177,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
         assert_eq!(
             names,
             (0..WORKERS)
-                .map(|i| format!("workers-{destination}-{i}"))
+                .map(|i| format!("workers-{group_label}-{i}"))
                 .collect()
         );
         let worker_count = pool.inner.runtime.active_workers();
@@ -304,17 +304,17 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
             .build()
             .unwrap();
         let inner = &pool.inner;
-        let destination = SubmissionTarget {
+        let target = SubmissionTarget {
             group: GroupId::Processor(0),
             processor: 0,
         };
-        let state = inner.groups.get_or_init(destination.group);
+        let state = inner.groups.get_or_init(target.group);
         let mut attempts = 0_u32;
 
         assert_panics(|| {
-            inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
+            inner.enqueue_with(target, state, probe(state, || {}), false, |handles| {
                 inner.start_workers(
-                    destination,
+                    target,
                     nz!(2),
                     handles,
                     |builder, entry| {
@@ -478,7 +478,7 @@ fn startup_failure_stops_every_group() {
                 .take_all()
                 .unwrap()
                 .pin_current_thread_to();
-            let target = policy.destination(&hardware);
+            let target = policy.submission_target(&hardware);
             let state = pool.inner.groups.get_or_init(target.group);
 
             assert_panics(|| {

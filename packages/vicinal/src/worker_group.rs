@@ -1,4 +1,4 @@
-//! Shared state and participation handles for one worker destination.
+//! Shared state and participation handles for a worker group.
 
 use std::any::type_name;
 use std::collections::VecDeque;
@@ -35,12 +35,10 @@ use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime};
 
-/// A task destination that a custom policy can populate and observe.
+/// A handle to a group of workers that share task queues.
 ///
-/// A group owns the queues, wake state and worker participation shared by one destination.
-/// Clones of this handle refer to that same destination, so a policy can retain one for later
-/// worker growth while returning its [`WorkerGroupId`] from routing. Cloning the handle does not
-/// start a worker or reserve capacity.
+/// A policy can retain a handle to add workers later and return its [`WorkerGroupId`] when
+/// routing a task. Clones refer to the same group; cloning does not reserve or start a worker.
 #[derive(Clone)]
 pub struct WorkerGroup {
     id: WorkerGroupId,
@@ -285,13 +283,13 @@ impl WorkerGroup {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn start_workers(
         &self,
-        destination: GroupId,
+        locality: GroupId,
         affinity: &Arc<ProcessorSet>,
         count: NonZero<u32>,
     ) {
         let expected = self.participation_target(count);
-        self.spawn_workers(destination, affinity, count)
-            .unwrap_or_else(|error| panic!("failed to start worker in {destination:?}: {error}"));
+        self.spawn_workers(locality, affinity, count)
+            .unwrap_or_else(|error| panic!("failed to start worker in {locality:?}: {error}"));
         self.wait_for_workers(expected);
         #[cfg(test)]
         {
@@ -320,12 +318,12 @@ impl WorkerGroup {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn spawn_workers(
         &self,
-        destination: GroupId,
+        locality: GroupId,
         affinity: &Arc<ProcessorSet>,
         count: NonZero<u32>,
     ) -> io::Result<()> {
         for (builder, entry) in self.prepare_workers(
-            destination,
+            locality,
             affinity,
             count,
             ProcessorSet::pin_current_thread_to,
@@ -339,7 +337,7 @@ impl WorkerGroup {
     #[cfg(test)]
     fn prepare_workers(
         &self,
-        destination: GroupId,
+        locality: GroupId,
         affinity: &Arc<ProcessorSet>,
         count: NonZero<u32>,
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
@@ -349,7 +347,7 @@ impl WorkerGroup {
         (0..count.get()).map(move |worker_index| {
             let entry = worker_entry(self.add_worker(), Arc::clone(affinity), pin.clone());
             let builder = Builder::new().name(format!(
-                "{}-{destination}-{worker_index}",
+                "{}-{locality}-{worker_index}",
                 self.runtime.pool_name()
             ));
             (builder, entry)
@@ -460,7 +458,7 @@ impl WorkerGroup {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn start_workers_with(
         &self,
-        destination: GroupId,
+        locality: GroupId,
         affinity: &Arc<ProcessorSet>,
         count: NonZero<u32>,
         handles: &mut Vec<JoinHandle<()>>,
@@ -468,11 +466,11 @@ impl WorkerGroup {
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
     ) {
         let expected = self.participation_target(count);
-        self.spawn_workers_with(destination, affinity, count, pin, |builder, entry| {
+        self.spawn_workers_with(locality, affinity, count, pin, |builder, entry| {
             handles.push(spawn(builder, entry)?);
             Ok(())
         })
-        .unwrap_or_else(|error| panic!("failed to start worker in {destination:?}: {error}"));
+        .unwrap_or_else(|error| panic!("failed to start worker in {locality:?}: {error}"));
         self.wait_for_workers(expected);
         _ = self.state.startup.get_or_init(|| Ok(()));
     }
@@ -481,13 +479,13 @@ impl WorkerGroup {
     #[cfg(test)]
     pub(crate) fn spawn_workers_with(
         &self,
-        destination: GroupId,
+        locality: GroupId,
         affinity: &Arc<ProcessorSet>,
         count: NonZero<u32>,
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
         mut spawn: impl FnMut(Builder, WorkerEntry) -> io::Result<()>,
     ) -> io::Result<()> {
-        for (builder, entry) in self.prepare_workers(destination, affinity, count, pin) {
+        for (builder, entry) in self.prepare_workers(locality, affinity, count, pin) {
             spawn(builder, Box::new(entry))?;
         }
         Ok(())
@@ -550,12 +548,10 @@ fn worker_entry(
     move || worker.on_update(move || pin(&affinity)).run()
 }
 
-/// Owns all synchronized state shared by the workers in one destination group.
+/// Owns the queues and shared state of one worker group.
 ///
-/// `WorkerGroup` handles retain this allocation, while worker threads and schedulers access
-/// its queues, affinity, readiness and participation state through narrow synchronization
-/// boundaries. Keeping this state separate makes group handles cloneable without copying the
-/// destination's queues or worker-lifecycle accounting.
+/// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
+/// update requests and participating workers.
 pub(crate) struct WorkerGroupState {
     pub(crate) label: Arc<str>,
 

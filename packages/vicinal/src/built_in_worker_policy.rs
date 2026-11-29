@@ -49,7 +49,7 @@ impl BuiltInWorkerPolicy {
     }
 
     #[cfg(test)]
-    pub(crate) fn destination(&self, hardware: &SystemHardware) -> SubmissionTarget {
+    pub(crate) fn submission_target(&self, hardware: &SystemHardware) -> SubmissionTarget {
         match self.kind {
             PolicyKind::Processor => {
                 let processor = hardware.current_processor_id();
@@ -169,25 +169,22 @@ impl BoundBuiltInPolicy {
         spawn: &mut impl FnMut(Builder, PolicyWorkerEntry) -> io::Result<()>,
     ) -> Result<(), BindError> {
         let mut groups = Vec::new();
-        for_each_eager_group(self.routes.kind(), processors, |destination, affinity| {
-            groups.push(Self::prepare_group(registry, destination, affinity));
+        for_each_eager_group(self.routes.kind(), processors, |locality, affinity| {
+            groups.push(Self::prepare_group(registry, locality, affinity));
         });
 
         for prepared in groups {
             self.install_prepared(&prepared);
             start_workers(
                 &prepared.group,
-                prepared.destination,
+                prepared.locality,
                 &prepared.affinity,
                 self.count,
                 &self.pool_name,
                 spawn,
             )
             .map_err(|error| {
-                BindError::new(EagerWorkerSpawnRefused::caused_by(
-                    prepared.destination,
-                    error,
-                ))
+                BindError::new(EagerWorkerSpawnRefused::caused_by(prepared.locality, error))
             })?;
         }
         Ok(())
@@ -201,11 +198,11 @@ impl BoundBuiltInPolicy {
                     .get(processor as usize)
                     .expect("the topology supplies a slot for every processor ID");
                 *slot.get_or_init(|| {
-                    let destination = GroupId::Processor(processor);
-                    let prepared = self.prepare_singleton(registry, destination, processor);
+                    let locality = GroupId::Processor(processor);
+                    let prepared = self.prepare_singleton(registry, locality, processor);
                     start_workers_or_panic(
                         &prepared.group,
-                        destination,
+                        locality,
                         &prepared.affinity,
                         self.count,
                         &self.pool_name,
@@ -278,35 +275,33 @@ impl BoundBuiltInPolicy {
     fn prepare_singleton(
         &self,
         registry: &WorkerGroups,
-        destination: GroupId,
+        locality: GroupId,
         processor: ProcessorId,
     ) -> PreparedGroup {
         let affinity = self
             .hardware
             .all_processors()
             .to_builder()
-            .filter(|candidate| candidate.id() == processor && destination.contains(candidate))
+            .filter(|candidate| candidate.id() == processor && locality.contains(candidate))
             .take_all()
-            .unwrap_or_else(|| {
-                panic!("the policy destination does not contain its sampled processor")
-            });
-        Self::prepare_group(registry, destination, affinity)
+            .expect("the policy selected the group's locality from the sampled processor");
+        Self::prepare_group(registry, locality, affinity)
     }
 
     fn prepare_group(
         registry: &WorkerGroups,
-        destination: GroupId,
+        locality: GroupId,
         affinity: ProcessorSet,
     ) -> PreparedGroup {
         PreparedGroup {
-            group: registry.add_labeled(destination.to_string()),
-            destination,
+            group: registry.add_labeled(locality.to_string()),
+            locality,
             affinity: Arc::new(RwLock::new(affinity)),
         }
     }
 
     fn install_prepared(&self, prepared: &PreparedGroup) {
-        match (&self.routes, prepared.destination) {
+        match (&self.routes, prepared.locality) {
             (PolicyRoutes::Processor { groups }, GroupId::Processor(processor)) => {
                 groups
                     .get(processor as usize)
@@ -351,7 +346,7 @@ impl BoundBuiltInPolicy {
                     })
                     .expect("eager preparation visits the system once");
             }
-            _ => panic!("built-in policy prepared a destination of the wrong kind"),
+            _ => panic!("the prepared worker group's locality does not match the built-in policy"),
         }
     }
 
@@ -417,7 +412,7 @@ impl Debug for BoundBuiltInPolicy {
     }
 }
 
-/// Stores only policy-owned state for a shared destination.
+/// Keeps a shared worker group's handle and the affinity its workers apply on update.
 #[derive(Debug)]
 struct SharedRoute {
     group: WorkerGroup,
@@ -427,7 +422,7 @@ struct SharedRoute {
 /// Collects the state needed to publish one group and start its workers.
 struct PreparedGroup {
     group: WorkerGroup,
-    destination: GroupId,
+    locality: GroupId,
     affinity: Arc<RwLock<ProcessorSet>>,
 }
 
@@ -463,17 +458,17 @@ pub(crate) enum PolicyKind {
     System,
 }
 
-/// Identifies the eager destination whose worker the operating system could not start.
+/// Identifies the locality of the worker group whose thread could not start during binding.
 #[ohno::error]
-#[display("failed to start an eager worker in {destination:?}")]
+#[display("failed to start an eager worker in {locality:?}")]
 struct EagerWorkerSpawnRefused {
-    destination: GroupId,
+    locality: GroupId,
 }
 
 /// Starts the configured public worker reservations without a worker-readiness handshake.
 fn start_workers(
     group: &WorkerGroup,
-    destination: GroupId,
+    locality: GroupId,
     affinity: &Arc<RwLock<ProcessorSet>>,
     count: NonZero<u32>,
     pool_name: &str,
@@ -489,7 +484,7 @@ fn start_workers(
                 snapshot.pin_current_thread_to();
             }
         });
-        let builder = Builder::new().name(format!("{pool_name}-{destination}-{worker_index}"));
+        let builder = Builder::new().name(format!("{pool_name}-{locality}-{worker_index}"));
         spawn(builder, Box::new(move || worker.run()))?;
     }
     Ok(())
@@ -497,20 +492,20 @@ fn start_workers(
 
 fn start_workers_or_panic(
     group: &WorkerGroup,
-    destination: GroupId,
+    locality: GroupId,
     affinity: &Arc<RwLock<ProcessorSet>>,
     count: NonZero<u32>,
     pool_name: &str,
 ) {
     start_workers(
         group,
-        destination,
+        locality,
         affinity,
         count,
         pool_name,
         &mut spawn_entry,
     )
-    .unwrap_or_else(|error| panic!("failed to start worker in {destination:?}: {error}"));
+    .unwrap_or_else(|error| panic!("failed to start worker in {locality:?}: {error}"));
 }
 
 fn spawn_entry(builder: Builder, entry: PolicyWorkerEntry) -> io::Result<()> {
@@ -566,10 +561,10 @@ fn for_each_eager_group(
 ) {
     match policy {
         PolicyKind::Processor => {
-            let mut destinations = BTreeSet::new();
+            let mut seen_processors = BTreeSet::new();
             for affinity in processors.decompose() {
                 let id = affinity.processors().first().id();
-                if destinations.insert(id) {
+                if seen_processors.insert(id) {
                     visit(GroupId::Processor(id), affinity);
                 }
             }

@@ -17,10 +17,9 @@ use crate::{
 /// [`BoundPolicy`][crate::worker_policy::BoundPolicy] to choose a group before admission.
 /// Submissions that observe clean shutdown before routing skip policy selection and do not
 /// enter the pool. Selection does not guarantee admission.
-/// The built-in processor policy uses the submitting processor, while the regional
-/// and system policies select shared destinations across larger locality scopes.
-/// Built-in shared-worker affinity includes the eager selection and processors that reach
-/// policy selection for that destination.
+/// The built-in policies select a worker group for the submitting processor, its memory region,
+/// or the whole system. A shared group's affinity includes its eagerly selected processors and
+/// each submitting processor for which the policy selects that group.
 /// Tasks execute synchronously and must preserve worker affinity.
 ///
 /// # Cloning
