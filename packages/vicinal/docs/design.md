@@ -48,10 +48,11 @@ For each submission that reaches routing, `BoundPolicy::select_group()` returns 
 `WorkerGroupId` belonging to the pool. Selection does not guarantee admission.
 
 A policy may add groups during binding or selection and may clone a `WorkerGroups`
-handle to add groups later. To add a worker, the policy calls `WorkerGroup::add_worker()`,
-moves the returned `Worker` into the new thread, applies the intended affinity and calls
-the blocking `Worker::run()` method. Vicinal then owns task execution, worker initialization,
-failure containment and worker lifetime through shutdown.
+handle to add groups later. A policy can give a group a diagnostic label. The label describes
+the group in traces; it neither identifies a group for routing nor has to be unique.
+To add a worker, the policy calls `WorkerGroup::add_worker()`, moves the returned `Worker`
+into its thread and calls the blocking `Worker::run()` method. Vicinal then owns task
+execution, worker initialization, failure containment and worker lifetime through shutdown.
 
 Binding-time worker reservations and their readiness boundary follow the rules in
 [Eager construction](#eager-construction).
@@ -64,6 +65,23 @@ uses this boundary to attempt growth whenever a later task submission observes e
 It requires one worker at binding time and leaves existing workers to drain the queue if later
 growth fails. It has no configured maximum. Once a worker enters
 `Worker::run()`, the API keeps it alive until the pool shuts down; policies cannot remove it.
+
+### Updating worker state
+
+A policy can configure a worker with `Worker::on_update(callback)`. This builder method takes
+a `FnMut()` callback and returns the worker. The callback runs on the worker's own thread and
+applies the policy's current state, first on entry to `run()` before the
+application's `thread_init`, and again when the group has a pending update. For example, a
+policy can pin the calling thread to the processors in a shared set. The pool does not need
+to understand the state or what the callback does with it.
+
+The policy changes its state first, then calls `WorkerGroup::enqueue_update()`. This wakes idle
+workers and asks each worker with a callback to refresh before it starts another task. It does
+not interrupt a running task or wait for any worker. Several requests may coalesce; a request
+that arrives while a callback runs remains pending. A worker joining later applies the current
+state on entry. An update is not a queued task that just one worker can consume.
+
+### Built-in locality policies
 
 The built-in policies assign a task using one processor observation during task submission;
 regional routing derives the `many_cpus` memory region from that same processor.
@@ -172,6 +190,10 @@ Single-task latency on an otherwise idle pool remains the primary optimization t
 All regular/urgent and joined/fire-and-forget submissions that reach worker-group routing use
 the selected policy. A submission that detects clean shutdown before routing bypasses the
 policy; selection does not guarantee acceptance if shutdown starts before queue admission.
+The scheduler can queue a task before any worker has entered the group. A built-in policy
+may start threads on first submission, but submission does not wait for those threads to run,
+apply affinity or finish initialization. Each worker finishes its own setup before it executes
+a task; it does not wait for other workers to finish theirs.
 Regular and urgent work use separate priority classes. Workers prefer urgent work, but
 tasks within a class may execute in any order and urgent work does not preempt a task that
 is already running.
@@ -208,23 +230,33 @@ owner from one of its worker callbacks. Capture a scheduler for follow-up submis
 
 ## Infrastructure failures
 
-Any infrastructure failure logs the problem, stops the entire pool and permanently
-poisons it against further submissions. Queued tasks are cancelled and their joined
-handles yield recoverable cancellation errors. Already executing synchronous tasks may finish;
-the pool does not forcibly terminate threads. Every later submission panics synchronously,
-even after the pool is dropped. Task panics retain their separate behavior and do not
-poison the pool.
+A panic in policy selection, worker setup, initialization or a worker update poisons the whole
+pool. The pool stops accepting work, cancels queued tasks and lets already executing tasks
+finish. Joined handles for cancelled tasks retain their bodies; they do not carry the failure
+that poisoned the pool. A panic in a task body is a task failure and does not poison the pool.
 
-Built-in policy startup establishes every configured worker for a worker group and applies its
-initial affinity before accepting work for that group. On ordinary startup failures during
-construction, including initializer panics, `build()` stops the pool, waits for all participating
-workers to leave `Worker::run()` and returns a `BuildError` without returning a partial pool.
-If the operating system refuses to create an eager worker thread for a built-in policy, the
-error retains the destination and the original I/O error in its source chain. Incidental
-panics, for example when dropping rejected custom policy state, may still unwind.
-User initialization side effects are not reversible, and the pool cannot forcibly terminate
-a callback that does not return.
-Built-in startup failures detected during task submission, including thread creation and initial
-affinity setup, panic on the submitting call. A failure while a worker applies a later permitted
-affinity set can occur after task submission has already returned.
-Dropping the pool propagates worker failures after cleanup.
+Vicinal emits an error-level tracing event when the first infrastructure failure poisons the
+pool, even if nobody submits another task. With tracing enabled, the application can identify
+the pool and see the panic message when the payload carries one. Recording the event does not
+consume the original panic payload.
+
+After construction, only `Scheduler::spawn*` reports that payload to the caller. The first
+submission to claim the cause resumes the original panic; all other submissions to the poisoned
+pool panic with a generic poisoned-pool message. This applies across scheduler clones, task
+priorities and fire-and-forget calls. A policy panic inside a submission can be reported by
+that call. A worker panic after a submission returns cannot retroactively fail the call.
+Later failures during cleanup or tracing do not replace the cause.
+
+Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
+take or rethrow the cause. A panic encountered while cleaning up the pool follows the same
+reporting rule; `Pool::drop()` does not propagate it. A retained scheduler can therefore
+report the cause after pool shutdown.
+If nobody ever claims the cause, the error event is its report; destruction is not a second
+reporting channel.
+
+Construction is the exception: `PoolBuilder::build()` waits for workers reserved during
+binding to initialize or for their reservations to be cancelled. A binding or worker startup
+failure stops construction. The builder waits for participating workers to leave and returns
+`BuildError`, never a partial pool. An eager thread creation refusal retains the destination
+and original I/O error in its source chain. Initialization side effects are not reversible,
+and the pool cannot forcibly terminate a callback that does not return.
