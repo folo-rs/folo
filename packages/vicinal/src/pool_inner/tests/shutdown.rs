@@ -21,7 +21,7 @@ use super::helpers::{
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{BuiltInWorkerPolicy, GroupId, JoinHandle, PanicFailures, Pool, Scheduler};
+use crate::{BuiltInWorkerPolicy, JoinHandle, PanicFailures, Pool, Scheduler};
 
 /// Records whether submissions after shutdown reach custom policy selection.
 #[derive(Debug)]
@@ -454,7 +454,7 @@ fn system_post_shutdown_submissions_do_not_expand_or_restart() {
         pin(&hardware, 3);
         assert_retained_scheduler(&scheduler);
 
-        let state = inner.groups.get_or_init(GroupId::System);
+        let state = inner.groups.sole_state();
         assert_eq!(state.update_revision.load(Ordering::Acquire), 0);
         assert!(state.regular_queue.lock().unwrap().is_empty());
         assert!(state.urgent_queue.lock().unwrap().is_empty());
@@ -485,7 +485,7 @@ fn post_shutdown_submissions_do_not_expand_or_activate() {
         assert!(task.now_or_never().unwrap().unwrap_err().is_cancel());
     }
 
-    let existing = inner.groups.get_or_init(GroupId::MemoryRegion(2));
+    let existing = inner.groups.sole_state();
     assert_eq!(existing.update_revision.load(Ordering::Acquire), 0);
     assert_eq!(inner.groups.len(), 1);
     assert_eq!(inner.runtime.active_workers(), 0);

@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter as VecIntoIter;
 
-#[cfg(test)]
-use crate::GroupId;
 use crate::worker_policy::WorkerGroup;
 use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 
@@ -140,31 +138,22 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_or_init(&self, locality: GroupId) -> &WorkerGroupState {
-        self.resolve(self.group_id(locality))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn group(&self, locality: GroupId) -> WorkerGroup {
-        let id = self.group_id(locality);
-        self.inner
-            .groups
-            .lock()
-            .expect(NEVER_POISONED)
-            .iter()
-            .find(|group| group.id() == id)
-            .expect("this registry retains the group whose ID it returned")
-            .clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn group_id(&self, _locality: GroupId) -> WorkerGroupId {
+    pub(crate) fn sole_group(&self) -> WorkerGroup {
         let groups = self.snapshot();
-        match groups.as_slice() {
-            [group] => group.id(),
-            [] => self.add("synthetic test group").id(),
-            _ => panic!("multi-group fixtures must retain their actual worker group handles"),
-        }
+        let [group] = groups.as_slice() else {
+            panic!("the fixture requires exactly one existing worker group")
+        };
+        group.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sole_state(&self) -> &WorkerGroupState {
+        self.resolve(self.sole_group().id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_synthetic(&self, description: &'static str) -> WorkerGroup {
+        self.add(description)
     }
 }
 

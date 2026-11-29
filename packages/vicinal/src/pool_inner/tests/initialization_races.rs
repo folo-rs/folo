@@ -49,14 +49,16 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
 
             let inner = Arc::clone(&pool.inner);
             let scheduler = pool.scheduler();
-            let state = inner.groups.get_or_init(target.group);
+            let group = inner.groups.add_synthetic("sibling startup fixture");
+            let state = group.state();
             let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
             let mut spawned = 0_u32;
 
             // Admission may observe the concurrent failure or finish before poisoning is published.
             let submission = catch_unwind(AssertUnwindSafe(|| {
-                inner.enqueue_with(target, state, init_task(slot, NoopTask), false, |handles| {
+                inner.enqueue_with(state, init_task(slot, NoopTask), false, |handles| {
                     inner.start_workers(
+                        &group,
                         target,
                         nz!(WORKERS),
                         handles,

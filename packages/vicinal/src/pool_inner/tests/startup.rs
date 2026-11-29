@@ -308,12 +308,14 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
             group: GroupId::Processor(0),
             processor: 0,
         };
-        let state = inner.groups.get_or_init(target.group);
+        let group = inner.groups.add_synthetic("startup failure fixture");
+        let state = group.state();
         let mut attempts = 0_u32;
 
         assert_panics(|| {
-            inner.enqueue_with(target, state, probe(state, || {}), false, |handles| {
+            inner.enqueue_with(state, probe(state, || {}), false, |handles| {
                 inner.start_workers(
+                    &group,
                     target,
                     nz!(2),
                     handles,
@@ -419,8 +421,9 @@ fn empty_region_never_starts_unpinned_workers() {
             group: GroupId::MemoryRegion(4),
             processor: 0,
         };
-        _ = pool.inner.groups.get_or_init(target.group);
+        let group = pool.inner.groups.add_synthetic("sparse locality fixture");
         pool.inner.start_workers(
+            &group,
             target,
             nz!(1),
             &mut Vec::new(),
@@ -478,12 +481,15 @@ fn startup_failure_stops_every_group() {
                 .take_all()
                 .unwrap()
                 .pin_current_thread_to();
-            let target = policy.submission_target(&hardware);
-            let state = pool.inner.groups.get_or_init(target.group);
+            let group = pool
+                .inner
+                .groups
+                .add_synthetic("secondary startup failure fixture");
+            let state = group.state();
 
             assert_panics(|| {
                 pool.inner
-                    .enqueue_with(target, state, probe(state, || {}), false, |_| {
+                    .enqueue_with(state, probe(state, || {}), false, |_| {
                         panic!("injected startup failure")
                     });
             });

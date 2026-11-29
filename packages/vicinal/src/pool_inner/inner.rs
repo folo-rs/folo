@@ -15,6 +15,8 @@ use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
 
+#[cfg(test)]
+use crate::worker_policy::WorkerGroup;
 use crate::worker_policy::{
     BindContext, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicyBinding,
 };
@@ -124,6 +126,7 @@ impl PoolInner {
     #[cfg(test)]
     pub(crate) fn start_workers(
         self: &Arc<Self>,
+        group: &WorkerGroup,
         target: SubmissionTarget,
         count: NonZero<u32>,
         handles: &mut Vec<JoinHandle<()>>,
@@ -138,7 +141,6 @@ impl PoolInner {
             .filter(|processor| processor.id() == target.processor && locality.contains(processor))
             .take_all()
             .unwrap_or_else(|| panic!("no eligible processors for worker group {locality:?}"));
-        let group = self.groups.group(locality);
         group.start_workers_with(locality, &Arc::new(affinity), count, handles, spawn, pin);
     }
 

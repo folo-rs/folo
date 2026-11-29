@@ -16,7 +16,7 @@ use testing::with_watchdog;
 
 use super::helpers::{affinity, assert_retained_scheduler, hardware, pin, regional_hardware};
 use crate::worker_policy::WorkerGroup;
-use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, GroupId, PolicyKind, Pool};
+use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, PolicyKind, Pool};
 
 thread_local! {
     static INITIALIZED: Cell<bool> = const { Cell::new(false) };
@@ -254,16 +254,9 @@ fn eager_setters_replace_configuration_without_starting_workers() {
         assert_eq!(pool.inner.groups.initialized().count(), 1);
         pool.inner
             .groups
-            .group(GroupId::MemoryRegion(5))
+            .sole_group()
             .wait_for_initialized_workers(nz!(1_usize));
-        assert_eq!(
-            pool.inner
-                .groups
-                .get_or_init(GroupId::MemoryRegion(5))
-                .startup
-                .get(),
-            Some(&Ok(()))
-        );
+        assert_eq!(pool.inner.groups.sole_state().startup.get(), Some(&Ok(())));
     });
 }
 
@@ -352,7 +345,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
         let scheduler = pool.scheduler();
         let worker_count = inner.runtime.active_workers();
         assert_eq!(worker_count, 2);
-        let state = inner.groups.get_or_init(GroupId::System);
+        let state = inner.groups.sole_state();
         assert_eq!(state.get_tasks_spawned(), 0);
         assert!(state.task_pool.lock().unwrap().is_empty());
 

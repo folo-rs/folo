@@ -4,8 +4,6 @@
 use std::mem::take;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-#[cfg(test)]
-use std::ptr::eq as ptr_eq;
 use std::sync::Arc;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
@@ -13,8 +11,6 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use event_listener::IntoNotification;
 use tracing::trace;
 
-#[cfg(test)]
-use crate::SubmissionTarget;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PoolInner, WorkerGroupState, discard_task_after_failure,
@@ -133,7 +129,6 @@ impl PoolInner {
     #[cfg(test)]
     pub(crate) fn enqueue_with(
         self: &Arc<Self>,
-        target: SubmissionTarget,
         state: &WorkerGroupState,
         task: ErasedTaskHandle,
         urgent: bool,
@@ -173,9 +168,6 @@ impl PoolInner {
             Self::poison(failures, cleanup);
         }
 
-        let selected = self.groups.group_id(target.group);
-        let selected = self.groups.resolve(selected);
-        assert!(ptr_eq(state, selected));
         self.enqueue(
             state,
             task.take()

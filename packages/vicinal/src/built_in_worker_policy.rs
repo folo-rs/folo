@@ -430,15 +430,9 @@ struct BuiltInGroupDescription {
     affinity: Arc<RwLock<ProcessorSet>>,
 }
 
-impl BuiltInGroupDescription {
-    fn snapshot(&self) -> ProcessorSet {
-        self.affinity.read().expect(NEVER_POISONED).clone()
-    }
-}
-
 impl Display for BuiltInGroupDescription {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        let affinity = self.snapshot();
+        let affinity = self.affinity.read().expect(NEVER_POISONED).clone();
         write_description(f, self.locality, &affinity)
     }
 }
@@ -682,13 +676,12 @@ mod tests {
             locality: GroupId::System,
             affinity: Arc::clone(&affinity),
         };
-        let snapshot = description.snapshot();
         let mut writer = ReentrantWriter {
             affinity,
             output: String::new(),
         };
 
-        write_description(&mut writer, description.locality, &snapshot).unwrap();
+        write!(&mut writer, "{description}").unwrap();
 
         assert!(!writer.output.is_empty());
     }
