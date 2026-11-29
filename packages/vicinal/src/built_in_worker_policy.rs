@@ -2,7 +2,7 @@
 
 use std::any::type_name;
 use std::collections::BTreeSet;
-use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult, Write as FmtWrite};
 use std::io;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,8 +298,6 @@ impl BoundBuiltInPolicy {
             locality,
             affinity: Arc::clone(&affinity),
         });
-        #[cfg(test)]
-        registry.remember_test_locality(group.id(), locality);
         PreparedGroup {
             group,
             locality,
@@ -432,19 +430,34 @@ struct BuiltInGroupDescription {
     affinity: Arc<RwLock<ProcessorSet>>,
 }
 
+impl BuiltInGroupDescription {
+    fn snapshot(&self) -> ProcessorSet {
+        self.affinity.read().expect(NEVER_POISONED).clone()
+    }
+}
+
 impl Display for BuiltInGroupDescription {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        let affinity = self.affinity.read().expect(NEVER_POISONED);
-        write!(f, "{} [", self.locality)?;
-        let mut processors = affinity.iter();
-        if let Some(first) = processors.next() {
-            write!(f, "{}", first.id())?;
-            for processor in processors {
-                write!(f, ",{}", processor.id())?;
-            }
-        }
-        f.write_str("]")
+        let affinity = self.snapshot();
+        write_description(f, self.locality, &affinity)
     }
+}
+
+/// Writes one immutable affinity snapshot without holding policy state locks.
+fn write_description(
+    f: &mut impl FmtWrite,
+    locality: GroupId,
+    affinity: &ProcessorSet,
+) -> FmtResult {
+    write!(f, "{locality} [")?;
+    let mut processors = affinity.iter();
+    if let Some(first) = processors.next() {
+        write!(f, "{}", first.id())?;
+        for processor in processors {
+            write!(f, ",{}", processor.id())?;
+        }
+    }
+    f.write_str("]")
 }
 
 /// Collects the state needed to publish one group and start its workers.
@@ -616,8 +629,9 @@ fn for_each_eager_group(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::sync::OnceLock;
+    use std::fmt::Write as FmtWrite;
     use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Arc, OnceLock};
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
@@ -626,6 +640,23 @@ mod tests {
 
     use super::*;
     use crate::Pool;
+
+    /// Records formatted text while asserting that description output may take the policy lock.
+    struct ReentrantWriter {
+        affinity: Arc<RwLock<ProcessorSet>>,
+        output: String,
+    }
+
+    impl FmtWrite for ReentrantWriter {
+        fn write_str(&mut self, s: &str) -> FmtResult {
+            assert!(
+                self.affinity.try_write().is_ok(),
+                "formatting must not run while holding the affinity lock"
+            );
+            self.output.push_str(s);
+            Ok(())
+        }
+    }
 
     #[test]
     fn eager_spawn_refusal_preserves_error_and_cleans_reservation() {
@@ -641,6 +672,25 @@ mod tests {
 
         assert!(error.find_source::<EagerWorkerSpawnRefused>().is_some());
         _ = refusal.recv().unwrap();
+    }
+
+    #[test]
+    fn description_writes_after_releasing_affinity_lock() {
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+        let affinity = Arc::new(RwLock::new(hardware.all_processors()));
+        let description = BuiltInGroupDescription {
+            locality: GroupId::System,
+            affinity: Arc::clone(&affinity),
+        };
+        let snapshot = description.snapshot();
+        let mut writer = ReentrantWriter {
+            affinity,
+            output: String::new(),
+        };
+
+        write_description(&mut writer, description.locality, &snapshot).unwrap();
+
+        assert!(!writer.output.is_empty());
     }
 
     #[derive(Debug)]

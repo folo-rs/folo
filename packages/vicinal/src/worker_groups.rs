@@ -158,26 +158,13 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn group_id(&self, locality: GroupId) -> WorkerGroupId {
-        let existing = self
-            .inner
-            .groups
-            .lock()
-            .expect(NEVER_POISONED)
-            .iter()
-            .find(|group| group.state().test_locality() == Some(locality))
-            .map(WorkerGroup::id);
-
-        existing.unwrap_or_else(|| {
-            let group = self.add(locality.to_string());
-            group.state().remember_test_locality(locality);
-            group.id()
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remember_test_locality(&self, group: WorkerGroupId, locality: GroupId) {
-        self.resolve(group).remember_test_locality(locality);
+    pub(crate) fn group_id(&self, _locality: GroupId) -> WorkerGroupId {
+        let groups = self.snapshot();
+        match groups.as_slice() {
+            [group] => group.id(),
+            [] => self.add("synthetic test group").id(),
+            _ => panic!("multi-group fixtures must retain their actual worker group handles"),
+        }
     }
 }
 

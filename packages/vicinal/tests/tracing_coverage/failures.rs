@@ -128,7 +128,7 @@ pub(crate) fn owner_destruction(capture: &TracingCapture) {
             && entry.contains("bound policy destruction canary")
     }));
     assert!(entries.iter().any(|entry| {
-        entry.contains("panic payload destruction failed")
+        entry.contains("worker group description destruction failed")
             && entry.contains("group description destruction canary")
             && entry.contains("vicinal::pool_inner::inner:")
     }));

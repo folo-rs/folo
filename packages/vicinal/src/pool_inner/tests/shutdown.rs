@@ -459,7 +459,7 @@ fn system_post_shutdown_submissions_do_not_expand_or_restart() {
         assert!(state.regular_queue.lock().unwrap().is_empty());
         assert!(state.urgent_queue.lock().unwrap().is_empty());
         assert_eq!(inner.runtime.active_workers(), 0);
-        assert_eq!(state.test_locality(), Some(GroupId::System));
+        assert_eq!(inner.groups.len(), 1);
     });
 }
 

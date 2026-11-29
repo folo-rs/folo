@@ -35,7 +35,7 @@ use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{
     BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime,
-    discard_panic_safely,
+    extract_panic_message,
 };
 
 /// Owns a policy-provided formatter and contains failures from destroying it.
@@ -69,8 +69,19 @@ impl Debug for WorkerGroupDescription {
 
 impl Drop for WorkerGroupDescription {
     fn drop(&mut self) {
-        if let Some(description) = self.description.take() {
-            discard_panic_safely(Box::new(description));
+        if let Some(description) = self.description.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(description)))
+        {
+            let message = extract_panic_message(&payload);
+            let mut failures = PanicFailures::new(payload);
+            failures.record_diagnostic(|| {
+                tracing::error!(
+                    target: POOL_LOG_TARGET,
+                    message,
+                    "worker group description destruction failed"
+                );
+            });
+            drop(failures);
         }
     }
 }
@@ -594,8 +605,6 @@ fn worker_entry(
 /// update requests and participating workers.
 pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
-    #[cfg(test)]
-    test_locality: Mutex<Option<GroupId>>,
 
     pub(crate) urgent_queue: Mutex<VecDeque<ErasedTaskHandle>>,
     pub(crate) regular_queue: Mutex<VecDeque<ErasedTaskHandle>>,
@@ -637,8 +646,6 @@ impl WorkerGroupState {
     pub(crate) fn new(description: impl Display + Send + Sync + 'static) -> Self {
         Self {
             description: WorkerGroupDescription::new(description),
-            #[cfg(test)]
-            test_locality: Mutex::new(None),
             urgent_queue: Mutex::new(VecDeque::new()),
             regular_queue: Mutex::new(VecDeque::new()),
             wake_event: Event::new(),
@@ -662,16 +669,6 @@ impl WorkerGroupState {
             initialization: Mutex::new(()),
             initialization_changed: Condvar::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remember_test_locality(&self, locality: GroupId) {
-        *self.test_locality.lock().expect(NEVER_POISONED) = Some(locality);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_locality(&self) -> Option<GroupId> {
-        *self.test_locality.lock().expect(NEVER_POISONED)
     }
 
     #[cfg_attr(test, mutants::skip)]
