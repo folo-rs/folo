@@ -1,5 +1,6 @@
 //! Failure diagnostics reached through results, captures and retained schedulers.
 
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::mpsc;
 
 use many_cpus::SystemHardware;
@@ -57,11 +58,26 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
 
 /// Verifies that last-owner user-state destruction logs instead of unwinding.
 pub(crate) fn owner_destruction(capture: &TracingCapture) {
+    struct DroppingDescription;
+
+    impl Display for DroppingDescription {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            f.write_str("description")
+        }
+    }
+
+    impl Drop for DroppingDescription {
+        fn drop(&mut self) {
+            panic!("group description destruction canary");
+        }
+    }
+
     #[derive(Debug)]
     struct DroppingPolicy;
 
     impl WorkerPolicy for DroppingPolicy {
-        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            _ = context.groups().add(DroppingDescription);
             Ok(self)
         }
     }
@@ -110,5 +126,10 @@ pub(crate) fn owner_destruction(capture: &TracingCapture) {
     assert!(entries.iter().any(|entry| {
         entry.contains("secondary worker pool infrastructure failure")
             && entry.contains("bound policy destruction canary")
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.contains("panic payload destruction failed")
+            && entry.contains("group description destruction canary")
+            && entry.contains("vicinal::pool_inner::inner:")
     }));
 }

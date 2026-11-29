@@ -23,7 +23,7 @@ struct SingleGroupPolicy;
 
 impl WorkerPolicy for SingleGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         let id = group.id();
 
         let affinity = context.hardware().processors();
@@ -57,7 +57,7 @@ struct ReentrantStartupPolicy {
 
 impl WorkerPolicy for ReentrantStartupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         assert!(
             group
                 .state()
@@ -174,7 +174,7 @@ fn cloning_empty_group_keeps_identity_and_adds_no_workers() {
         )))
         .build()
         .unwrap();
-    let group = pool.inner.groups.add();
+    let group = pool.inner.groups.add("");
     let id = group.id();
     let cloned = group.clone();
 

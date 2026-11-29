@@ -58,7 +58,7 @@ pub(crate) fn worker_loop_with(
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = runtime.pool_id(),
-                    label = state.label.as_ref(),
+                    description = %state.description,
                     worker_index,
                     "executed task"
                 );
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn update_published_during_post_dequeue_callback_precedes_task() {
-        let state = Arc::new(WorkerGroupState::new(Arc::from("updates")));
+        let state = Arc::new(WorkerGroupState::new("updates"));
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
-        let state = Arc::new(WorkerGroupState::new(Arc::from("shutdown-update")));
+        let state = Arc::new(WorkerGroupState::new("shutdown-update"));
         let runtime = PoolRuntime::new(0, "shutdown-update".to_string(), None);
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));

@@ -353,6 +353,7 @@ pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::fmt::Display;
     use std::io::Error as IoError;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::AtomicBool;
@@ -395,6 +396,42 @@ mod tests {
     #[derive(Debug)]
     struct PanickingOwnedPolicy {
         dropped: Sender<()>,
+    }
+
+    /// Verifies group-owned policy formatting can be destroyed through the contained boundary.
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("description")
+        }
+    }
+
+    impl Drop for PanickingDescription {
+        fn drop(&mut self) {
+            panic!("group description destruction failed");
+        }
+    }
+
+    #[derive(Debug)]
+    struct DescriptionPolicy;
+
+    impl WorkerPolicy for DescriptionPolicy {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            let group = context.groups().add(PanickingDescription);
+            Ok(DescriptionBoundPolicy { group: group.id() })
+        }
+    }
+
+    #[derive(Debug)]
+    struct DescriptionBoundPolicy {
+        group: WorkerGroupId,
+    }
+
+    impl BoundPolicy for DescriptionBoundPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            self.group
+        }
     }
 
     impl WorkerPolicy for PanickingOwnedPolicy {
@@ -515,5 +552,19 @@ mod tests {
 
         catch_unwind(AssertUnwindSafe(|| drop(scheduler))).unwrap();
         policy_drop.recv().unwrap();
+    }
+
+    #[test]
+    fn last_owner_contains_group_description_destruction() {
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(DescriptionPolicy)
+            .build()
+            .unwrap();
+
+        catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap();
     }
 }

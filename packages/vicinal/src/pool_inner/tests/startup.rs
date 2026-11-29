@@ -124,7 +124,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
     const WORKERS: u32 = 2;
 
     with_watchdog(move || {
-        let (policy, group_label) = match kind {
+        let (policy, group_locality) = match kind {
             PolicyKind::Processor => (BuiltInWorkerPolicy::per_processor(nz!(WORKERS)), "p0"),
             PolicyKind::MemoryRegion => {
                 (BuiltInWorkerPolicy::per_memory_region(nz!(WORKERS)), "r0")
@@ -177,7 +177,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
         assert_eq!(
             names,
             (0..WORKERS)
-                .map(|i| format!("workers-{group_label}-{i}"))
+                .map(|i| format!("workers-{group_locality}-{i}"))
                 .collect()
         );
         let worker_count = pool.inner.runtime.active_workers();

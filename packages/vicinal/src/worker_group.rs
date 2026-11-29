@@ -2,7 +2,7 @@
 
 use std::any::type_name;
 use std::collections::VecDeque;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
 #[cfg(test)]
@@ -33,7 +33,47 @@ use crate::GroupId;
 use crate::pool_inner::{POOL_LOG_TARGET, worker_loop_with};
 use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
-use crate::{BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime};
+use crate::{
+    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime,
+    discard_panic_safely,
+};
+
+/// Owns a policy-provided formatter and contains failures from destroying it.
+pub(crate) struct WorkerGroupDescription {
+    description: Option<AssertUnwindSafe<Box<dyn Display + Send + Sync>>>,
+}
+
+impl WorkerGroupDescription {
+    fn new(description: impl Display + Send + Sync + 'static) -> Self {
+        Self {
+            description: Some(AssertUnwindSafe(Box::new(description))),
+        }
+    }
+}
+
+impl Display for WorkerGroupDescription {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        self.description
+            .as_deref()
+            .expect("worker group descriptions remain owned until state destruction")
+            .fmt(f)
+    }
+}
+
+impl Debug for WorkerGroupDescription {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(self, f)
+    }
+}
+
+impl Drop for WorkerGroupDescription {
+    fn drop(&mut self) {
+        if let Some(description) = self.description.take() {
+            discard_panic_safely(Box::new(description));
+        }
+    }
+}
 
 /// A handle to a group of workers that share task queues.
 ///
@@ -177,7 +217,7 @@ impl WorkerGroup {
         mut exit: WorkerExitGuard<'_>,
     ) {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // This counter only assigns diagnostic labels; runtime participation publishes the
+            // This counter identifies workers in diagnostics; runtime participation publishes the
             // worker-count handshake separately.
             let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
             // Startup tracing can re-enter submission. Participation is published first so
@@ -249,13 +289,13 @@ impl WorkerGroup {
     // Lifecycle events are covered by the process-isolated tracing integration target; omitting
     // only their emission is not observable through the library-only mutation tests.
     #[cfg_attr(test, mutants::skip)]
-    /// Records the start of a worker with the policy's diagnostic group label.
+    /// Records the start of a worker with the policy's diagnostic group description.
     fn trace_worker_started(&self, worker_index: u32) {
         debug!(
             target: POOL_LOG_TARGET,
             pool_name = self.runtime.pool_name(),
             pool_id = self.runtime.pool_id(),
-            label = self.state.label.as_ref(),
+            description = %self.state.description,
             worker_index,
             "worker thread started"
         );
@@ -264,13 +304,13 @@ impl WorkerGroup {
     // Lifecycle events are covered by the process-isolated tracing integration target; omitting
     // only their emission is not observable through the library-only mutation tests.
     #[cfg_attr(test, mutants::skip)]
-    /// Records the end of a worker with the policy's diagnostic group label.
+    /// Records the end of a worker with the policy's diagnostic group description.
     fn trace_worker_exiting(&self, worker_index: u32) {
         debug!(
             target: POOL_LOG_TARGET,
             pool_name = self.runtime.pool_name(),
             pool_id = self.runtime.pool_id(),
-            label = self.state.label.as_ref(),
+            description = %self.state.description,
             worker_index,
             "worker thread exiting"
         );
@@ -507,7 +547,7 @@ impl Debug for WorkerGroup {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct(type_name::<Self>())
             .field("id", &self.id())
-            .field("label", &self.state.label)
+            .field("description", &self.state.description)
             .field("workers", &self.worker_count())
             .finish_non_exhaustive()
     }
@@ -553,7 +593,9 @@ fn worker_entry(
 /// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
 /// update requests and participating workers.
 pub(crate) struct WorkerGroupState {
-    pub(crate) label: Arc<str>,
+    pub(crate) description: WorkerGroupDescription,
+    #[cfg(test)]
+    test_locality: Mutex<Option<GroupId>>,
 
     pub(crate) urgent_queue: Mutex<VecDeque<ErasedTaskHandle>>,
     pub(crate) regular_queue: Mutex<VecDeque<ErasedTaskHandle>>,
@@ -592,9 +634,11 @@ pub(crate) struct WorkerGroupState {
 }
 
 impl WorkerGroupState {
-    pub(crate) fn new(label: Arc<str>) -> Self {
+    pub(crate) fn new(description: impl Display + Send + Sync + 'static) -> Self {
         Self {
-            label,
+            description: WorkerGroupDescription::new(description),
+            #[cfg(test)]
+            test_locality: Mutex::new(None),
             urgent_queue: Mutex::new(VecDeque::new()),
             regular_queue: Mutex::new(VecDeque::new()),
             wake_event: Event::new(),
@@ -618,6 +662,16 @@ impl WorkerGroupState {
             initialization: Mutex::new(()),
             initialization_changed: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remember_test_locality(&self, locality: GroupId) {
+        *self.test_locality.lock().expect(NEVER_POISONED) = Some(locality);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_locality(&self) -> Option<GroupId> {
+        *self.test_locality.lock().expect(NEVER_POISONED)
     }
 
     #[cfg_attr(test, mutants::skip)]
@@ -691,7 +745,7 @@ mod tests {
     impl WorkerPolicy for NoWorkerPolicy {
         fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
             Ok(BoundNoWorkerPolicy {
-                group: context.groups().add().id(),
+                group: context.groups().add("").id(),
             })
         }
     }

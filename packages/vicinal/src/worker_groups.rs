@@ -1,7 +1,7 @@
 //! Dynamic registry and copyable routing identities for worker groups.
 
 use std::any::type_name;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +48,11 @@ impl WorkerGroups {
         }
     }
 
-    /// Creates a worker group and returns its handle.
+    /// Creates a worker group with an owned diagnostic description.
+    ///
+    /// Vicinal formats the description when a diagnostic needs it. The text may change and need
+    /// not be unique; [`WorkerGroupId`] remains the routing identity. A string literal provides a
+    /// fixed description, and an empty string provides no descriptive text.
     ///
     /// To include a worker in binding-time readiness, reserve it with
     /// [`WorkerGroup::add_worker`] during binding before spawning its thread. Move the returned
@@ -59,26 +63,12 @@ impl WorkerGroups {
     /// Panics if the pool is poisoned. Clean shutdown alone does not prevent group creation.
     #[must_use]
     #[inline]
-    pub fn add(&self) -> WorkerGroup {
-        self.add_labeled("unlabeled")
+    pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
+        self.add_inner(description)
     }
 
-    /// Creates a worker group with a policy-supplied diagnostic label.
-    ///
-    /// The label describes the group in tracing events. It does not route tasks and need not be
-    /// unique.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the pool is poisoned.
-    #[must_use]
-    #[inline]
-    pub fn add_labeled(&self, label: impl Into<Arc<str>>) -> WorkerGroup {
-        self.add_inner(label.into())
-    }
-
-    fn add_inner(&self, label: Arc<str>) -> WorkerGroup {
-        let state = Arc::new(WorkerGroupState::new(label));
+    fn add_inner(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
+        let state = Arc::new(WorkerGroupState::new(description));
         let id = WorkerGroupId {
             owner: self.inner.owner,
             state: NonNull::from(Arc::as_ref(&state)),
@@ -169,18 +159,25 @@ impl WorkerGroups {
 
     #[cfg(test)]
     pub(crate) fn group_id(&self, locality: GroupId) -> WorkerGroupId {
-        // These fixtures use the built-in policy's label to find the group for a locality.
-        let label = locality.to_string();
         let existing = self
             .inner
             .groups
             .lock()
             .expect(NEVER_POISONED)
             .iter()
-            .find(|group| group.state().label.as_ref() == label)
+            .find(|group| group.state().test_locality() == Some(locality))
             .map(WorkerGroup::id);
 
-        existing.unwrap_or_else(|| self.add_labeled(label).id())
+        existing.unwrap_or_else(|| {
+            let group = self.add(locality.to_string());
+            group.state().remember_test_locality(locality);
+            group.id()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remember_test_locality(&self, group: WorkerGroupId, locality: GroupId) {
+        self.resolve(group).remember_test_locality(locality);
     }
 }
 
@@ -322,7 +319,7 @@ mod tests {
         let hardware = || SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
         let first = Pool::builder().hardware(hardware()).build().unwrap();
         let second = Pool::builder().hardware(hardware()).build().unwrap();
-        let foreign = first.inner.groups.add().id();
+        let foreign = first.inner.groups.add("").id();
 
         assert_panics(|| second.inner.groups.resolve(foreign));
     }
@@ -331,7 +328,7 @@ mod tests {
     fn registry_and_group_handles_format() {
         let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
         let pool = Pool::builder().hardware(hardware).build().unwrap();
-        let group = pool.inner.groups.add();
+        let group = pool.inner.groups.add("");
 
         _ = format!("{:?}", pool.inner.groups);
         _ = format!("{group:?}");
@@ -350,7 +347,7 @@ mod tests {
         assert!(groups.is_empty());
         assert_eq!(groups.len(), 0);
 
-        let group = groups.add();
+        let group = groups.add("");
         assert!(!groups.is_empty());
         assert_eq!(groups.len(), 1);
         assert_eq!(

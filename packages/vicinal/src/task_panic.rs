@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use tracing::error;
 
 use crate::TASK_LOG_TARGET;
+use crate::pool_inner::POOL_LOG_TARGET;
 
 // Ordinary payload chains require at most a few attempts. This finite budget prevents a
 // deliberately recursive destructor from turning terminal cleanup into an unbounded panic loop.
@@ -171,7 +172,7 @@ pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
         pending.push_back(replacement);
         if let Err(diagnostic) = catch_unwind(AssertUnwindSafe(|| {
             error!(
-                target: TASK_LOG_TARGET,
+                target: POOL_LOG_TARGET,
                 message,
                 "panic payload destruction failed"
             );

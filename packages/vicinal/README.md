@@ -119,8 +119,10 @@ existing workers can drain the backlog. It has no maximum worker count and never
 Policy selection happens before admission, so `queue_len()` reports existing backlog rather
 than reserving capacity for the current task.
 
-Use `WorkerGroups::add_labeled()` when a group needs a diagnostic label. Labels describe a group
-in tracing events but do not route tasks and need not be unique. Configure a worker with
+Every group is created with a required `Display` description through
+`WorkerGroups::add(description)`.
+Descriptions render on demand in tracing events but do not route tasks and need not be unique or
+fixed. Use `""` when no text is desired. Configure a worker with
 `Worker::on_update(callback)` to apply policy-owned state on entry and at task boundaries. Change
 the state before calling `WorkerGroup::enqueue_update()`; Vicinal wakes idle workers without
 waiting for them or interrupting a running task.

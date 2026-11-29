@@ -46,7 +46,7 @@ impl TestPolicy {
     pub(crate) fn bind_test_policy(self, context: BindContext<'_>) -> Self {
         self.state
             .group
-            .set(context.groups().add())
+            .set(context.groups().add("test"))
             .expect("a test policy is bound once");
         self
     }

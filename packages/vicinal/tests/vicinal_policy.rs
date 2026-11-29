@@ -39,7 +39,7 @@ impl WorkerPolicy for LazySingleGroupPolicy {
 impl BoundPolicy for LazySingleGroupPolicy {
     fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
         *self.group.get_or_init(|| {
-            let group = groups.add();
+            let group = groups.add("");
             _ = spawn({
                 let worker = group.add_worker();
                 move || worker.run()
@@ -63,7 +63,7 @@ struct UpdatingPolicy {
 
 impl WorkerPolicy for UpdatingPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add_labeled("updating");
+        let group = context.groups().add("updating");
         self.group
             .set(group.clone())
             .unwrap_or_else(|_| panic!("the test policy binds its group once"));
@@ -133,7 +133,7 @@ struct ObservedGroupPolicy {
 
 impl WorkerPolicy for ObservedGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add_labeled("late-worker");
+        let group = context.groups().add("late-worker");
         self.group.set(group.clone()).unwrap();
         Ok(BoundUpdatingPolicy { group: group.id() })
     }
@@ -149,7 +149,7 @@ struct UpdateFailurePolicy {
 
 impl WorkerPolicy for UpdateFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add_labeled("failure");
+        let group = context.groups().add("failure");
         self.group.set(group.clone()).unwrap();
         let worker = group.add_worker().on_update({
             let trigger = Arc::clone(&self.trigger);
@@ -176,7 +176,7 @@ struct GatedSetupPolicy {
 
 impl WorkerPolicy for GatedSetupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add_labeled("gated-setup");
+        let group = context.groups().add("gated-setup");
         self.group.set(group.clone()).unwrap();
         Ok(BoundGatedSetupPolicy {
             group,
@@ -229,7 +229,7 @@ struct FailingBindingPolicy {
 
 impl WorkerPolicy for FailingBindingPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let worker = context.groups().add().add_worker();
+        let worker = context.groups().add("").add_worker();
         _ = spawn(move || {
             worker.run();
             self.exited.send(()).unwrap();
@@ -257,7 +257,7 @@ impl BoundPolicy for NeverBound {
 }
 
 #[test]
-fn custom_policy_lazily_creates_and_runs_worker() {
+fn empty_description_custom_policy_still_routes_and_runs_worker() {
     with_watchdog(|| {
         let pool = Pool::builder()
             .hardware(SystemHardware::fake(HardwareBuilder::from_counts(

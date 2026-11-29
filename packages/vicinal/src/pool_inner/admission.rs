@@ -113,7 +113,7 @@ impl PoolInner {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
-                    label = state.label.as_ref(),
+                    description = %state.description,
                     urgent,
                     "spawned task"
                 );
@@ -122,7 +122,7 @@ impl PoolInner {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
-                    label = state.label.as_ref(),
+                    description = %state.description,
                     "abandoned task during shutdown"
                 );
             }

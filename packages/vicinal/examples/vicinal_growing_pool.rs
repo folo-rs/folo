@@ -83,7 +83,7 @@ impl BoundGrowingPolicy {
         context: BindContext<'_>,
         spawn_worker: fn(Worker) -> io::Result<()>,
     ) -> Result<Self, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("growing");
         spawn_worker(group.add_worker()).map_err(BindError::new)?;
         Ok(Self {
             group,

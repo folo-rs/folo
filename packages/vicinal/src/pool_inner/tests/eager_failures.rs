@@ -41,7 +41,7 @@ struct FailingBindingPolicy {
 impl WorkerPolicy for FailingBindingPolicy {
     fn bind(mut self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         if let Some(worker) = self.worker.take() {
-            worker.start(context.groups().add());
+            worker.start(context.groups().add(""));
         }
 
         // Run the fixture's destructor before allocating the error so a panic cannot strand it
@@ -148,7 +148,7 @@ struct PanickingBoundDropPolicy {
 
 impl WorkerPolicy for PanickingBoundDropPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let worker = context.groups().add().add_worker();
+        let worker = context.groups().add("").add_worker();
         _ = spawn(move || worker.run());
         Ok(self)
     }
@@ -176,7 +176,7 @@ struct StartupFailurePolicy {
 
 impl WorkerPolicy for StartupFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         *self.worker_observer.lock().unwrap() = Some(group.clone());
         let (returned, ready) = {
             let mut ready = self.ready.lock().unwrap();
@@ -209,7 +209,7 @@ struct ReturningFailurePolicy;
 
 impl WorkerPolicy for ReturningFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         let (events, failure) = channel();
         assert!(
             group
@@ -243,7 +243,7 @@ struct EagerCustomPolicy;
 
 impl WorkerPolicy for EagerCustomPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         for _ in 0..2 {
             _ = spawn({
                 let worker = group.add_worker();
@@ -275,7 +275,7 @@ struct DroppedWorkerPolicy {
 
 impl WorkerPolicy for DroppedWorkerPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         group.observe_binding_wait(self.waiting);
         self.reserved.send(group.add_worker()).unwrap();
         Ok(BoundCustomPolicy { group: group.id() })

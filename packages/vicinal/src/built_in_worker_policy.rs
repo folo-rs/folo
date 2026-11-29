@@ -2,7 +2,7 @@
 
 use std::any::type_name;
 use std::collections::BTreeSet;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::io;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -293,10 +293,17 @@ impl BoundBuiltInPolicy {
         locality: GroupId,
         affinity: ProcessorSet,
     ) -> PreparedGroup {
-        PreparedGroup {
-            group: registry.add_labeled(locality.to_string()),
+        let affinity = Arc::new(RwLock::new(affinity));
+        let group = registry.add(BuiltInGroupDescription {
             locality,
-            affinity: Arc::new(RwLock::new(affinity)),
+            affinity: Arc::clone(&affinity),
+        });
+        #[cfg(test)]
+        registry.remember_test_locality(group.id(), locality);
+        PreparedGroup {
+            group,
+            locality,
+            affinity,
         }
     }
 
@@ -417,6 +424,27 @@ impl Debug for BoundBuiltInPolicy {
 struct SharedRoute {
     group: WorkerGroup,
     affinity: Arc<RwLock<ProcessorSet>>,
+}
+
+/// Formats a built-in group's current policy-owned permitted processor set.
+struct BuiltInGroupDescription {
+    locality: GroupId,
+    affinity: Arc<RwLock<ProcessorSet>>,
+}
+
+impl Display for BuiltInGroupDescription {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        let affinity = self.affinity.read().expect(NEVER_POISONED);
+        write!(f, "{} [", self.locality)?;
+        let mut processors = affinity.iter();
+        if let Some(first) = processors.next() {
+            write!(f, "{}", first.id())?;
+            for processor in processors {
+                write!(f, ",{}", processor.id())?;
+            }
+        }
+        f.write_str("]")
+    }
 }
 
 /// Collects the state needed to publish one group and start its workers.
