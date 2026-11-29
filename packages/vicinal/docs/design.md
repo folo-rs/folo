@@ -46,9 +46,15 @@ pool settings in a `BindContext`. The call returns the `BoundPolicy` shared by s
 For each submission that reaches routing, `BoundPolicy::select_group()` returns a
 `WorkerGroupId` belonging to the pool. Selection does not guarantee admission.
 
-A policy may add groups during binding or selection and may clone a `WorkerGroups`
-handle to add groups later. A policy can give a group a diagnostic label. The label describes
-the group in traces; it neither identifies a group for routing nor has to be unique.
+A policy creates each group with `WorkerGroups::add(description)` during binding, selection or
+later through a cloned `WorkerGroups` handle. The description implements `Display`. A string
+literal gives the group a fixed description; `""` produces no text. A policy can instead supply
+a value that formats its current state, such as a shared group's permitted processors.
+
+The group can describe itself from creation, even before `bind()` returns. Diagnostics format
+the description when they need it. Its text need not be unique or stay the same: only the
+`WorkerGroupId` identifies the group for routing.
+
 To add a worker, the policy calls `WorkerGroup::add_worker()`, moves the returned `Worker`
 into its thread and calls the blocking `Worker::run()` method. Vicinal then owns task
 execution, worker initialization, failure containment and worker lifetime through shutdown.
