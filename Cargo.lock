@@ -547,9 +547,8 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-github"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
- "cargo-detect-package",
  "cbh_config",
  "cbh_model",
  "clap",
@@ -567,6 +566,7 @@ dependencies = [
  "testing",
  "tick",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -594,22 +594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cargo-detect-package"
-version = "2.0.0"
-dependencies = [
- "clap",
- "mimalloc",
- "mockall",
- "mutants",
- "ohno",
- "serial_test",
- "static_assertions",
- "tempfile",
- "testing",
- "toml",
-]
-
-[[package]]
 name = "cargo-freeze-deps"
 version = "0.1.23"
 dependencies = [
@@ -627,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-release-plan"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "crp_diag",
@@ -1206,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "crp_diag"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "mutants",
  "static_assertions",
@@ -1215,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "crp_native"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "command-group",
  "criterion",
@@ -1238,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "crp_publication"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crp-publication-test-helper",
  "crp_diag",
@@ -1264,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "crp_versioning"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "criterion",
  "crp_diag",
@@ -1282,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "crp_workspace"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "criterion",
  "crp_diag",

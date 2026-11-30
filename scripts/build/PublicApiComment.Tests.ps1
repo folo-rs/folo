@@ -561,6 +561,12 @@ Describe 'Public API GitHub collection' {
                     -HeadBranch feature -HeadSha ('a' * 40) -RunId 123 -RunAttempt 1
             }
         } | Should -Throw '*no longer the latest eligible run*'
+        Should -Invoke Get-PublicApiGitHubCollection -ModuleName PublicApiComment -Times 1 -Exactly `
+            -ParameterFilter {
+                $Field.head_sha -ceq ('a' * 40) -and
+                $Field.event -ceq 'pull_request' -and
+                $Field.status -ceq 'completed'
+            }
     }
 }
 

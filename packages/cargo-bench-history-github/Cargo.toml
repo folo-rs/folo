@@ -2,7 +2,7 @@
 name = "cargo-bench-history-github"
 description = "Unsupported GitHub automation companion for cargo-bench-history; no stable API or CLI"
 publish = true
-version = "0.2.46"
+version = "0.2.47"
 
 authors.workspace = true
 edition.workspace = true
@@ -42,8 +42,6 @@ path = "src/main.rs"
 private-test-util = []
 
 [dependencies]
-# Read-only package ownership is reused without coupling the detector's release version.
-cargo-detect-package = { version = "2.0.0", path = "../cargo-detect-package", default-features = false }
 # Canonical configuration and storage identity are shared behavior, not a shared release group.
 # Compatible requirements keep this companion independently versioned from the core tool.
 cbh_config = { version = "0.7.3", path = "../cbh_config", default-features = false }
@@ -59,6 +57,7 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt", "time"] }
+toml = { workspace = true, features = ["parse", "serde"] }
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }
