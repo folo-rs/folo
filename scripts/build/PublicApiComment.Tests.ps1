@@ -491,6 +491,39 @@ Describe 'Public API GitHub collection' {
 }
 
 Describe 'Public API artifact archive staging' {
+    It 'streams a bounded binary download using the first discovered gh application' {
+        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1).Path
+        $output = Join-Path $TestDrive 'discovered-binary-output.bin'
+        $bytes = [byte[]] @(0, 1, 2, 255)
+        $expression = '$s = [Console]::OpenStandardOutput(); ' +
+            '$b = [byte[]]@(0, 1, 2, 255); $s.Write($b, 0, $b.Length); $s.Flush()'
+
+        $written = InModuleScope PublicApiComment -Parameters @{
+            GhPath = $executable
+            Expression = $expression
+            Output = $output
+            MaximumBytes = $bytes.Length
+        } {
+            # Multiple PATH matches must select the first executable, not stringify the collection.
+            Mock Get-Command {
+                [pscustomobject]@{ Path = $GhPath; Source = $GhPath }
+                [pscustomobject]@{ Path = 'missing-gh'; Source = 'missing-gh' }
+            } -ParameterFilter { $Name -eq 'gh' -and $CommandType -eq 'Application' }
+
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes $MaximumBytes -ArgumentList @(
+                    '-NoProfile', '-NonInteractive', '-Command', $Expression)
+
+            Should -Invoke Get-Command -Times 1 -Exactly `
+                -ParameterFilter { $Name -eq 'gh' -and $CommandType -eq 'Application' }
+        }
+
+        $written | Should -Be $bytes.Length
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
     It 'streams a bounded binary download successfully' {
         $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
             Select-Object -First 1).Path

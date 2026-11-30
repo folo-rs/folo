@@ -449,9 +449,15 @@ function Invoke-PublicApiBoundedGitHubDownload {
         [Parameter(Mandatory)][string] $Endpoint,
         [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][long] $MaximumBytes,
-        [string] $Executable = (Get-Command gh -CommandType Application -ErrorAction Stop).Source,
+        [string] $Executable,
         [string[]] $ArgumentList
     )
+
+    if (-not $PSBoundParameters.ContainsKey('Executable')) {
+        # PATH can expose multiple gh installations; preserve command lookup precedence.
+        $Executable = (Get-Command gh -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1).Path
+    }
 
     $arguments = if ($null -eq $ArgumentList) {
         @('api', $Endpoint, '--method', 'GET')
