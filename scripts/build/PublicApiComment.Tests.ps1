@@ -132,6 +132,7 @@ Describe 'Public API comment rendering' {
         $body | Should -Match '<!-- folo-public-api-diff:v1 -->'
         $body | Should -Match '<!-- folo-public-api-diff-run:v1 run_id=123 run_attempt=1 -->'
         $body | Should -Match 'Compared from merge base \[`bbbbbbbbbbbb`\]'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
         $body | Should -Match 'Simplified output omits blanket, auto-trait and auto-derived implementations\.'
     }
 
@@ -157,6 +158,7 @@ Describe 'Public API comment rendering' {
         $block.Groups[0].Value | Should -Be (
             $block.Groups[1].Value + "text`n" + $toolOutput + "`n" + $block.Groups[1].Value)
         $body | Should -Match '/actions/runs/123/attempts/2'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
     }
 
     It 'persists producer identity independently of rendered links' {
@@ -191,6 +193,7 @@ Describe 'Public API comment rendering' {
 
         $body | Should -Match 'Changed packages: 1'
         $body | Should -Match 'Incomplete packages: 1'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
         $body | Should -Not -Match '``changed``|``broken``'
         [Text.Encoding]::UTF8.GetByteCount($body) | Should -BeLessThan 1000
     }

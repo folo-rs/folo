@@ -259,7 +259,7 @@ function Get-PublicApiCommentHeader {
             "[``$($MergeBaseSha.Substring(0, 12))``]" +
             "(https://github.com/$Repository/commit/$MergeBaseSha)."
     }
-    $lines += 'Target coverage: Linux only. Simplified output omits APIs not present in this target.'
+    $lines += '**Target: Linux.** Simplified output omits APIs not present on this target.'
     $lines += 'Simplified output omits blanket, auto-trait and auto-derived implementations.'
     return $lines
 }
