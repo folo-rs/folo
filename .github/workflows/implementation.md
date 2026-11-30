@@ -120,6 +120,38 @@ an exact hit; letting a setup-only job save first would prevent later compilatio
 that entry. All jobs can still restore it. This switch does not affect saving
 rustup, installed-tool or other environment caches.
 
+## Same-run artifact visibility
+
+Artifact upload completion, run-artifact discovery and transfer readiness are separate observations
+in GitHub Actions. Every repository-owned same-run download uses
+`.github/actions/artifact-download/action.yml`. It calls `Wait-GitHubRunArtifact` in
+`scripts/workflow/ArtifactVisibility.psm1` to freeze exact IDs and names, then lets the pinned
+official `actions/download-artifact` transfer and extract them into isolated staging.
+
+The helper supports artifact ID, exact name and wildcard-pattern selectors. Pattern consumers
+state the complete producer count, and the helper counts distinct artifact names so duplicate
+results from reruns cannot authorize a partial download.
+When a workflow reruns, pattern consumers must map each expected artifact name to its producer job.
+The helper queries the current attempt's jobs and requires its latest visible artifact to have
+been created after that producer started. Producers that did not rerun retain their earlier valid
+artifacts, so failed-job reruns do not rebuild successful matrix legs.
+REST inventory requests use a request timeout. The helper retries missing selection and recognized
+transient request failures within the shared 12-attempt, 5-second policy. Authentication,
+authorization, expiration and malformed responses fail immediately; an exhausted retry budget fails
+explicitly. Archive metadata requests use a 30-second timeout.
+
+After preflight, the action performs one official transfer into isolated `first` staging. A failed
+transfer, or a successful multi-ID transfer missing any frozen name, triggers authenticated REST
+redirect probes for every selected archive. A redirect permits a retry with the workflow token into
+fresh `retry` staging. A persistent 404 permits only one immutable-ID fallback to the official
+same-run service; incomplete multi-ID sets always fail. The action exposes a destination only after
+verifying the complete frozen selection.
+
+The book deployment freezes every exact artifact from the discovered matrix and flattens each
+verified artifact directory into the Pages root; current-attempt producer jobs must expose newer
+metadata while unchanged jobs retain valid inherited artifacts. The benchmark canary freezes and
+transfers the reusable workflow's exact report artifact ID.
+
 ## Benchmark workflow artifacts
 
 Folo delegates its ordinary benchmark job graphs to
@@ -524,18 +556,25 @@ selection and report-shaping functions accept test data without Git or Cargo.
 `public-api-diff-publish.yml` listens only for completed `Public API diff` workflow
 runs. Its job accepts only pull-request runs, checks out
 `github.event.repository.default_branch` and requests Actions-read plus Pull-requests-write.
+Its head-repository/branch concurrency group uses `queue: max`; completed producer runs
+can wait without replacing one another while a publisher is running. GitHub bounds this
+queue, cancels new runs when it is full and orders retained runs by entry into the
+concurrency group rather than producer notification arrival; see
+[GitHub's queue semantics][github-concurrency-queue].
 It downloads the run's `public-api-diff-<run>-<attempt>` artifact into the runner temp
 directory and never checks out or executes the producer head.
 
 `scripts/workflow/PublicApiComment.psm1` owns the version-one artifact contract:
-repository, PR number, base, merge-base and head SHAs, workflow run/attempt and one package list entry
-with `name`, `status` (`changed`, `unchanged` or `error`) and bounded `output`. The
+repository, PR number, base/head SHAs, workflow run/attempt and a `packages` array.
+That array may be empty. Each entry has a unique `name`, `status` (`changed`,
+`unchanged` or `error`) and bounded `output`. The
 publisher does not depend on `workflow_run.pull_requests`, which may be empty for forks.
 It resolves the one open PR whose live head repository and SHA match the completed run.
-The module compares artifact identity fields with immutable workflow inputs and rejects
-malformed text, duplicate package names, stale heads or effective merge bases and duplicate
-publisher-owned marker comments. A base-tip change does not invalidate a report when its merge
-base is unchanged. A marker qualifies as owned only when the body begins with it and
+The module compares artifact identity fields with immutable workflow inputs and verifies
+that the live PR remains open at that head. It recomputes the effective merge base from the
+live base tip and head, rejecting reports based on a different merge base while allowing
+unrelated base-tip advances. It rejects malformed text, duplicate package names and duplicate
+publisher-owned marker comments. A marker qualifies as owned only when the body begins with it and
 `github-actions[bot]` authored the comment. Tool output is rendered through a code fence
 longer than any backtick sequence it contains. Runs larger than the comment limit retain
 bounded scope counts and links to the authoritative artifact; unsuccessful producers keep
@@ -546,8 +585,15 @@ comparison, the publisher preserves any newer or unidentifiable owned result.
 `PublishPublicApiComment.ps1` is the thin workflow entry point. GitHub CLI owns the
 paginated API reads and single create/update write; a failed ambiguous write is
 reconciled by reading the marker-owned comment before the publisher reports failure.
+If the publisher cannot obtain a report, its diagnostic directs maintainers to both the
+producer upload and publisher download steps; this becomes a contract failure only for a
+successful producer. If the publisher obtains and rejects a report, it fails the contract
+regardless of producer conclusion.
 This split keeps token authority in the default-branch workflow even when a fork PR
 produces the report.
+
+[github-concurrency-queue]:
+https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#example-queueing-multiple-pending-runs
 
 ### Workflow lint environment
 

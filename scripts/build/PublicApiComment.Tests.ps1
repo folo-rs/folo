@@ -11,23 +11,31 @@ $PSNativeCommandUseErrorActionPreference = $true
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\workflow\PublicApiComment.psm1') -Force
 
-    function Write-PublicApiArtifact {
-        param(
-            [hashtable] $Change = @{
-                schema_version = 1
-                repository = 'example/repository'
-                pull_request = 42
-                head_sha = ('a' * 40)
-                base_sha = ('c' * 40)
-                merge_base_sha = ('b' * 40)
-                run_id = 123
-                run_attempt = 1
-                packages = @()
-            }
-        )
+    function Get-PublicApiReport {
+        param([hashtable] $Override = @{})
 
+        $report = @{
+            schema_version = 1
+            repository = 'example/repository'
+            pull_request = 42
+            head_sha = ('a' * 40)
+            base_sha = ('c' * 40)
+            merge_base_sha = ('b' * 40)
+            run_id = 123
+            run_attempt = 1
+            packages = @()
+        }
+        foreach ($name in $Override.Keys) {
+            $report[$name] = $Override[$name]
+        }
+        return $report
+    }
+
+    function Write-PublicApiArtifact {
+        param([hashtable] $Override = @{})
+        $report = Get-PublicApiReport -Override $Override
         $path = Join-Path $TestDrive 'public-api-diff.json'
-        $Change | ConvertTo-Json -Depth 10 -Compress | Set-Content -LiteralPath $path -Encoding utf8
+        $report | ConvertTo-Json -Depth 10 -Compress | Set-Content -LiteralPath $path -Encoding utf8
         return $path
     }
 }
@@ -43,40 +51,31 @@ Describe 'Public API artifact validation' {
         @($artifact.packages).Count | Should -Be 0
     }
 
-    It 'rejects event identity supplied by the artifact' {
-        $change = @{
-            schema_version = 1
-            repository = 'example/other'
-            pull_request = 42
-            head_sha = ('a' * 40)
-            base_sha = ('c' * 40)
-            merge_base_sha = ('b' * 40)
-            run_id = 123
-            run_attempt = 1
-            packages = @()
-        }
+    It 'rejects an artifact whose repository does not match the workflow repository' {
         {
-            Read-PublicApiArtifact -Path (Write-PublicApiArtifact -Change $change) `
+            Read-PublicApiArtifact -Path (
+                    Write-PublicApiArtifact -Override @{ repository = 'example/other' }) `
                 -Repository example/repository -PullRequest 42 -RunId 123 -RunAttempt 1 `
                 -HeadSha ('a' * 40)
         } | Should -Throw '*repository*workflow repository*'
     }
 
+    It 'rejects a report object wrapped in a root array' {
+        $path = Join-Path $TestDrive 'wrapped-public-api-diff.json'
+        $json = Get-PublicApiReport | ConvertTo-Json -Depth 10 -Compress
+        "[$json]" | Set-Content -LiteralPath $path -Encoding utf8
+
+        {
+            Read-PublicApiArtifact -Path $path -Repository example/repository `
+                -PullRequest 42 -RunId 123 -RunAttempt 1 -HeadSha ('a' * 40)
+        } | Should -Throw '*one JSON object*'
+    }
+
     It 'rejects duplicate package reports' {
         $package = @{ name = 'sample'; status = 'unchanged'; output = '' }
-        $change = @{
-            schema_version = 1
-            repository = 'example/repository'
-            pull_request = 42
-            head_sha = ('a' * 40)
-            base_sha = ('c' * 40)
-            merge_base_sha = ('b' * 40)
-            run_id = 123
-            run_attempt = 1
-            packages = @($package, $package)
-        }
         {
-            Read-PublicApiArtifact -Path (Write-PublicApiArtifact -Change $change) `
+            Read-PublicApiArtifact -Path (
+                    Write-PublicApiArtifact -Override @{ packages = @($package, $package) }) `
                 -Repository example/repository -PullRequest 42 -RunId 123 -RunAttempt 1 `
                 -HeadSha ('a' * 40)
         } | Should -Throw '*repeats package*'
@@ -98,6 +97,7 @@ Describe 'Public API comment rendering' {
     }
 
     It 'uses a fence that cannot be terminated by tool output' {
+        $toolOutput = 'pub struct Example<T>;' + "`n" + '````'
         $artifact = @{
             repository = 'example/repository'
             head_sha = ('a' * 40)
@@ -105,14 +105,18 @@ Describe 'Public API comment rendering' {
                 @{
                     name = 'sample'
                     status = 'changed'
-                    output = 'pub struct Example<T>;' + "`n" + '````'
+                    output = $toolOutput
                 }
             )
         }
         $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 2 `
             -Conclusion success
 
-        $body | Should -Match '(?m)^`````text$'
+        $block = [regex]::Match($body, '(?m)^(`{3,})text\r?\n(?s:.*?)\r?\n\1$')
+        $block.Success | Should -BeTrue
+        $block.Groups[1].Value.Length | Should -BeGreaterThan 4
+        $block.Groups[0].Value | Should -Be (
+            $block.Groups[1].Value + "text`n" + $toolOutput + "`n" + $block.Groups[1].Value)
         $body | Should -Match '/actions/runs/123/attempts/2'
     }
 
@@ -158,7 +162,11 @@ Describe 'Public API comment reconciliation' {
         Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
             param($Endpoint)
             if ($Endpoint -like '*/pulls/*') {
-                return @{ head = @{ sha = $script:sha }; base = @{ sha = $script:baseSha } }
+                return @{
+                    state = 'open'
+                    head = @{ sha = $script:sha }
+                    base = @{ sha = $script:baseSha }
+                }
             }
             if ($Endpoint -like '*/compare/*') {
                 return @{ merge_base_commit = @{ sha = $script:mergeBaseSha } }
@@ -248,15 +256,59 @@ Describe 'Public API comment reconciliation' {
         Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
             param($Endpoint)
             $null = $Endpoint
-            return @{ head = @{ sha = ('b' * 40) } }
+            return @{ state = 'open'; head = @{ sha = ('b' * 40) } }
         }
         Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha -RunId 123 -RunAttempt 1 `
+                -HeadSha $script:sha -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
                 -Body "$script:marker`nold"
-        } | Should -Throw '*advanced beyond workflow head*'
+        } | Should -Throw '*no longer open at workflow head*'
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
+
+    It 'refuses publication when the head advances during comment collection' {
+        Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
+            param($Endpoint)
+            if ($Endpoint -like '*/pulls/*') {
+                $script:liveHeadLookup++
+                $sha = if ($script:liveHeadLookup -eq 1) { $script:sha } else { ('b' * 40) }
+                return @{ state = 'open'; head = @{ sha = $sha } }
+            }
+            return @{ id = 7; body = $script:publishedBody }
+        }
+        $script:liveHeadLookup = 0
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
+
+        {
+            Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+                -HeadSha $script:sha -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nreplacement"
+        } | Should -Throw '*no longer open at workflow head*'
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
+
+    It 'refuses publication when the pull request closes during comment collection' {
+        Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
+            param($Endpoint)
+            if ($Endpoint -like '*/pulls/*') {
+                $script:liveStateLookup++
+                $state = if ($script:liveStateLookup -eq 1) { 'open' } else { 'closed' }
+                return @{ state = $state; head = @{ sha = $script:sha } }
+            }
+            return @{ id = 7; body = $script:publishedBody }
+        }
+        $script:liveStateLookup = 0
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
+
+        {
+            Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+                -HeadSha $script:sha -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nreplacement"
+        } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
     }
@@ -344,6 +396,7 @@ Describe 'Public API GitHub collection' {
 
     It 'resolves a fork pull request from trusted head identity' {
         Mock gh -ModuleName PublicApiComment {
+            $script:resolvedApiArguments = @($args)
             $global:LASTEXITCODE = 0
             return @'
 [[{
@@ -361,6 +414,9 @@ Describe 'Public API GitHub collection' {
             -HeadRepository contributor/repository -HeadBranch feature -HeadSha ('a' * 40)
 
         $number | Should -Be 42
+        $script:resolvedApiArguments | Should -Contain '--method'
+        $script:resolvedApiArguments | Should -Contain 'GET'
+        $script:resolvedApiArguments | Should -Contain 'head=contributor:feature'
     }
 }
 
@@ -395,7 +451,7 @@ Describe 'Public API publication failure handling' {
                 -HeadSha ('a' * 40) -Conclusion success
         } | Should -Throw
         Should -Invoke Publish-PublicApiPullRequestComment -ModuleName PublicApiComment -Times 1 -Exactly `
-            -ParameterFilter { $Body -match 'artifact was invalid' }
+            -ParameterFilter { $Body -match 'rejected it during validation' }
     }
 
     It 'rejects malformed workflow identity before contacting GitHub' {
@@ -408,6 +464,7 @@ Describe 'Public API publication failure handling' {
                 -RunId 123 -RunAttempt 1 `
                 -HeadSha ('a' * 40) -Conclusion failure
         } | Should -Throw '*owner/name identifier*'
+        Should -Invoke Resolve-PublicApiPullRequest -ModuleName PublicApiComment -Times 0 -Exactly
         Should -Invoke Publish-PublicApiPullRequestComment -ModuleName PublicApiComment -Times 0 -Exactly
     }
 }

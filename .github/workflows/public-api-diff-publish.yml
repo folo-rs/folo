@@ -8,8 +8,12 @@ on:
       - completed
 
 concurrency:
+  # Keep multiple completed-producer notifications pending for this branch without replacing
+  # the latest one. GitHub bounds the concurrency queue and cancels new runs when it is full.
+  # Ref: implementation.md#public-api-diff-publication.
   group: public-api-diff-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   actions: read

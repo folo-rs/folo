@@ -9,8 +9,15 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 $script:PublicApiCommentMarker = '<!-- folo-public-api-diff:v1 -->'
+# These are internal input budgets, not limits advertised by cargo-public-api. The total cap
+# permits several substantial package reports in one artifact while bounding downloaded JSON.
+# The smaller per-package cap prevents one package from consuming the complete input budget.
 $script:MaximumArtifactBytes = 8MB
 $script:MaximumPackageOutputBytes = 2MB
+# GitHub comment limits apply to the final body. Keep the normal rendered report below that
+# boundary and use the compact count-based fallback for exceptionally large API surfaces.
+# The 60 KiB presentation cutoff leaves about 4 KiB below the 64 KiB writer guard. The writer's
+# byte guard is deliberately tighter than the platform's character-oriented limit.
 $script:MaximumCommentBytes = 60KB
 
 function Get-PublicApiJsonProperty {
@@ -67,6 +74,34 @@ function Assert-PublicApiEventIdentity {
     }
 }
 
+function Assert-PublicApiRunIdentity {
+    # Validates all event-bound values that do not require resolving a PR, so malformed trusted
+    # event input cannot trigger a GitHub read before local validation completes.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $HeadRepository,
+        [Parameter(Mandatory)][string] $HeadBranch,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt,
+        [Parameter(Mandatory)][string] $HeadSha
+    )
+
+    if ($Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        $HeadRepository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+        throw 'Workflow and head repositories must be owner/name identifiers.'
+    }
+    if ([string]::IsNullOrWhiteSpace($HeadBranch) -or $HeadBranch -cmatch '[\x00-\x1F]') {
+        throw 'Workflow head branch is missing or contains control characters.'
+    }
+    if ($RunId -le 0 -or $RunAttempt -le 0) {
+        throw 'Workflow run and attempt identities must be positive integers.'
+    }
+    if ($HeadSha -cnotmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
+        throw 'Workflow head SHA must be a full Git object ID.'
+    }
+}
+
 function Read-PublicApiArtifact {
     # Validates the complete producer/publisher exchange before any GitHub write. The publisher
     # must not infer repository, PR or commit identity from user-controlled report content.
@@ -86,7 +121,7 @@ function Read-PublicApiArtifact {
         throw "Public API artifact exceeds the $($script:MaximumArtifactBytes) byte limit."
     }
 
-    $artifact = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
+    $artifact = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
     if ($artifact -isnot [hashtable]) {
         throw 'Public API artifact must contain one JSON object.'
     }
@@ -189,6 +224,32 @@ function Format-PublicApiCodeFence {
     return ('`' * [Math]::Max(3, $longest + 1))
 }
 
+function Get-PublicApiCommentHeader {
+    # Every report state uses one provenance header so marker placement, commit attribution and
+    # rerun links cannot drift between complete, compact and failure comments.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $HeadSha,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt
+    )
+
+    $commitUrl = "https://github.com/$Repository/commit/$HeadSha"
+    $runUrl = "https://github.com/$Repository/actions/runs/$RunId"
+    if ($RunAttempt -gt 1) {
+        $runUrl += "/attempts/$RunAttempt"
+    }
+    return @(
+        $script:PublicApiCommentMarker
+        '## Public API diff'
+        ''
+        "Generated for commit [``$($HeadSha.Substring(0, 12))``]($commitUrl) " +
+            "by [Public API diff]($runUrl)."
+    )
+}
+
 function ConvertTo-PublicApiComment {
     # Renders only validated structured fields. Tool output stays inside a dynamically sized
     # code fence, so report text cannot create comment headings, mentions or the ownership marker.
@@ -202,17 +263,11 @@ function ConvertTo-PublicApiComment {
         [long] $MaximumBytes = $script:MaximumCommentBytes
     )
 
-    $commitUrl = "https://github.com/$($Artifact.repository)/commit/$($Artifact.head_sha)"
-    $runUrl = "https://github.com/$($Artifact.repository)/actions/runs/$RunId"
-    if ($RunAttempt -gt 1) {
-        $runUrl += "/attempts/$RunAttempt"
-    }
-
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add($script:PublicApiCommentMarker)
-    $lines.Add('## Public API diff')
-    $lines.Add('')
-    $lines.Add("Generated for commit [``$($Artifact.head_sha.Substring(0, 12))``]($commitUrl) by [Public API diff]($runUrl).")
+    foreach ($line in @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)) {
+        $lines.Add($line)
+    }
 
     $changed = @($Artifact.packages | Where-Object { $_.status -eq 'changed' })
     $errors = @($Artifact.packages | Where-Object { $_.status -eq 'error' })
@@ -250,13 +305,11 @@ function ConvertTo-PublicApiComment {
         return $body
     }
 
-    # GitHub caps comment bodies. Counts keep the fallback bounded even when a hostile but
-    # schema-valid artifact contains many package names near the per-name limit.
-    $fallback = @(
-        $script:PublicApiCommentMarker
-        '## Public API diff'
-        ''
-        "Generated for commit [``$($Artifact.head_sha.Substring(0, 12))``]($commitUrl) by [Public API diff]($runUrl)."
+    # Counts avoid enumerating arbitrary package names, so this compact fallback remains small
+    # regardless of how many valid package records the accepted artifact contains.
+    $fallback = @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)
+    $fallback += @(
         ''
         "The complete diff exceeds the GitHub comment size limit. View the workflow artifact. " +
             "Changed packages: $($changed.Count). Incomplete packages: $($errors.Count)."
@@ -281,19 +334,13 @@ function ConvertTo-PublicApiFailureComment {
         [Parameter(Mandatory)][string] $Detail
     )
 
-    $commitUrl = "https://github.com/$Repository/commit/$HeadSha"
-    $runUrl = "https://github.com/$Repository/actions/runs/$RunId"
-    if ($RunAttempt -gt 1) {
-        $runUrl += "/attempts/$RunAttempt"
-    }
-    return @(
-        $script:PublicApiCommentMarker
-        '## Public API diff'
-        ''
-        "Generated for commit [``$($HeadSha.Substring(0, 12))``]($commitUrl) by [Public API diff]($runUrl)."
+    $lines = @(Get-PublicApiCommentHeader -Repository $Repository `
+            -HeadSha $HeadSha -RunId $RunId -RunAttempt $RunAttempt)
+    $lines += @(
         ''
         "Public API diff generation did not complete. $Detail See the workflow run for diagnostics."
-    ) -join "`n"
+    )
+    return $lines -join "`n"
 }
 
 function Invoke-PublicApiGitHubJson {
@@ -308,13 +355,23 @@ function Invoke-PublicApiGitHubJson {
     )
 
     $arguments = @('api', $Endpoint, '--method', $Method)
-    $PSNativeCommandUseErrorActionPreference = $false
-    $output = @(if ($null -ne $Body) {
-            $Body | ConvertTo-Json -Depth 20 -Compress | & gh @arguments --input - 2>&1
-        } else {
-            & gh @arguments 2>&1
-        })
-    $exitCode = $LASTEXITCODE
+    $inputJson = if ($null -ne $Body) {
+        $Body | ConvertTo-Json -Depth 20 -Compress
+    } else {
+        $null
+    }
+    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $output = @(if ($null -ne $inputJson) {
+                $inputJson | & gh @arguments --input - 2>&1
+            } else {
+                & gh @arguments 2>&1
+            })
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+    }
     if ($exitCode -ne 0) {
         throw "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $($output -join "`n")"
     }
@@ -328,19 +385,33 @@ function Get-PublicApiGitHubCollection {
     # complete collections without a potentially non-progressing page loop.
     [CmdletBinding()]
     [OutputType([object[]])]
-    param([Parameter(Mandatory)][string] $Endpoint)
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [hashtable] $Field = @{}
+    )
 
     $separator = if ($Endpoint.Contains('?')) { '&' } else { '?' }
     $arguments = @(
         'api'
         "$Endpoint${separator}per_page=100"
+        '--method'
+        'GET'
         '--paginate'
         '--slurp'
     )
-    $PSNativeCommandUseErrorActionPreference = $false
-    $output = @(& gh @arguments 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "GitHub collection read failed (exit $LASTEXITCODE): $($output -join "`n")"
+    foreach ($name in @($Field.Keys | Sort-Object)) {
+        $arguments += @('-f', "$name=$($Field[$name])")
+    }
+    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $output = @(& gh @arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+    }
+    if ($exitCode -ne 0) {
+        throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
     }
     $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     $pages = @($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
@@ -379,38 +450,15 @@ function Resolve-PublicApiPullRequest {
     }
 
     $headOwner = $HeadRepository.Split('/', 2)[0]
-    $PSNativeCommandUseErrorActionPreference = $false
-    $arguments = @(
-        'api'
-        "repos/$Repository/pulls"
-        '--method'
-        'GET'
-        '--paginate'
-        '--slurp'
-        '-f'
-        'state=open'
-        '-f'
-        "head=$headOwner`:$HeadBranch"
-        '-f'
-        'per_page=100'
-    )
-    $output = @(& gh @arguments 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "GitHub pull request resolution failed (exit $LASTEXITCODE): $($output -join "`n")"
-    }
-    $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
-    $pages = @($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
     $pullMatches = @(
-        foreach ($page in $pages) {
-            if ($page -isnot [array]) { throw 'GitHub pull request lookup returned a non-array page.' }
-            foreach ($pull in $page) {
-                if ($pull.state -ceq 'open' -and
-                    $pull.head -is [hashtable] -and
-                    $pull.head.sha -ceq $HeadSha -and
-                    $pull.head.repo -is [hashtable] -and
-                    $pull.head.repo.full_name -ceq $HeadRepository) {
-                    $pull
-                }
+        foreach ($pull in @(Get-PublicApiGitHubCollection -Endpoint "repos/$Repository/pulls" `
+            -Field @{ state = 'open'; head = "$headOwner`:$HeadBranch" })) {
+            if ($pull.state -ceq 'open' -and
+                $pull.head -is [hashtable] -and
+                $pull.head.sha -ceq $HeadSha -and
+                $pull.head.repo -is [hashtable] -and
+                $pull.head.repo.full_name -ceq $HeadRepository) {
+                $pull
             }
         }
     )
@@ -434,10 +482,12 @@ function Assert-PublicApiLiveHead {
 
     $pull = Invoke-PublicApiGitHubJson "repos/$Repository/pulls/$PullRequest"
     if ($pull -isnot [hashtable] -or
+        $pull.state -isnot [string] -or
+        $pull.state -cne 'open' -or
         $pull.head -isnot [hashtable] -or
         $pull.head.sha -isnot [string] -or
         $pull.head.sha -cne $HeadSha) {
-        throw "Pull request $Repository#$PullRequest has advanced beyond workflow head $HeadSha."
+        throw "Pull request $Repository#$PullRequest is no longer open at workflow head $HeadSha."
     }
     if (-not [string]::IsNullOrWhiteSpace($MergeBaseSha)) {
         $liveBaseSha = if ($pull.base -is [hashtable]) { $pull.base.sha } else { $null }
@@ -540,6 +590,8 @@ function Publish-PublicApiPullRequestComment {
         [Parameter(Mandatory)][string] $Body
     )
 
+    # Use bytes for this stricter internal guard. UTF-8 non-ASCII content must remain below the
+    # platform body's character-oriented limit instead of reaching it as unsafe UTF-8 bytes.
     if ([Text.Encoding]::UTF8.GetByteCount($Body) -gt 65536) {
         throw 'Public API comment exceeds the GitHub body limit.'
     }
@@ -607,6 +659,8 @@ function Publish-PublicApiComment {
         [Parameter(Mandatory)][string] $Conclusion
     )
 
+    Assert-PublicApiRunIdentity -Repository $Repository -HeadRepository $HeadRepository `
+        -HeadBranch $HeadBranch -RunId $RunId -RunAttempt $RunAttempt -HeadSha $HeadSha
     $pullRequest = Resolve-PublicApiPullRequest -Repository $Repository `
         -HeadRepository $HeadRepository -HeadBranch $HeadBranch -HeadSha $HeadSha
     Assert-PublicApiEventIdentity -Repository $Repository -PullRequest $pullRequest `
@@ -619,10 +673,14 @@ function Publish-PublicApiComment {
     if (-not (Test-Path -LiteralPath $ArtifactPath -PathType Leaf)) {
         if ($Conclusion -eq 'success') {
             $contractFailure = [InvalidOperationException]::new(
-                'The successful Public API diff workflow did not publish its required artifact.')
+                'The successful Public API diff workflow completed, but its report is ' +
+                'unavailable to the publisher.')
         }
         $body = ConvertTo-PublicApiFailureComment -Repository $Repository -RunId $RunId `
-            -RunAttempt $RunAttempt -HeadSha $HeadSha -Detail 'The producer did not publish a report.'
+            -RunAttempt $RunAttempt -HeadSha $HeadSha `
+            -Detail (
+                'The publisher could not obtain the report. Check both the producer ' +
+                'upload and publisher download steps.')
     } else {
         try {
             $artifact = Read-PublicApiArtifact -Path $ArtifactPath -Repository $Repository `
@@ -634,7 +692,8 @@ function Publish-PublicApiComment {
             $mergeBaseSha = ''
             $contractFailure = $_.Exception
             $body = ConvertTo-PublicApiFailureComment -Repository $Repository -RunId $RunId `
-                -RunAttempt $RunAttempt -HeadSha $HeadSha -Detail 'The producer artifact was invalid.'
+                -RunAttempt $RunAttempt -HeadSha $HeadSha `
+                -Detail 'The publisher obtained the report but rejected it during validation.'
         }
     }
 
