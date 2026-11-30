@@ -6,6 +6,23 @@ macro_rules! nz {
     };
 }
 
+/// Preserves the compile-time expression requirement without adding a negative example to
+/// the user-facing API documentation.
+///
+/// ```compile_fail
+/// use std::num::NonZero;
+///
+/// use new_zealand::nz;
+///
+/// fn runtime_value() -> u64 {
+///     42
+/// }
+///
+/// let value: NonZero<u64> = nz!(runtime_value());
+/// ```
+#[doc(hidden)]
+mod compile_fail_tests {}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
