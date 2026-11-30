@@ -1010,9 +1010,10 @@ the image left it.
 The coding agent uses `copilot-setup-steps.yml` to provision the shared development tooling.
 Code review uses the independent `copilot-code-review.yml` configuration, which
 [takes precedence for reviews](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/request-a-code-review/use-code-review#customizing-copilot-code-reviews-environment).
-Reviews start on a fresh standard GitHub-hosted Ubuntu runner with only a repository checkout:
-no repository-specific tools or dependencies are installed. This keeps review startup fast
-and independent of development-toolchain provisioning without changing the coding environment.
+The full review and its context gathering run on a fresh standard GitHub-hosted Ubuntu
+runner. The setup job checks out the repository without installing repository-specific tools
+or dependencies. This keeps review startup fast and independent of development-toolchain
+provisioning without changing the coding environment.
 
 Standalone setup-validation runs use the workflow name and PR number as their concurrency
 identity, so same-named branches in different forks cannot cancel each other's checks.
