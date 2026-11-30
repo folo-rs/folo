@@ -14,7 +14,9 @@ jobs:
     # Scheduled and manual runs validate merged main, never a PR or fork.
     # Ref: .github/workflows/design.md#scheduled-validation.
     if: github.repository == 'folo-rs/folo' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # Matrix planning reads repository state and emits one JSON output without building tools.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:

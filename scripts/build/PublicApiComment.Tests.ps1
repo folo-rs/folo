@@ -2,7 +2,7 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
 # Protects the trust boundary and idempotence of the workflow_run public-API comment
-# publisher: schema mismatches, stale heads and duplicate markers must never be written.
+# publisher: schema mismatches, stale comparisons and duplicate markers must never be written.
 # Ref: ../../.github/workflows/design.md#public-api-diff-publication.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -12,15 +12,14 @@ BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\workflow\PublicApiComment.psm1') -Force
 
     function Get-PublicApiReport {
-        param(
-            [hashtable] $Override = @{}
-        )
+        param([hashtable] $Override = @{})
 
         $report = @{
             schema_version = 1
             repository = 'example/repository'
             pull_request = 42
             head_sha = ('a' * 40)
+            base_sha = ('c' * 40)
             merge_base_sha = ('b' * 40)
             run_id = 123
             run_attempt = 1
@@ -72,6 +71,7 @@ Describe 'Public API artifact validation' {
             -HeadSha ('a' * 40)
 
         $artifact.repository | Should -BeExactly 'example/repository'
+        $artifact.base_sha | Should -Be ('c' * 40)
         @($artifact.packages).Count | Should -Be 0
     }
 
@@ -122,13 +122,18 @@ Describe 'Public API comment rendering' {
         $artifact = @{
             repository = 'example/repository'
             head_sha = ('a' * 40)
+            merge_base_sha = ('b' * 40)
             packages = @()
         }
         $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 1 `
             -Conclusion success
 
-        $body | Should -Match 'No public API changes\.'
+        $body | Should -Match 'No public API changes\. This result covers the simplified Linux comparison\.'
         $body | Should -Match '<!-- folo-public-api-diff:v1 -->'
+        $body | Should -Match '<!-- folo-public-api-diff-run:v1 run_id=123 run_attempt=1 -->'
+        $body | Should -Match 'Compared from merge base \[`bbbbbbbbbbbb`\]'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
+        $body | Should -Match 'Simplified output omits blanket, auto-trait and auto-derived implementations\.'
     }
 
     It 'uses a fence that cannot be terminated by tool output' {
@@ -153,6 +158,46 @@ Describe 'Public API comment rendering' {
         $block.Groups[0].Value | Should -Be (
             $block.Groups[1].Value + "text`n" + $toolOutput + "`n" + $block.Groups[1].Value)
         $body | Should -Match '/actions/runs/123/attempts/2'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
+    }
+
+    It 'persists producer identity independently of rendered links' {
+        $artifact = @{
+            repository = 'example/repository'
+            head_sha = ('a' * 40)
+            packages = @()
+        }
+        $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 2 `
+            -Conclusion success
+        $changedPresentation = $body.Replace('/actions/runs/123/attempts/2', '/actions/runs/999')
+
+        $identity = InModuleScope PublicApiComment -Parameters @{ Body = $changedPresentation } {
+            Get-PublicApiCommentRunIdentity -Comment @{ body = $Body }
+        }
+
+        $identity.run_id | Should -Be 123
+        $identity.run_attempt | Should -Be 2
+    }
+
+    It 'does not accept a run identity from legacy producer output' {
+        $body = @'
+<!-- folo-public-api-diff:v1 -->
+## Public API diff
+
+Generated for commit [`aaaaaaaaaaaa`](https://github.com/example/repository/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) by [Public API diff](https://github.com/example/repository/actions/runs/123).
+### sample
+
+```text
+<!-- folo-public-api-diff-run:v1 run_id=9223372036854775807 run_attempt=1 -->
+```
+'@
+
+        $identity = InModuleScope PublicApiComment -Parameters @{ Body = $body } {
+            Get-PublicApiCommentRunIdentity -Comment @{ body = $Body }
+        }
+
+        $identity.run_id | Should -Be 123
+        $identity.run_attempt | Should -Be 1
     }
 
     It 'bounds oversized fallback scope and retains incomplete generation status' {
@@ -169,6 +214,7 @@ Describe 'Public API comment rendering' {
 
         $body | Should -Match 'Changed packages: 1'
         $body | Should -Match 'Incomplete packages: 1'
+        $body | Should -Match '\*\*Target: Linux\.\*\*'
         $body | Should -Not -Match '``changed``|``broken``'
         [Text.Encoding]::UTF8.GetByteCount($body) | Should -BeLessThan 1000
     }
@@ -192,10 +238,20 @@ Describe 'Public API comment reconciliation' {
     BeforeEach {
         $script:marker = '<!-- folo-public-api-diff:v1 -->'
         $script:sha = 'a' * 40
+        $script:baseSha = 'b' * 40
+        $script:mergeBaseSha = 'd' * 40
         Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
             param($Endpoint)
             if ($Endpoint -like '*/pulls/*') {
-                return @{ state = 'open'; head = @{ sha = $script:sha } }
+                return @{
+                    state = 'open'
+                    head = @{ sha = $script:sha }
+                    base = @{ sha = $script:baseSha }
+                }
+            }
+            if ($Endpoint -like '*/compare/*') {
+                $script:comparisonEndpoint = $Endpoint
+                return @{ merge_base_commit = @{ sha = $script:mergeBaseSha } }
             }
             if ($Endpoint -like '*/actions/runs/*') {
                 return @{ run_attempt = 1 }
@@ -211,7 +267,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         $comment = Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha `
+            -HeadRepository example/fork -HeadBranch feature `
             -RunId 123 -RunAttempt 1 -Body $body
 
         $comment.body | Should -BeExactly $body
@@ -231,7 +288,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha `
+            -HeadRepository example/fork -HeadBranch feature `
             -RunId 123 -RunAttempt 1 -Body $body
 
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
@@ -257,7 +315,8 @@ Describe 'Public API comment reconciliation' {
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
                 -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
-                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -MergeBaseSha $script:mergeBaseSha -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nreplacement"
         } | Should -Throw '*multiple public API diff marker comments*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -275,7 +334,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha `
+            -HeadRepository example/fork -HeadBranch feature `
             -RunId 123 -RunAttempt 1 -Body $body
 
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
@@ -293,7 +353,7 @@ Describe 'Public API comment reconciliation' {
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
                 -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
-                -RunId 123 -RunAttempt 1 -Body "$script:marker`nold"
+                -MergeBaseSha '' -RunId 123 -RunAttempt 1 -Body "$script:marker`nold"
         } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -315,7 +375,8 @@ Describe 'Public API comment reconciliation' {
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
                 -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
-                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nreplacement"
         } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -337,8 +398,83 @@ Describe 'Public API comment reconciliation' {
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
                 -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
-                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nreplacement"
         } | Should -Throw '*no longer open at workflow head*'
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
+
+    It 'publishes a current comparison after an unrelated base-tip change' {
+        $script:baseSha = 'c' * 40
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
+
+        Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -MergeBaseSha $script:mergeBaseSha -RunId 123 -RunAttempt 1 `
+            -Body "$script:marker`ncurrent"
+
+        $script:comparisonEndpoint |
+            Should -BeExactly "repos/example/repository/compare/$('c' * 40)...$script:sha"
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
+            -ParameterFilter { $Method -eq 'POST' -and $Endpoint -eq 'repos/example/repository/issues/42/comments' }
+    }
+
+    It 'rejects a comparison after the effective merge base changes' {
+        $script:mergeBaseSha = 'e' * 40
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
+
+        {
+            Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -MergeBaseSha ('d' * 40) -RunId 123 -RunAttempt 1 `
+                -Body "$script:marker`nold"
+        } | Should -Throw '*changed merge base since workflow comparison*'
+        $script:comparisonEndpoint |
+            Should -BeExactly "repos/example/repository/compare/$('b' * 40)...$script:sha"
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
+
+    It 'preserves a newer report when an older run has no valid comparison' {
+        $newerBody = ConvertTo-PublicApiComment -Artifact @{
+            repository = 'example/repository'
+            head_sha = $script:sha
+            packages = @()
+        } -RunId 200 -RunAttempt 1 -Conclusion success
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(@{
+                id = 9
+                body = $newerBody
+                user = @{ login = 'github-actions[bot]' }
+            })
+        }
+
+        $comment = Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+            -Body "$script:marker`nolder failure"
+
+        $comment.body | Should -BeExactly $newerBody
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
+
+    It 'preserves an existing report with unknown run identity when a failed run has no artifact' {
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(@{
+                id = 9
+                body = "$script:marker`nlegacy comment"
+                user = @{ login = 'github-actions[bot]' }
+            })
+        }
+
+        $comment = Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -MergeBaseSha '' -RunId 123 -RunAttempt 1 `
+            -Body "$script:marker`nnew failure"
+
+        $comment.body | Should -BeExactly "$script:marker`nlegacy comment"
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
     }
@@ -351,7 +487,8 @@ Describe 'Public API comment reconciliation' {
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha `
+                -HeadRepository example/fork -HeadBranch feature `
                 -RunId 123 -RunAttempt 1 -Body "$script:marker`nold attempt"
         } | Should -Throw '*newer attempt*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
