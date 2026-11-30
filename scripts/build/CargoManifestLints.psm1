@@ -216,17 +216,29 @@ function Get-CargoManifestLintWarning {
         $warnings = foreach (
             $block in [regex]::Split($result.StandardError, '(?m)(?=^warning:)')
         ) {
-            $lint = [regex]::Match(
-                $block,
-                'cargo::(?:manual_readme|non_kebab_case_bins|non_kebab_case_features)')
-            if (-not $lint.Success) {
+            # Cargo can group several lint notices under one rendered warning. Keep each selected
+            # identity; retaining only the first would let one violation hide another.
+            $lints = @(
+                [regex]::Matches(
+                    $block,
+                    'cargo::(?:manual_readme|non_kebab_case_bins|non_kebab_case_features)'
+                ) |
+                    ForEach-Object { $_.Value } |
+                    Sort-Object -Unique
+            )
+            if ($lints.Count -eq 0) {
                 continue
             }
 
             $packageMatches = [regex]::Matches(
                 $block,
                 'packages[\\/]([^\\/]+)[\\/]Cargo\.toml')
-            if ($lint.Value -eq 'cargo::non_kebab_case_features') {
+            foreach ($lint in $lints) {
+                if ($lint -ne 'cargo::non_kebab_case_features') {
+                    $lint
+                    continue
+                }
+
                 $feature = [regex]::Match($block, '(?m)^warning: feature `([^`]+)`')
                 if (
                     $feature.Success -and
@@ -241,8 +253,8 @@ function Get-CargoManifestLintWarning {
                         continue
                     }
                 }
+                $lint
             }
-            $lint.Value
         }
         $warnings = @($warnings | Sort-Object -Unique)
         return $warnings
