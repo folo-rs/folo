@@ -34,6 +34,12 @@ Describe 'Non-Cargo change domains' {
             Analysis = $true
             Workflows = $false
         },
+        @{
+            Path = 'scripts/workflow/GetPublicApiArtifact.ps1'
+            Domains = @('build', 'scheduled')
+            Analysis = $true
+            Workflows = $false
+        },
         @{ Path = 'scripts/build/PublicApiComment.Tests.ps1'; Domains = @('build', 'scheduled'); Analysis = $true; Workflows = $false },
         @{ Path = 'scripts/bench-history/fixtures/result.json'; Domains = @('bench-history'); Analysis = $false; Workflows = $false },
         @{ Path = 'scripts/build/Miri.psm1'; Domains = @('build', 'scheduled'); Analysis = $true; Workflows = $false },

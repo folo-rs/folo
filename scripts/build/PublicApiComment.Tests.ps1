@@ -38,6 +38,30 @@ BeforeAll {
         $report | ConvertTo-Json -Depth 10 -Compress | Set-Content -LiteralPath $path -Encoding utf8
         return $path
     }
+
+    function Write-PublicApiArchive {
+        param([Parameter(Mandatory)][hashtable] $Entry)
+
+        $path = Join-Path $TestDrive "public-api-$([guid]::NewGuid().ToString('n')).zip"
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite)
+        try {
+            $archive = [IO.Compression.ZipArchive]::new(
+                $stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+                foreach ($name in $Entry.Keys) {
+                    $zipEntry = $archive.CreateEntry($name)
+                    $writer = [IO.StreamWriter]::new($zipEntry.Open())
+                    try { $writer.Write($Entry[$name]) }
+                    finally { $writer.Dispose() }
+                }
+            } finally {
+                $archive.Dispose()
+            }
+        } finally {
+            $stream.Dispose()
+        }
+        return $path
+    }
 }
 
 Describe 'Public API artifact validation' {
@@ -55,6 +79,17 @@ Describe 'Public API artifact validation' {
         {
             Read-PublicApiArtifact -Path (
                     Write-PublicApiArtifact -Override @{ repository = 'example/other' }) `
+                -Repository example/repository -PullRequest 42 -RunId 123 -RunAttempt 1 `
+                -HeadSha ('a' * 40)
+        } | Should -Throw '*repository*workflow repository*'
+    }
+
+    It 'rejects a repository array even when every value matches' {
+        {
+            Read-PublicApiArtifact -Path (
+                    Write-PublicApiArtifact -Override @{
+                        repository = @('example/repository', 'example/repository')
+                    }) `
                 -Repository example/repository -PullRequest 42 -RunId 123 -RunAttempt 1 `
                 -HeadSha ('a' * 40)
         } | Should -Throw '*repository*workflow repository*'
@@ -170,6 +205,9 @@ Describe 'Public API comment reconciliation' {
             }
             if ($Endpoint -like '*/compare/*') {
                 return @{ merge_base_commit = @{ sha = $script:mergeBaseSha } }
+            }
+            if ($Endpoint -like '*/actions/runs/*') {
+                return @{ run_attempt = 1 }
             }
             return @{ id = 7; body = $script:publishedBody }
         }
@@ -378,6 +416,35 @@ Describe 'Public API comment reconciliation' {
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
     }
+
+    It 'rejects an obsolete producer attempt for the same live head' {
+        Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
+            param($Endpoint)
+            if ($Endpoint -like '*/pulls/*') {
+                return @{
+                    state = 'open'
+                    head = @{ sha = $script:sha }
+                    base = @{ sha = $script:baseSha }
+                }
+            }
+            if ($Endpoint -like '*/compare/*') {
+                return @{ merge_base_commit = @{ sha = $script:mergeBaseSha } }
+            }
+            if ($Endpoint -like '*/actions/runs/*') {
+                return @{ run_attempt = 2 }
+            }
+            return @{ id = 7; body = $script:publishedBody }
+        }
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
+
+        {
+            Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
+                -HeadSha $script:sha -MergeBaseSha $script:mergeBaseSha `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nold attempt"
+        } | Should -Throw '*newer attempt*'
+        Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
+            -ParameterFilter { $Method -in @('POST', 'PATCH') }
+    }
 }
 
 Describe 'Public API GitHub collection' {
@@ -417,6 +484,61 @@ Describe 'Public API GitHub collection' {
         $script:resolvedApiArguments | Should -Contain '--method'
         $script:resolvedApiArguments | Should -Contain 'GET'
         $script:resolvedApiArguments | Should -Contain 'head=contributor:feature'
+    }
+}
+
+Describe 'Public API artifact archive staging' {
+    It 'extracts exactly the expected JSON without decompressing other entries' {
+        $report = '{"schema_version":1}'
+        $archive = Write-PublicApiArchive -Entry @{ 'public-api-diff.json' = $report }
+        $output = Join-Path $TestDrive 'staged\public-api-diff.json'
+
+        InModuleScope PublicApiComment -Parameters @{
+            Archive = $archive
+            Output = $output
+        } {
+            Expand-PublicApiArtifact -ArchivePath $Archive -OutputPath $Output
+        }
+
+        Get-Content -LiteralPath $output -Raw | Should -BeExactly $report
+    }
+
+    It 'rejects an archive with an unrelated extra entry' {
+        $archive = Write-PublicApiArchive -Entry @{
+            'public-api-diff.json' = '{"schema_version":1}'
+            'padding.bin' = 'unexpected'
+        }
+        $output = Join-Path $TestDrive 'rejected\public-api-diff.json'
+
+        {
+            InModuleScope PublicApiComment -Parameters @{
+                Archive = $archive
+                Output = $output
+            } {
+                Expand-PublicApiArtifact -ArchivePath $Archive -OutputPath $Output
+            }
+        } | Should -Throw '*must contain only public-api-diff.json*'
+        Test-Path -LiteralPath $output | Should -BeFalse
+    }
+
+    It 'rejects oversized artifact metadata before downloading' {
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(@{
+                id = 7
+                name = 'public-api-diff-123-1'
+                expired = $false
+                size_in_bytes = 13MB
+            })
+        }
+        Mock Invoke-PublicApiBoundedGitHubDownload -ModuleName PublicApiComment {}
+
+        {
+            Get-PublicApiArtifact -Repository example/repository -RunId 123 -RunAttempt 1 `
+                -ArtifactName 'public-api-diff-123-1' `
+                -OutputPath (Join-Path $TestDrive 'metadata\public-api-diff.json')
+        } | Should -Throw '*archive byte budget*'
+        Should -Invoke Invoke-PublicApiBoundedGitHubDownload -ModuleName PublicApiComment `
+            -Times 0 -Exactly
     }
 }
 

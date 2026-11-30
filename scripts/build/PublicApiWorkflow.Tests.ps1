@@ -40,7 +40,7 @@ Describe 'Public API workflow contract' {
         $producer | Should -Match "name: $artifact"
         $producer | Should -Match '(?m)^\s+if: always\(\)\r?$'
         $producer | Should -Match 'public-api-diff/public-api-diff\.json'
-        $publisher | Should -Match 'name: public-api-diff-\$\{\{ github\.event\.workflow_run\.id \}\}-\$\{\{ github\.event\.workflow_run\.run_attempt \}\}'
+        $publisher | Should -Match "-ArtifactName 'public-api-diff-\$\{\{ github\.event\.workflow_run\.id \}\}-\$\{\{ github\.event\.workflow_run\.run_attempt \}\}'"
         $publisher | Should -Match 'public-api-diff/public-api-diff\.json'
     }
 }

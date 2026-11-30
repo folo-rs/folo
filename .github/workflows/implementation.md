@@ -561,8 +561,10 @@ can wait without replacing one another while a publisher is running. GitHub boun
 queue, cancels new runs when it is full and orders retained runs by entry into the
 concurrency group rather than producer notification arrival; see
 [GitHub's queue semantics][github-concurrency-queue].
-It downloads the run's `public-api-diff-<run>-<attempt>` artifact into the runner temp
-directory and never checks out or executes the producer head.
+It resolves the exact `public-api-diff-<run>-<attempt>` artifact through trusted GitHub
+metadata, verifies its reported archive size and digest when supplied, bounds the streamed
+download, validates the ZIP entry names and expanded size, and atomically stages only
+`public-api-diff.json`. It never auto-extracts the producer archive or checks out its head.
 
 `scripts/workflow/PublicApiComment.psm1` owns the version-one artifact contract:
 repository, PR number, base/head SHAs, workflow run/attempt and a `packages` array.
@@ -580,7 +582,22 @@ longer than any backtick sequence it contains. Runs larger than the comment limi
 bounded scope counts and links to the authoritative artifact; unsuccessful producers keep
 any valid evidence but qualify it as non-authoritative. The generated run link establishes
 report order so an older run cannot replace a newer result. When a producer has no verifiable
-comparison, the publisher preserves any newer or unidentifiable owned result.
+comparison, the publisher preserves any newer or unidentifiable owned result. Immediately
+before a POST or PATCH, the publisher also reads the producer run and requires its live
+attempt to equal the triggering attempt, preventing an older same-head publication from
+replacing a rerun.
+
+The artifact acceptance policy uses internal budgets rather than cargo-public-api limits:
+the 8 MiB JSON total and 2 MiB per-package caps bound in-memory validation; the 12 MiB ZIP
+cap permits a worst-case report plus archive overhead. The 60 KiB rendered-comment cutoff
+leaves headroom beneath the stricter 65,536-byte writer guard, after which GitHub receives
+a compact count-based summary and the full evidence remains in the artifact.
+
+`GetPublicApiArtifact.ps1` is the trusted download entry point. It refuses unexpected
+artifact identities or metadata over the archive budget, streams the binary into a
+runner-temporary file with an enforced byte cap, validates the optional GitHub digest,
+and checks ZIP entries and expanded bytes before atomically publishing the one expected
+JSON file. The workflow discards that staged path again when acquisition fails.
 
 `PublishPublicApiComment.ps1` is the thin workflow entry point. GitHub CLI owns the
 paginated API reads and single create/update write; a failed ambiguous write is

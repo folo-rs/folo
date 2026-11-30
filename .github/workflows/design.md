@@ -143,11 +143,12 @@ A separate `workflow_run` workflow is the only comment writer. GitHub runs it fr
 trusted default branch, not from the completed run's head. Before writing, its PowerShell
 publisher resolves the unique open PR from the completed run's head repository, branch
 and SHA, which also covers fork runs whose `workflow_run.pull_requests` array is empty.
-It validates the artifact schema and workflow identity, verifies the live PR is still
-open at the completed run's head SHA and effective merge base, and renders only validated
-fields and tool output. A base-tip change alone does not invalidate a report when the merge
-base is unchanged. A hidden marker at the start of a `github-actions[bot]` comment identifies
-publisher ownership;
+It validates the artifact schema and workflow identity, verifies the live PR is still open
+at the completed run's head SHA and effective merge base, and requires the producer run's
+live attempt to match the triggering attempt before any comment write. A base-tip change alone
+does not invalidate a report when the merge base is unchanged. It renders only validated
+fields and tool output. A hidden marker at the start of a `github-actions[bot]` comment
+identifies publisher ownership;
 user-authored marker copies are ignored, while duplicate publisher ownership fails
 visibly. Older runs cannot replace a newer report, and failures without a verifiable
 comparison cannot replace a newer or unidentifiable report. Ambiguous writes are reconciled
