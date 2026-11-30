@@ -67,7 +67,7 @@ already been applied. History collection omits `packages` and retains its config
 
 For history and PR, a fork event instead emits the matrix/namespace outputs, `skipped=true`,
 `skip-reason=fork-pull-request`, `skip-all=true` and an empty `packages`; it emits no
-head/base outputs and starts no Git/Cargo/detector work. This policy skip does not authorize
+head/base outputs and starts no Git or Cargo work. This policy skip does not authorize
 empty-scope publication. Successful non-skipped preparation emits `skipped=false`.
 The workflow retains its same-repository selection independently.
 
@@ -90,12 +90,11 @@ Execution checks out the resolved range end, while configuration and source-buil
 from the invocation checkout.
 
 Backfill preparation emits no head/base, package CSV, empty-scope flag or collection-job prefix.
-Its fork skip starts no Git/Cargo/detector work. Backfill produces neither collection receipts
+Its fork skip starts no Git or Cargo work. Backfill produces neither collection receipts
 nor analysis reports; optional completion evidence describes collection accounting only.
 
-There is no detector executable argument or installation role for this helper: the companion
-uses the detector's read-only in-workspace library query. Existing receipt and analysis
-preparation commands remain unchanged.
+There is no detector executable argument or installation role for this helper: Cargo metadata
+provides workspace membership and package identities.
 
 ## Input file and paths
 
