@@ -39,6 +39,7 @@ try {
 $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json -AsHashtable
 $baselineWorktree = Join-Path ([IO.Path]::GetTempPath()) "public-api-base-$([guid]::NewGuid())"
 git worktree add --quiet --detach $baselineWorktree $mergeBase
+$reportFailure = $null
 try {
     Push-Location $baselineWorktree
     try {
@@ -115,15 +116,23 @@ try {
             }
         }
 
+    $report = Compress-PublicApiReport -Report $report
     $json = $report | ConvertTo-Json -Depth 20
-    if ([Text.Encoding]::UTF8.GetByteCount($json) -gt 8MB) {
-        throw 'Public API report exceeds the publisher artifact size limit.'
-    }
     [IO.Directory]::CreateDirectory((Split-Path -Parent $ArtifactPath)) | Out-Null
     [IO.File]::WriteAllText($ArtifactPath, $json, [Text.UTF8Encoding]::new($false))
     if (@($report.packages | Where-Object { $_.status -eq 'error' }).Count -gt 0) {
         throw 'One or more public API diffs failed. See the report and workflow log.'
     }
+} catch {
+    $reportFailure = $_.Exception
+    throw
 } finally {
-    git worktree remove --force $baselineWorktree
+    try {
+        git worktree remove --force $baselineWorktree
+    } catch {
+        if ($null -eq $reportFailure) { throw }
+        throw [AggregateException]::new(
+            "Public API report generation and cleanup of '$baselineWorktree' both failed.",
+            [Exception[]] @($reportFailure, $_.Exception))
+    }
 }

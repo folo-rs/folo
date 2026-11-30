@@ -82,6 +82,17 @@ function Select-PublicApiPackage {
     foreach ($name in $Affected) {
         if ($eligible.Contains($name) -and $selected.Add($name)) { $name }
     }
+    $headLibraries = [Collections.Generic.HashSet[string]]::new(
+        [string[]] @(
+            Get-PublicApiWorkspaceLibraryPackage -Metadata $Metadata |
+                ForEach-Object { $_.name }
+        ), [StringComparer]::Ordinal)
+    # cargo-delta can omit a deleted package before its removed-package wrapper sees the result.
+    # A baseline publishable library missing from the head library set is itself proof that its
+    # API changed, so include it even when delta did not report its name.
+    foreach ($name in @(Get-PublicApiLibraryName -Metadata $BaselineMetadata)) {
+        if (-not $headLibraries.Contains($name) -and $selected.Add($name)) { $name }
+    }
 }
 
 function ConvertTo-PublicApiOneSidedDiff {
@@ -195,7 +206,41 @@ function Get-PublicApiReport {
     }
 }
 
+function Compress-PublicApiReport {
+    # The publisher accepts bounded JSON, but several individually valid package outputs can still
+    # exceed the aggregate budget after serialization. Replace the largest outputs with explicit
+    # package errors until the complete artifact fits, retaining every package name and status.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][hashtable] $Report,
+        [long] $MaximumBytes = 8MB
+    )
+
+    $json = $Report | ConvertTo-Json -Depth 20
+    while ([Text.Encoding]::UTF8.GetByteCount($json) -gt $MaximumBytes) {
+        $diagnostic = 'Output omitted because the aggregate public API report exceeds 8 MiB.'
+        $candidate = @($Report.packages |
+            Where-Object {
+                [Text.Encoding]::UTF8.GetByteCount([string]$_.output) -gt
+                    [Text.Encoding]::UTF8.GetByteCount($diagnostic)
+            } |
+            Sort-Object @{
+                Expression = { [Text.Encoding]::UTF8.GetByteCount([string]$_.output) }
+                Descending = $true
+            } |
+            Select-Object -First 1)
+        if ($candidate.Count -eq 0) {
+            throw "Public API report exceeds the $MaximumBytes byte publisher artifact limit."
+        }
+        $candidate[0].status = 'error'
+        $candidate[0].output = $diagnostic
+        $json = $Report | ConvertTo-Json -Depth 20
+    }
+    return $Report
+}
+
 Export-ModuleMember -Function Get-PublicApiDeltaConfig, Select-PublicApiPackage, `
     Get-PublicApiLibraryName, Get-PublicApiWorkspaceLibraryPackage, `
     ConvertTo-PublicApiOneSidedDiff, `
-    ConvertTo-PublicApiPackageReport, Get-PublicApiReport
+    ConvertTo-PublicApiPackageReport, Get-PublicApiReport, Compress-PublicApiReport

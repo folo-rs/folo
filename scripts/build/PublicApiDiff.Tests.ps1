@@ -60,8 +60,8 @@ Describe 'Public API producer' {
                     'new-target', 'removed-target', 'deleted') -Metadata $metadata `
                 -BaselineMetadata $baseline) |
             Should -Be @('lib-a', 'binary', 'macro', 'new-target', 'removed-target', 'deleted')
-        @(Select-PublicApiPackage -Affected @() -Metadata $metadata -BaselineMetadata $baseline).Count |
-            Should -Be 0
+        @(Select-PublicApiPackage -Affected @() -Metadata $metadata -BaselineMetadata $baseline) |
+            Should -Be @('binary', 'removed-target', 'deleted')
     }
 
     It 'keeps target presence independent from publication policy changes' {
@@ -119,6 +119,25 @@ Describe 'Public API producer' {
         $output | Should -Match '(?m)^-pub struct RemovedType;$'
         (ConvertTo-PublicApiPackageReport -Name sample -Output $output -ExitCode 0).status |
             Should -Be 'changed'
+    }
+
+    It 'compacts oversized aggregate output while retaining every package' {
+        $report = @{
+            packages = @(
+                @{ name = 'one'; status = 'changed'; output = 'a' * 200 }
+                @{ name = 'two'; status = 'changed'; output = 'b' * 100 }
+            )
+        }
+
+        $compacted = Compress-PublicApiReport -Report $report -MaximumBytes 400
+
+        @($compacted.packages).Count | Should -Be 2
+        $compacted.packages[0].status | Should -Be 'error'
+        $compacted.packages[0].output |
+            Should -BeExactly 'Output omitted because the aggregate public API report exceeds 8 MiB.'
+        $compacted.packages[1].status | Should -Be 'changed'
+        [Text.Encoding]::UTF8.GetByteCount(($compacted | ConvertTo-Json -Depth 20)) |
+            Should -BeLessOrEqual 400
     }
 
     It 'retains all package results after a generation failure' {

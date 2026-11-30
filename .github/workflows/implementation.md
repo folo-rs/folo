@@ -541,16 +541,21 @@ event base and head to compute the merge base. The existing Cargo delta analysis
 affected packages against that commit. Live Cargo metadata limits the report to publishable
 workspace libraries present at either comparison revision. It tracks library-target presence
 independently from publication policy, so changing `publish` cannot create a false one-sided
-API diff. A temporary delta configuration
+API diff. Baseline publishable libraries absent from the head are included even when cargo-delta
+does not return a deleted package name. A temporary delta configuration
 binds its Git change detection to the same commit as the baseline snapshot, independent of the
 default `origin/main` setting.
 The pinned nightly and `cargo-public-api` compare each selected package with simplified output
 and all features on the Linux runner. The generated comment identifies this target scope;
-platform-gated APIs for other targets are not included. A library target present at only one
+platform-gated APIs for other targets are not included. It also labels the simplified filter,
+which excludes blanket, auto-trait and auto-derived implementations. A library target present at only one
 revision is represented against an empty API, preserving additions and removals. Its in-place
 commit checkouts require temporary output files outside the checkout. The producer continues
 after package errors, writes their reports and then fails the job. Setup and selection failures
-leave no report, which the publisher reports as an incomplete run.
+leave no report, which the publisher reports as an incomplete run. If individually valid
+package reports would exceed the aggregate 8 MiB artifact budget, the producer replaces the
+largest outputs with package-level limit errors until the complete report fits. Baseline
+worktree cleanup cannot hide a primary generation failure; both errors are reported together.
 
 The PowerShell producer shares the publisher's failure-reporting boundary: it must record
 individual Rust tool failures without depending on compiling another Rust helper. Its pure
@@ -583,8 +588,10 @@ publisher-owned marker comments. A marker qualifies as owned only when the body 
 `github-actions[bot]` authored the comment. Tool output is rendered through a code fence
 longer than any backtick sequence it contains. Runs larger than the comment limit retain
 bounded scope counts and links to the authoritative artifact; unsuccessful producers keep
-any valid evidence but qualify it as non-authoritative. The generated run link establishes
-report order so an older run cannot replace a newer result. When a producer has no verifiable
+any valid evidence but qualify it as non-authoritative. A hidden run-and-attempt record
+establishes report order independently of presentation, with legacy run-link parsing retained
+while older comments remain. The rendered header identifies the merge-base commit used for
+the comparison. An older run cannot replace a newer result. When a producer has no verifiable
 comparison, the publisher preserves any newer or unidentifiable owned result. Immediately
 before a POST or PATCH, the publisher also reads the producer run and requires its live
 attempt to equal the triggering attempt, preventing an older same-head publication from

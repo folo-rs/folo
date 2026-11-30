@@ -7,10 +7,12 @@ For repository-specific action release coordination, see
 
 ## Creating GitHub pull requests
 
+Every open PR, including a draft, runs the Public API diff workflow when it is opened.
 Every submitted PR is expected to have a current sticky **Public API diff** comment
-generated from its merge base to its head. The comment is authoritative; do not copy
-API diffs into the PR description, where they can become stale. The automation explicitly
-reports when there are no public API changes.
+generated from its merge base to its head. A successful, current comment is authoritative
+for the reported simplified Linux comparison; incomplete or failed reports are explicitly
+marked as non-authoritative. Do not copy API diffs into the PR description, where they can
+become stale. The automation explicitly reports when that comparison has no public API changes.
 
 When creating PRs with `gh pr create`, do not pass the `--body` flag with an
 inline string because PowerShell mangles backticks and special characters.

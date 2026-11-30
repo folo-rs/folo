@@ -237,7 +237,8 @@ function Get-PublicApiCommentHeader {
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][string] $HeadSha,
         [Parameter(Mandatory)][long] $RunId,
-        [Parameter(Mandatory)][long] $RunAttempt
+        [Parameter(Mandatory)][long] $RunAttempt,
+        [AllowEmptyString()][string] $MergeBaseSha = ''
     )
 
     $commitUrl = "https://github.com/$Repository/commit/$HeadSha"
@@ -245,14 +246,22 @@ function Get-PublicApiCommentHeader {
     if ($RunAttempt -gt 1) {
         $runUrl += "/attempts/$RunAttempt"
     }
-    return @(
+    $lines = @(
         $script:PublicApiCommentMarker
+        "<!-- folo-public-api-diff-run:v1 run_id=$RunId run_attempt=$RunAttempt -->"
         '## Public API diff'
         ''
         "Generated for commit [``$($HeadSha.Substring(0, 12))``]($commitUrl) " +
             "by [Public API diff]($runUrl)."
-        'Target coverage: Linux only. APIs gated to other platforms are not included.'
     )
+    if (-not [string]::IsNullOrWhiteSpace($MergeBaseSha)) {
+        $lines += "Compared from merge base " +
+            "[``$($MergeBaseSha.Substring(0, 12))``]" +
+            "(https://github.com/$Repository/commit/$MergeBaseSha)."
+    }
+    $lines += 'Target coverage: Linux only. Simplified output omits APIs not present in this target.'
+    $lines += 'Simplified output omits blanket, auto-trait and auto-derived implementations.'
+    return $lines
 }
 
 function ConvertTo-PublicApiComment {
@@ -268,9 +277,15 @@ function ConvertTo-PublicApiComment {
         [long] $MaximumBytes = $script:MaximumCommentBytes
     )
 
+    $mergeBaseSha = if ($Artifact.ContainsKey('merge_base_sha')) {
+        [string]$Artifact.merge_base_sha
+    } else {
+        ''
+    }
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($line in @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
-            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)) {
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt `
+            -MergeBaseSha $mergeBaseSha)) {
         $lines.Add($line)
     }
 
@@ -278,7 +293,7 @@ function ConvertTo-PublicApiComment {
     $errors = @($Artifact.packages | Where-Object { $_.status -eq 'error' })
     if ($changed.Count -eq 0 -and $errors.Count -eq 0) {
         $lines.Add('')
-        $lines.Add('No public API changes.')
+        $lines.Add('No public API changes. This result covers the simplified Linux comparison.')
     } else {
         foreach ($package in $changed) {
             $text = $package.output.Trim()
@@ -313,7 +328,8 @@ function ConvertTo-PublicApiComment {
     # Counts avoid enumerating arbitrary package names, so this compact fallback remains small
     # regardless of how many valid package records the accepted artifact contains.
     $fallback = @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
-            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt `
+            -MergeBaseSha $mergeBaseSha)
     $fallback += @(
         ''
         "The complete diff exceeds the GitHub comment size limit. View the workflow artifact. " +
@@ -741,22 +757,40 @@ function Assert-PublicApiLiveHead {
 }
 
 function Get-PublicApiCommentRunIdentity {
-    # The generated header precedes every artifact-controlled line, so its run link identifies
-    # the trusted publisher execution even when the report body contains arbitrary tool output.
+    # A publisher-owned hidden record identifies the completed producer run independently of
+    # presentation text. Legacy comments retain link parsing until they are replaced.
     [CmdletBinding()]
     [OutputType([hashtable])]
     param([Parameter(Mandatory)][hashtable] $Comment)
 
     if ($Comment.body -isnot [string]) { return $null }
-    $lines = @($Comment.body -split "`r?`n", 5)
-    if ($lines.Count -lt 4 -or
-        $lines[0] -cne $script:PublicApiCommentMarker -or
-        $lines[1] -cne '## Public API diff' -or
-        $lines[2] -cne '') {
+    $lines = @($Comment.body -split "`r?`n", 10)
+    if ($lines.Count -eq 0 -or $lines[0] -cne $script:PublicApiCommentMarker) {
         return $null
     }
 
-    if (-not $lines[3].StartsWith('Generated for commit ', [StringComparison]::Ordinal)) {
+    $identityPattern = '^<!-- folo-public-api-diff-run:v1 run_id=(?<run>[1-9][0-9]*) ' +
+        'run_attempt=(?<attempt>[1-9][0-9]*) -->$'
+    $identityMatch = $null
+    foreach ($line in $lines) {
+        $match = [regex]::Match($line, $identityPattern)
+        if ($match.Success) {
+            $identityMatch = $match
+            break
+        }
+    }
+    if ($null -ne $identityMatch) {
+        [long]$runId = 0
+        [long]$runAttempt = 0
+        if (-not [long]::TryParse($identityMatch.Groups['run'].Value, [ref]$runId) -or
+            -not [long]::TryParse($identityMatch.Groups['attempt'].Value, [ref]$runAttempt)) {
+            return $null
+        }
+        return @{ run_id = $runId; run_attempt = $runAttempt }
+    }
+
+    if ($lines.Count -lt 4 -or $lines[1] -cne '## Public API diff' -or $lines[2] -cne '' -or
+        -not $lines[3].StartsWith('Generated for commit ', [StringComparison]::Ordinal)) {
         return $null
     }
     $pattern = '\[Public API diff\]\(https://github\.com/[^/]+/[^/]+/actions/runs/'

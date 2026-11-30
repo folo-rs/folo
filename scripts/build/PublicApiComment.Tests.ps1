@@ -122,14 +122,17 @@ Describe 'Public API comment rendering' {
         $artifact = @{
             repository = 'example/repository'
             head_sha = ('a' * 40)
+            merge_base_sha = ('b' * 40)
             packages = @()
         }
         $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 1 `
             -Conclusion success
 
-        $body | Should -Match 'No public API changes\.'
+        $body | Should -Match 'No public API changes\. This result covers the simplified Linux comparison\.'
         $body | Should -Match '<!-- folo-public-api-diff:v1 -->'
-        $body | Should -Match 'Target coverage: Linux only\. APIs gated to other platforms are not included\.'
+        $body | Should -Match '<!-- folo-public-api-diff-run:v1 run_id=123 run_attempt=1 -->'
+        $body | Should -Match 'Compared from merge base \[`bbbbbbbbbbbb`\]'
+        $body | Should -Match 'Simplified output omits blanket, auto-trait and auto-derived implementations\.'
     }
 
     It 'uses a fence that cannot be terminated by tool output' {
@@ -154,6 +157,24 @@ Describe 'Public API comment rendering' {
         $block.Groups[0].Value | Should -Be (
             $block.Groups[1].Value + "text`n" + $toolOutput + "`n" + $block.Groups[1].Value)
         $body | Should -Match '/actions/runs/123/attempts/2'
+    }
+
+    It 'persists producer identity independently of rendered links' {
+        $artifact = @{
+            repository = 'example/repository'
+            head_sha = ('a' * 40)
+            packages = @()
+        }
+        $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 2 `
+            -Conclusion success
+        $changedPresentation = $body.Replace('/actions/runs/123/attempts/2', '/actions/runs/999')
+
+        $identity = InModuleScope PublicApiComment -Parameters @{ Body = $changedPresentation } {
+            Get-PublicApiCommentRunIdentity -Comment @{ body = $Body }
+        }
+
+        $identity.run_id | Should -Be 123
+        $identity.run_attempt | Should -Be 2
     }
 
     It 'bounds oversized fallback scope and retains incomplete generation status' {
@@ -205,6 +226,7 @@ Describe 'Public API comment reconciliation' {
                 }
             }
             if ($Endpoint -like '*/compare/*') {
+                $script:comparisonEndpoint = $Endpoint
                 return @{ merge_base_commit = @{ sha = $script:mergeBaseSha } }
             }
             if ($Endpoint -like '*/actions/runs/*') {
@@ -368,6 +390,8 @@ Describe 'Public API comment reconciliation' {
             -MergeBaseSha $script:mergeBaseSha -RunId 123 -RunAttempt 1 `
             -Body "$script:marker`ncurrent"
 
+        $script:comparisonEndpoint |
+            Should -BeExactly "repos/example/repository/compare/$('c' * 40)...$script:sha"
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
             -ParameterFilter { $Method -eq 'POST' -and $Endpoint -eq 'repos/example/repository/issues/42/comments' }
     }
@@ -382,6 +406,8 @@ Describe 'Public API comment reconciliation' {
                 -MergeBaseSha ('d' * 40) -RunId 123 -RunAttempt 1 `
                 -Body "$script:marker`nold"
         } | Should -Throw '*changed merge base since workflow comparison*'
+        $script:comparisonEndpoint |
+            Should -BeExactly "repos/example/repository/compare/$('b' * 40)...$script:sha"
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
     }
