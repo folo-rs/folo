@@ -67,15 +67,15 @@ mod tests {
 
     #[test]
     fn criterion_injects_nothing() {
-        assert!(injected_env(Engine::Criterion).is_empty());
+        assert_eq!(injected_env(Engine::Criterion), Vec::new());
     }
 
     #[test]
     fn auto_emitting_engines_inject_nothing() {
         // `alloc_tracker` and `all_the_time` write their JSON on `Session` drop,
         // so neither needs any environment variable injected.
-        assert!(injected_env(Engine::AllocTracker).is_empty());
-        assert!(injected_env(Engine::AllTheTime).is_empty());
+        assert_eq!(injected_env(Engine::AllocTracker), Vec::new());
+        assert_eq!(injected_env(Engine::AllTheTime), Vec::new());
     }
 
     #[test]

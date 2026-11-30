@@ -156,7 +156,10 @@ try {
         .count(),
         1
     );
-    assert!(run(fixture.root.path(), "git", &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        run(fixture.root.path(), "git", &["status", "--porcelain"]),
+        ""
+    );
 }
 
 #[test]

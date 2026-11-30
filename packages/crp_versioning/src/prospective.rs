@@ -622,15 +622,15 @@ mod tests {
         let root = Path::new("candidate");
         let original = Path::new("original");
         let paths = ["Cargo.toml", "Cargo.lock", "member/Cargo.toml"].map(|path| root.join(path));
-        assert!(
+        assert_eq!(
             capture_artifacts(
                 root,
                 original,
                 paths.iter().map(PathBuf::as_path).collect(),
                 |_| Ok("same".to_owned())
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            Vec::new()
         );
     }
 

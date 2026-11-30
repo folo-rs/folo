@@ -434,7 +434,7 @@ fn cargo(fixture: &Repository, args: &[&str]) {
         assert_eq!(assertions, lease_count);
         assert_eq!(tokens.len(), lease_count);
         assert_eq!(leases.2, Vec::<String>::new());
-        assert!(!tokens.is_empty());
+        assert_ne!(tokens, Vec::<String>::new());
         tokens.sort();
         revoked.sort();
         assert_eq!(tokens, revoked);

@@ -629,7 +629,7 @@ mod tests {
 
         assert!(error.find_source::<ResolveRefFailedError>().is_some());
         assert!(error.find_source::<io::Error>().is_some());
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]

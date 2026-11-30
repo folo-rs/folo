@@ -44,7 +44,7 @@ fn version_reports_the_installed_application_without_a_workspace() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
-        assert!(stderr(&output).is_empty());
+        assert_eq!(stderr(&output), "");
         assert_eq!(
             stdout(&output).trim(),
             format!("cargo-release-plan {}", env!("CARGO_PKG_VERSION"))
@@ -63,7 +63,7 @@ fn version_query_reports_schemas_without_repository_or_identity_inputs() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
-        assert!(stderr(&output).is_empty());
+        assert_eq!(stderr(&output), "");
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             document.get("tool_version").unwrap(),
@@ -102,7 +102,7 @@ fn publishing_identity_check_does_not_select_a_local_credential_fallback() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(stdout(&output).is_empty());
+    assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("ACTIONS_ID_TOKEN_REQUEST_URL"));
     for token in [registry_token, crates_io_token] {
         assert!(!stdout(&output).contains(token));
@@ -125,8 +125,8 @@ fn passing_check_writes_stdout_and_exits_success() {
     let output = release_plan(&["check", "--release-history", &base], Some(&fixture));
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(!stdout(&output).is_empty());
-    assert!(stderr(&output).is_empty());
+    assert_ne!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
 }
 
 #[cfg_attr(miri, ignore)] // Spawns the compiled binary, git, and cargo; Miri cannot emulate that.
@@ -167,7 +167,7 @@ fn failing_check_writes_stderr_and_exits_failure() {
 
     assert!(!output.status.success());
     assert!(stderr(&output).contains("needs-increment"));
-    assert!(stdout(&output).is_empty());
+    assert_eq!(stdout(&output), "");
 }
 
 #[cfg_attr(miri, ignore)] // Spawns the compiled binary and git; Miri cannot emulate that.
@@ -183,7 +183,7 @@ fn operational_error_writes_stderr_and_exits_failure() {
 
     assert!(!output.status.success());
     assert!(stderr(&output).contains("Error:"));
-    assert!(stdout(&output).is_empty());
+    assert_eq!(stdout(&output), "");
 }
 
 #[cfg_attr(miri, ignore)] // Spawns the compiled binary and git; Miri cannot emulate that.
@@ -223,8 +223,8 @@ fn apply_rejects_a_proposal_without_preview_even_for_dry_run() {
     );
 
     assert!(!output.status.success());
-    assert!(stdout(&output).is_empty());
-    assert!(!stderr(&output).is_empty());
+    assert_eq!(stdout(&output), "");
+    assert_ne!(stderr(&output), "");
     assert!(fixture.read("packages/demo/Cargo.toml").contains("0.1.0"));
 }
 
@@ -253,8 +253,8 @@ fn resolved_workflow_dispatches_every_command_to_stdout() {
         Some(&fixture),
     );
     assert!(output.status.success());
-    assert!(!stdout(&output).is_empty());
-    assert!(stderr(&output).is_empty());
+    assert_ne!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
 
     let output = release_plan(
         &[
@@ -269,8 +269,8 @@ fn resolved_workflow_dispatches_every_command_to_stdout() {
         Some(&fixture),
     );
     assert!(output.status.success());
-    assert!(!stdout(&output).is_empty());
-    assert!(stderr(&output).is_empty());
+    assert_ne!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
 
     let plan = preview.join("plan.json");
     let candidate = preview.join("workspace/Cargo.toml");
@@ -285,16 +285,16 @@ fn resolved_workflow_dispatches_every_command_to_stdout() {
         Some(&fixture),
     );
     assert!(output.status.success());
-    assert!(!stdout(&output).is_empty());
-    assert!(stderr(&output).is_empty());
+    assert_ne!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
 
     let output = release_plan(
         &["apply", "--plan", &plan.to_string_lossy()],
         Some(&fixture),
     );
     assert!(output.status.success());
-    assert!(!stdout(&output).is_empty());
-    assert!(stderr(&output).is_empty());
+    assert_ne!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
     assert!(fixture.read("packages/demo/Cargo.toml").contains("0.1.1"));
     assert!(
         release_plan(&["check", "--release-history", &base], Some(&fixture))
@@ -313,8 +313,8 @@ fn resolved_workflow_dispatches_every_command_to_stdout() {
         Some(&fixture),
     );
     assert!(!output.status.success());
-    assert!(stdout(&output).is_empty());
-    assert!(!stderr(&output).is_empty());
+    assert_eq!(stdout(&output), "");
+    assert_ne!(stderr(&output), "");
 }
 
 fn seeded_package() -> Fixture {

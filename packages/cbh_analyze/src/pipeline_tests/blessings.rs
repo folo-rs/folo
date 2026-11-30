@@ -559,7 +559,10 @@ fn pruning_scoped_blessings_requires_complete_scope_and_respects_dry_run() {
         ..options
     })
     .unwrap();
-    assert!(block_on(storage.list("v1/folo/")).unwrap().is_empty());
+    assert_eq!(
+        block_on(storage.list("v1/folo/")).unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 /// Each gate has an eligible control, and the complete object roster verifies preservation.
@@ -876,7 +879,10 @@ fn narrowed_revocation_removes_matching_records_but_not_disjoint_scopes() {
         },
     )
     .unwrap();
-    assert!(block_on(storage.list("v1/folo/")).unwrap().is_empty());
+    assert_eq!(
+        block_on(storage.list("v1/folo/")).unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]

@@ -8,7 +8,6 @@ use ohno::AppError;
 use crate::check::pairing_needed;
 
 /// Emits the one-line relevance result consumed by repository release instructions.
-#[must_use]
 // Process arguments, standard streams and native adapters are covered by tests/cli.rs.
 // Keep this boundary out of library-only mutation testing; see docs/implementation.md.
 #[cfg_attr(test, mutants::skip)]

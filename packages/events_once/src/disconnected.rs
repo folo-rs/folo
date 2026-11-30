@@ -31,6 +31,6 @@ mod tests {
         let display_output = disconnected.to_string();
 
         // Verify that the display output is not empty.
-        assert!(!display_output.is_empty());
+        assert_ne!(display_output, "");
     }
 }

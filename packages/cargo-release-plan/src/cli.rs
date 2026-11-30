@@ -868,7 +868,7 @@ mod tests {
         assert!(plan.is_none());
         assert!(release_history.is_none());
         assert!(!deny_findings);
-        assert!(exclude_comparison.is_empty());
+        assert_eq!(exclude_comparison, Vec::<String>::new());
         assert!(!verbose);
     }
 

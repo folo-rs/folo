@@ -47,7 +47,7 @@ fn steal_displaces_first_client() {
         }
         phase_reporter.report("waiting for supervisor shutdown");
         assert_eq!(supervisor.join().unwrap().unwrap(), SAMPLE_APP_EXIT);
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }
 
@@ -168,7 +168,7 @@ fn an_output_read_failure_ends_the_session_without_reporting_success() {
         let error = supervisor.join().unwrap().unwrap_err();
         assert!(error.find_source::<PalFailedError>().is_some());
         assert_eq!(close_count.load(Ordering::SeqCst), 1);
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }
 
@@ -367,7 +367,7 @@ fn a_stalled_attached_flag_does_not_delay_the_exit_status() {
         phase_reporter.report("waiting for supervisor shutdown");
         assert_eq!(supervisor.join().unwrap().unwrap(), SAMPLE_APP_EXIT);
         transport.disconnect(started.startup_conn);
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }
 
@@ -395,6 +395,6 @@ fn a_session_nobody_comes_for_ends_when_its_initiator_gives_up() {
         transport.disconnect(started.startup_conn);
         phase_reporter.report("waiting for supervisor shutdown");
         assert_eq!(supervisor.join().unwrap().unwrap(), SAMPLE_APP_EXIT);
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }

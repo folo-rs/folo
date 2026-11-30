@@ -38,15 +38,13 @@ fn rollback_after_app_output_does_not_wait_for_an_absent_pump() {
             &["flood-output".to_string()],
             directory.path(),
         );
-        assert!(!app.read_output().unwrap().unwrap().is_empty());
+        assert_ne!(app.read_output().unwrap().unwrap(), Vec::<u8>::new());
         // Refusing the startup exchange invokes rollback after a real app has
         // started writing, but without any serving output reader.
         drop(app);
-        assert!(
-            Store::new(directory.path().to_path_buf())
-                .list()
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            Store::new(directory.path().to_path_buf()).list().unwrap(),
+            Vec::new()
         );
     });
 }

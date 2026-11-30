@@ -105,11 +105,17 @@ semver = { version = "1.0.0" }
 
     #[test]
     fn a_manifest_without_inheritable_tables_yields_no_keys() {
-        assert!(collect_inherited_keys(&doc("")).package.is_empty());
+        assert_eq!(
+            collect_inherited_keys(&doc("")).package,
+            Vec::<String>::new()
+        );
 
         let odd_target = doc("[target]\nnot-a-spec = 1\n");
 
-        assert!(collect_inherited_keys(&odd_target).dependencies.is_empty());
+        assert_eq!(
+            collect_inherited_keys(&odd_target).dependencies,
+            Vec::<String>::new()
+        );
     }
 
     /// Target gated tables contribute inherited dependencies.
@@ -141,6 +147,6 @@ baz.workspace = true
         let keys = collect_inherited_keys(&package);
 
         assert_eq!(keys.dependencies, vec!["bar"]);
-        assert!(keys.dev_only_dependencies.is_empty());
+        assert_eq!(keys.dev_only_dependencies, Vec::<String>::new());
     }
 }

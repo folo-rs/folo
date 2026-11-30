@@ -16,10 +16,6 @@ const CLOSE_ENOUGH: f64 = 0.01;
 
 #[test]
 #[cfg_attr(miri, ignore)] // Miri cannot call platform APIs.
-#[expect(
-    clippy::float_cmp,
-    reason = "we use absolute error, which is the right way to compare"
-)]
 fn obeys_processor_selection_limits() {
     let hw = SystemHardware::current();
 

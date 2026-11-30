@@ -377,7 +377,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.find_source::<PublicationFailure>().is_some());
-        assert!(output.operations.is_empty());
+        assert_eq!(output.operations, Vec::new());
     }
 
     #[test]

@@ -119,7 +119,7 @@ mod tests {
         let error = write_result(&mut writer, format_args!("result")).unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
-        assert!(writer.bytes.is_empty());
+        assert_eq!(writer.bytes, Vec::<u8>::new());
         assert!(writer.flushed.is_none());
     }
 

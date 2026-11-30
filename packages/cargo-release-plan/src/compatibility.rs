@@ -1330,7 +1330,7 @@ mod tests {
             .unwrap();
         assert!(outcome.completed);
         assert!(!outcome.findings);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<u8>::new());
         assert_eq!(
             serde_json::to_value(&outcome.packages).unwrap(),
             json!([{
@@ -1437,7 +1437,7 @@ mod tests {
             )
             .unwrap();
         assert!(!outcome.findings);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<u8>::new());
         assert_eq!(
             serde_json::to_value(&outcome.packages).unwrap(),
             json!([{

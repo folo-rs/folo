@@ -47,7 +47,7 @@ fn assert_rejected_startup_rolls_back(rejection: RejectedStartup) {
         phase_reporter.report("waiting for startup rollback");
         let error = supervisor.join().unwrap().unwrap_err();
         assert!(error.find_source::<StartupFailedError>().is_some());
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
         transport
             .connect(&session_pipe, CONNECT_TIMEOUT)
             .unwrap_err();
@@ -93,7 +93,7 @@ fn failure_to_send_startup_ok_rolls_back() {
         .unwrap_err();
 
         assert!(error.find_source::<StartupFailedError>().is_some());
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }
 
@@ -190,7 +190,7 @@ fn init_failure_sends_startup_err_and_closes_job() {
         );
         phase_reporter.report("waiting for startup rollback");
         supervisor.join().unwrap().unwrap_err();
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     });
 }
 
@@ -312,5 +312,5 @@ fn a_failure_after_id_allocation_releases_the_id() {
         assert!(failure.error.find_source::<StoreError>().is_some());
     }
 
-    assert!(store.list_reservations().unwrap().is_empty());
+    assert_eq!(store.list_reservations().unwrap(), Vec::new());
 }

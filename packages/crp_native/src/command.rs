@@ -408,7 +408,7 @@ mod tests {
             strings(&["build", "", "a path", "--package=tool", "*.rs"]),
             ["build", "", "a path", "--package=tool", "*.rs"].map(OsString::from)
         );
-        assert!(strings(&[]).is_empty());
+        assert_eq!(strings(&[]), Vec::<OsString>::new());
     }
 
     #[test]

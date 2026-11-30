@@ -64,7 +64,6 @@ dunce = { version = "1.0.5", default-features = false }
 event-listener = { version = "5.4.0", default-features = false, features = [
     "std",
 ] }
-events = { version = "0.7.21", path = "packages/events", default-features = false }
 events_once = { version = "0.5.43", path = "packages/events_once", default-features = false }
 fake_headers = { version = "0.0.5", default-features = false }
 fast_time = { version = "0.1.35", path = "packages/fast_time", default-features = false }
@@ -73,7 +72,6 @@ foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
 folo_ffi = { version = "0.1.19", path = "packages/folo_ffi", default-features = false }
 folo_utils = { version = "0.1.14", path = "packages/folo_utils", default-features = false }
 frozen-collections = { version = "0.9.1", default-features = false, features = ["std"] }
-future_deque = { version = "0.1.24", path = "packages/future_deque", default-features = false }
 futures = { version = "0.3.32", default-features = false, features = ["std"] }
 futures-core = { version = "0.3.32", default-features = false, features = ["std"] }
 # Keep this version in lockstep with `GUNGRAUN_RUNNER_VERSION` in `constants.env` (which the
@@ -102,11 +100,9 @@ many_cpus_impl = { version = "=2.4.29", path = "packages/many_cpus_impl", defaul
 mimalloc = { version = "0.1.52", default-features = false }
 mockall = { version = "0.15.0", default-features = false }
 mutants = { version = "0.0.4", default-features = false }
-negative-impl = { version = "0.1.0", default-features = false }
 new_zealand = { version = "1.0.13", path = "packages/new_zealand", default-features = false }
 nm = { version = "0.1.55", path = "packages/nm", default-features = false }
 nm_impl = { version = "=0.1.55", path = "packages/nm_impl", default-features = false }
-nm_otel = { version = "0.8.1", path = "packages/nm_otel", default-features = false }
 nm_otel_impl = { version = "=0.8.1", path = "packages/nm_otel_impl", default-features = false }
 nonempty = { version = "0.12.0", default-features = false, features = ["std"] }
 num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
@@ -201,6 +197,7 @@ absolute_paths = "warn"
 allow_attributes_without_reason = "warn"
 arithmetic_side_effects = "warn"
 as_ptr_cast_mut = "warn"
+assert_is_empty = "warn"
 assertions_on_result_states = "warn"
 assigning_clones = "warn"
 borrow_as_ptr = "warn"
@@ -222,6 +219,7 @@ debug_assert_with_mut_call = "warn"
 decimal_bitwise_operands = "warn"
 default_trait_access = "warn"
 default_union_representation = "warn"
+definition_in_module_root = "warn"
 derive_partial_eq_without_eq = "warn"
 doc_broken_link = "warn"
 doc_link_with_quotes = "warn"
@@ -273,6 +271,7 @@ literal_string_with_formatting_args = "warn"
 lossy_float_literal = "warn"
 manual_assert = "warn"
 manual_assert_eq = "warn"
+manual_bit_width = "warn"
 manual_ilog2 = "warn"
 manual_instant_elapsed = "warn"
 manual_is_power_of_two = "warn"
@@ -308,7 +307,6 @@ needless_type_cast = "warn"
 no_effect_underscore_binding = "warn"
 non_std_lazy_statics = "warn"
 non_zero_suggestions = "warn"
-nonstandard_macro_braces = "warn"
 option_as_ref_cloned = "warn"
 option_option = "warn"
 or_fun_call = "warn"

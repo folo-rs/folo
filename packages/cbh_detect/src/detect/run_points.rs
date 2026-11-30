@@ -310,7 +310,7 @@ mod tests {
         let run = Run::new(context, Vec::new());
 
         let from_run = RunPoints::from(&run);
-        assert!(from_run.results().is_empty());
+        assert_eq!(from_run.results(), []);
         assert_eq!(
             RunPoints::from_json(&run.to_json().unwrap()).unwrap(),
             from_run

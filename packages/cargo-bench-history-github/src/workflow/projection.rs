@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert!(messages.first().unwrap().contains("complete=false"));
         assert!(messages.get(1).unwrap().contains(&receipts[0].platform));
-        assert!(!messages.last().unwrap().is_empty());
+        assert_ne!(messages.last().unwrap(), "");
     }
 
     #[test]

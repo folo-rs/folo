@@ -70,7 +70,7 @@ async fn occupied_collection_output_does_not_run_benchmarks_or_store_measurement
             .await
             .unwrap_err();
 
-        assert!(workspace.stored_objects().is_empty());
+        assert_eq!(workspace.stored_objects(), Vec::<(String, Run)>::new());
         // The faker adds an engine-output directory whenever it actually executes.
         assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
         if !directory {
@@ -95,7 +95,7 @@ async fn uninspectable_collection_output_does_not_run_benchmarks_or_store_measur
         .unwrap_err();
 
     assert!(error.find_source::<io::Error>().is_some());
-    assert!(workspace.stored_objects().is_empty());
+    assert_eq!(workspace.stored_objects(), Vec::<(String, Run)>::new());
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 

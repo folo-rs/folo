@@ -161,7 +161,7 @@ fn collect_streams_then_captures_only_machine_key_and_appends_after_success() {
     assert_eq!(collect.cwd, cwd);
     assert_eq!(collect.program, cwd.join("tools\\core.exe"));
     assert_eq!(collect.output, Output::Inherit);
-    assert!(collect.env.is_empty());
+    assert_eq!(collect.env, Vec::new());
     let expected: Vec<OsString> = vec![
         "collect".into(),
         "--verbose".into(),
@@ -182,7 +182,7 @@ fn collect_streams_then_captures_only_machine_key_and_appends_after_success() {
     assert_eq!(key.output, Output::Capture);
     assert_eq!(key.args, [OsString::from("machine-key")]);
     assert_eq!(key.cwd, cwd);
-    assert!(key.env.is_empty());
+    assert_eq!(key.env, Vec::new());
     assert_eq!(
         *host.outputs.borrow(),
         [(

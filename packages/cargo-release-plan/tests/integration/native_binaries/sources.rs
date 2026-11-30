@@ -119,7 +119,7 @@ fn fetches_the_exact_missing_source_without_using_the_remote_tip() {
             .output()
             .unwrap();
         assert!(!missing.status.success());
-        assert!(run(fixture.root.path(), "git", &["remote"]).is_empty());
+        assert_eq!(run(fixture.root.path(), "git", &["remote"]), "");
 
         let result = fixture.execute(&json!([fixture.binary("alpha"), released]), "out");
         assert_success(&result);

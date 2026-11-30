@@ -1683,14 +1683,14 @@ mod tests {
         // Forty selector observations divide into eight minimum regimes. The initial search
         // can perform seven tests; successive suffixes can perform six, five, and so on.
         assert_eq!(
-            regime_search_alpha(40),
-            noise_gates::MAX_BRANCH_REGIME_CHANCE_LEVEL / 28.0
+            regime_search_alpha(40).to_bits(),
+            (noise_gates::MAX_BRANCH_REGIME_CHANCE_LEVEL / 28.0).to_bits()
         );
         // The shortest searchable lane permits exactly one statistical split search. A
         // shorter suffix returns before testing a boundary and consumes none of the budget.
         assert_eq!(
-            regime_search_alpha(noise_gates::MIN_SERIES_POINTS),
-            noise_gates::MAX_BRANCH_REGIME_CHANCE_LEVEL
+            regime_search_alpha(noise_gates::MIN_SERIES_POINTS).to_bits(),
+            noise_gates::MAX_BRANCH_REGIME_CHANCE_LEVEL.to_bits()
         );
     }
 

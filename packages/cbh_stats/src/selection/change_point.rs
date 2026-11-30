@@ -681,7 +681,10 @@ mod tests {
         let values = [1.0; 10];
         let ranks = scaled_average_ranks(&values);
         let mut scorer = SplitScorer::new(ranks, 6);
-        assert_eq!(analytic_selection_p(&mut scorer, 0.01), NO_EVIDENCE);
+        assert_eq!(
+            analytic_selection_p(&mut scorer, 0.01).to_bits(),
+            NO_EVIDENCE.to_bits()
+        );
     }
 
     #[test]
@@ -869,12 +872,12 @@ mod tests {
             1e-15,
         );
         assert_eq!(
-            rank_sum_tail_bound(&sorted_ranks, 5, 100, true),
-            NO_EVIDENCE
+            rank_sum_tail_bound(&sorted_ranks, 5, 100, true).to_bits(),
+            NO_EVIDENCE.to_bits()
         );
         assert_eq!(
-            rank_sum_tail_bound(&sorted_ranks, 5, 110, false),
-            NO_EVIDENCE
+            rank_sum_tail_bound(&sorted_ranks, 5, 110, false).to_bits(),
+            NO_EVIDENCE.to_bits()
         );
     }
 

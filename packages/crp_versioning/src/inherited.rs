@@ -248,7 +248,7 @@ mod tests {
         let keys = InheritedKeys::default();
         let old = doc("[workspace.package]\nedition = \"2021\"\n");
         let new = doc("[workspace.package]\nedition = \"2024\"\n");
-        assert!(inherited_changes(&keys, &old, &new).is_empty());
+        assert_eq!(inherited_changes(&keys, &old, &new), Vec::new());
     }
 
     #[test]
@@ -282,7 +282,7 @@ mod tests {
         };
         let old = doc("[workspace.package]\nedition = \"2024\"\n");
         let new = doc("[workspace.package]\n  edition = \"2024\"\n");
-        assert!(inherited_changes(&keys, &old, &new).is_empty());
+        assert_eq!(inherited_changes(&keys, &old, &new), Vec::new());
     }
 
     /// Every toml shape canonicalizes distinctly.
@@ -391,7 +391,10 @@ mod tests {
         );
         let inline_new =
             doc("[workspace.dependencies]\nbar = { version = \"1.0.0\", path = \"crates/bar\" }\n");
-        assert!(inherited_changes(&keys, &inline_old, &inline_new).is_empty());
+        assert_eq!(
+            inherited_changes(&keys, &inline_old, &inline_new),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -404,7 +407,7 @@ mod tests {
             doc("[workspace.dependencies.bar]\nversion = \"1.0.0\"\npath = \"packages/bar\"\n");
         let table_new =
             doc("[workspace.dependencies.bar]\nversion = \"1.0.0\"\npath = \"crates/bar\"\n");
-        assert!(inherited_changes(&keys, &table_old, &table_new).is_empty());
+        assert_eq!(inherited_changes(&keys, &table_old, &table_new), Vec::new());
     }
 
     #[test]
@@ -413,7 +416,7 @@ mod tests {
         let old = doc("[workspace.dependencies]\nbar = { path = \"old\", features = [\"a\"] }\n");
         let new = doc("[workspace.dependencies]\nbar = { path = \"new\", features = [\"b\"] }\n");
 
-        assert!(inherited_changes(&keys, &old, &new).is_empty());
+        assert_eq!(inherited_changes(&keys, &old, &new), Vec::new());
     }
 
     #[test]
@@ -443,7 +446,7 @@ mod tests {
         };
         let old = doc("[workspace.dependencies]\nbar = { version = \"1.0.0\" }\n");
         let new = doc("# a comment\n[workspace.dependencies]\nbar = { version = \"1.0.0\" }\n");
-        assert!(inherited_changes(&keys, &old, &new).is_empty());
+        assert_eq!(inherited_changes(&keys, &old, &new), Vec::new());
     }
 
     /// An unusual workspace dependency shape still canonicalizes.

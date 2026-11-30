@@ -1767,7 +1767,10 @@ source = \"registry+a\"
     #[test]
     fn identical_closures_report_nothing() {
         let closure = Closure::from([("dep".to_owned(), BTreeSet::from(["1.0.0".to_owned()]))]);
-        assert!(closure_changes(&closure, &closure).is_empty());
+        assert_eq!(
+            closure_changes(&closure, &closure),
+            Vec::<(String, ClosureChange)>::new()
+        );
     }
 
     #[test]

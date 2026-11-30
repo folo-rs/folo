@@ -975,7 +975,7 @@ mod tests {
 
         assert!(error.find_source::<AzureBlobOperationError>().is_some());
         let diagnostic = error.find_source::<AzureSdkDiagnosticError>().unwrap();
-        assert!(!diagnostic.to_string().is_empty());
+        assert_ne!(diagnostic.to_string(), "");
         assert!(error.find_source::<azure_core::Error>().is_some());
         assert!(error.find_source::<io::Error>().is_some());
     }
@@ -2367,7 +2367,7 @@ mod tests {
         };
         // A container that was never created lists as empty, mirroring a missing
         // local storage root.
-        assert!(storage.list("v1/").await.unwrap().is_empty());
+        assert_eq!(storage.list("v1/").await.unwrap(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -2382,7 +2382,10 @@ mod tests {
             return;
         };
         storage.put("v1/proj/a.json", b"x").await.unwrap();
-        assert!(storage.list("v1/other/").await.unwrap().is_empty());
+        assert_eq!(
+            storage.list("v1/other/").await.unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

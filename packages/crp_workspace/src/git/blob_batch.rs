@@ -129,7 +129,10 @@ mod tests {
             result,
             [b"\0\n\xffx".to_vec(), vec![], b"\0\n\xffx".to_vec()]
         );
-        assert!(acquire(&[], |_| panic!("no objects")).unwrap().is_empty());
+        assert_eq!(
+            acquire(&[], |_| panic!("no objects")).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
     }
 
     #[test]
@@ -176,7 +179,7 @@ mod tests {
             decode_blob_sizes(&["ab", "cd", "ab"], b"ab blob 4\ncd blob 0\nab blob 4\n").unwrap(),
             [4, 0, 4]
         );
-        assert!(decode_blob_sizes(&[], b"").unwrap().is_empty());
+        assert_eq!(decode_blob_sizes(&[], b"").unwrap(), Vec::<usize>::new());
         for output in [
             &b""[..],
             b"ab missing\n",

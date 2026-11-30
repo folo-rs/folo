@@ -763,7 +763,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(selected.github, context(2));
-            assert!(failures.is_empty());
+            assert_eq!(failures, Vec::<String>::new());
             receipts.push(receipt(&publication, "registry", 2, false));
             assert!(
                 select_receipt(

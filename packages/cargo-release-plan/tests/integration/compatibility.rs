@@ -107,13 +107,9 @@ fn unchanged_workspace_needs_no_checker_or_registry_and_keeps_fresh_report() {
         serde_json::from_slice(&fs::read(path.join("compatibility.json")).unwrap()).unwrap();
     assert_eq!(evidence.get("completed").unwrap(), true);
     assert_eq!(evidence.get("findings").unwrap(), false);
-    assert!(
-        evidence
-            .get("packages")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        evidence.get("packages").unwrap().as_array().unwrap(),
+        &Vec::<Value>::new()
     );
     assert!(path.join("report.json").is_file());
 }
@@ -807,7 +803,7 @@ fn checker_failures_leave_incomplete_evidence_and_preserve_diagnostics() {
             }
             let result = command.output().unwrap();
             assert!(!result.status.success());
-            assert!(result.stdout.is_empty());
+            assert_eq!(result.stdout, Vec::<u8>::new());
             let outcome = read_outcome(&evidence);
             assert_eq!(outcome.get("completed").unwrap(), false);
             assert_eq!(outcome.get("findings").unwrap(), false);
@@ -819,10 +815,9 @@ fn checker_failures_leave_incomplete_evidence_and_preserve_diagnostics() {
                     "selected: checker identity unavailable"
                 );
                 assert_eq!(fs::read_to_string(invocations).unwrap(), "version\n");
-                assert!(
-                    fs::read(evidence.join("semver-checks.log"))
-                        .unwrap()
-                        .is_empty()
+                assert_eq!(
+                    fs::read(evidence.join("semver-checks.log")).unwrap(),
+                    Vec::<u8>::new()
                 );
             } else {
                 assert_eq!(
@@ -892,7 +887,7 @@ fn checker_start_failure_retains_selected_but_unidentified_state() {
             .unwrap();
         let diagnostic = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "{diagnostic}");
-        assert!(result.stdout.is_empty());
+        assert_eq!(result.stdout, Vec::<u8>::new());
         assert!(
             diagnostic.contains("failed to start cargo-semver-checks"),
             "{diagnostic}"
@@ -906,10 +901,9 @@ fn checker_start_failure_retains_selected_but_unidentified_state() {
         );
         assert_eq!(outcome.get("packages").unwrap(), &json!([]));
         assert!(evidence.join("report.json").is_file());
-        assert!(
-            fs::read(evidence.join("semver-checks.log"))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            fs::read(evidence.join("semver-checks.log")).unwrap(),
+            Vec::<u8>::new()
         );
     });
 }

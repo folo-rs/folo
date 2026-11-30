@@ -188,7 +188,7 @@ fn exact_dependency_discovery_includes_target_specific_development_pins() {
 
 #[test]
 fn exact_dependency_discovery_ignores_nonexact_unmatched_and_unused_declarations() {
-    assert!(
+    assert_eq!(
         exact_dependencies(
             document([(
                 "dependencies",
@@ -226,8 +226,8 @@ fn exact_dependency_discovery_ignores_nonexact_unmatched_and_unused_declarations
                     )])
                 )])
             )]),
-        )
-        .is_empty()
+        ),
+        Vec::new()
     );
 }
 

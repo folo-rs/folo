@@ -351,7 +351,7 @@ mod tests {
         log.stage(GateStage::Drift)
             .boolean(Gate::SplitLocated, true);
 
-        assert!(log.entries().is_empty());
+        assert_eq!(log.entries(), []);
         assert_eq!(log.declined_by(), None);
     }
 
@@ -361,7 +361,7 @@ mod tests {
         log.stage(GateStage::ChangePoint)
             .boolean(Gate::SplitLocated, false);
 
-        assert!(log.entries().is_empty());
+        assert_eq!(log.entries(), []);
     }
 
     #[test]

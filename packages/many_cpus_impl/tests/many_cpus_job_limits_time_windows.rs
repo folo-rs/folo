@@ -19,10 +19,6 @@ const CLOSE_ENOUGH: f64 = 0.01;
     clippy::cast_precision_loss,
     reason = "all expected values are in safe range"
 )]
-#[expect(
-    clippy::float_cmp,
-    reason = "we use absolute error, which is the right way to compare"
-)]
 fn obeys_processor_time_limits() {
     let hw = SystemHardware::current();
 

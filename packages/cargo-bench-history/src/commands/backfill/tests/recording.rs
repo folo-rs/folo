@@ -62,7 +62,7 @@ fn recorded_commits_ignores_a_sibling_machine_key() {
         "v1/proj/objects/criterion/x86_64-unknown-linux-gnu/ci-pool/c0/clean.json",
     );
 
-    assert!(recorded(&storage, MACHINE).is_empty());
+    assert_eq!(recorded(&storage, MACHINE), Vec::<String>::new());
     // The same object is exactly what the sibling machine itself would skip.
     assert_eq!(recorded(&storage, "ci-pool"), ["c0"]);
 }
@@ -76,7 +76,7 @@ fn recorded_commits_ignores_another_target_triple() {
         "v1/proj/objects/criterion/aarch64-apple-darwin/ci/c0/clean.json",
     );
 
-    assert!(recorded(&storage, MACHINE).is_empty());
+    assert_eq!(recorded(&storage, MACHINE), Vec::<String>::new());
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn recorded_commits_ignores_another_project() {
         "v1/other/objects/criterion/x86_64-unknown-linux-gnu/ci/c0/clean.json",
     );
 
-    assert!(recorded(&storage, MACHINE).is_empty());
+    assert_eq!(recorded(&storage, MACHINE), Vec::<String>::new());
 }
 
 #[test]
@@ -104,12 +104,12 @@ fn recorded_commits_ignores_objects_that_are_not_clean_results() {
         "v1/proj/objects/criterion/x86_64-unknown-linux-gnu/ci/c1/bless-7.json",
     );
 
-    assert!(recorded(&storage, MACHINE).is_empty());
+    assert_eq!(recorded(&storage, MACHINE), Vec::<String>::new());
 }
 
 #[test]
 fn recorded_commits_is_empty_when_nothing_is_stored() {
     let storage = MemoryStorage::new();
 
-    assert!(recorded(&storage, MACHINE).is_empty());
+    assert_eq!(recorded(&storage, MACHINE), Vec::<String>::new());
 }

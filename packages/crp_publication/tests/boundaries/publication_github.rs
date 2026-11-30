@@ -160,7 +160,7 @@ fn failed_tag_does_not_suppress_other_releases_and_manual_tag_allows_retry() {
     );
     assert_eq!(first.packages.last().unwrap().state, GithubState::Complete);
     assert!(tags.lock().unwrap().contains_key("beta-v1.0.0"));
-    assert!(!first.errors.is_empty());
+    assert_ne!(first.errors, Vec::<String>::new());
     tags.lock()
         .unwrap()
         .insert("alpha-v1.0.0".to_owned(), source.clone());
@@ -175,7 +175,7 @@ fn failed_tag_does_not_suppress_other_releases_and_manual_tag_allows_retry() {
         &github,
     )
     .unwrap();
-    assert!(retry.errors.is_empty());
+    assert_eq!(retry.errors, Vec::<String>::new());
     assert!(
         retry
             .packages
@@ -373,13 +373,13 @@ pkg-fmt="zip"
         )
         .unwrap();
         if creation == ReleaseCreation::Rejected {
-            assert!(!result.errors.is_empty());
+            assert_ne!(result.errors, Vec::<String>::new());
             assert!(result.batches.is_empty());
             assert_eq!(result.packages.first().unwrap().state, GithubState::Failed);
             assert!(result.packages.first().unwrap().recovery_source.is_none());
             continue;
         }
-        assert!(result.errors.is_empty());
+        assert_eq!(result.errors, Vec::<String>::new());
         assert_eq!(result.batches.len(), 1);
         let batch = result.batches.first().unwrap();
         assert_eq!(batch.target, "x86_64-unknown-linux-gnu");
@@ -402,7 +402,7 @@ pkg-fmt="zip"
             &github,
         )
         .unwrap();
-        assert!(repeated.errors.is_empty());
+        assert_eq!(repeated.errors, Vec::<String>::new());
         assert_eq!(repeated.batches.len(), 1);
         assert_eq!(repeated.batches.first().unwrap().batch_id, batch.batch_id);
     }
@@ -633,7 +633,7 @@ fn existing_tags_fetch_their_exact_source_and_reject_wrong_package_identity() {
         &format!("url.{}.insteadOf", remote.path().display()),
         "https://github.com/example/releases.git",
     ]);
-    assert!(repository.command(&["remote"]).trim().is_empty());
+    assert_eq!(repository.command(&["remote"]).trim(), "");
 
     remote.write("src/lib.rs", b"pub fn historical() {}\n");
     remote.command(&["add", "."]);
@@ -687,7 +687,7 @@ fn existing_tags_fetch_their_exact_source_and_reject_wrong_package_identity() {
         &github,
     )
     .unwrap();
-    assert!(accepted.errors.is_empty());
+    assert_eq!(accepted.errors, Vec::<String>::new());
     assert_eq!(
         accepted.packages.first().unwrap().source.as_ref(),
         Some(&tagged)
@@ -721,7 +721,7 @@ fn existing_tags_fetch_their_exact_source_and_reject_wrong_package_identity() {
         rejected.packages.first().unwrap().source.as_ref(),
         Some(&wrong)
     );
-    assert!(!rejected.errors.is_empty());
+    assert_ne!(rejected.errors, Vec::<String>::new());
     assert!(rejected.batches.is_empty());
     *current_tag.lock().unwrap() = String::new();
     let mut invalid = outcome(&publication);
@@ -737,7 +737,7 @@ fn existing_tags_fetch_their_exact_source_and_reject_wrong_package_identity() {
     .unwrap();
     assert_eq!(invalid.packages.first().unwrap().state, GithubState::Failed);
     assert!(invalid.packages.first().unwrap().source.is_none());
-    assert!(!invalid.errors.is_empty());
+    assert_ne!(invalid.errors, Vec::<String>::new());
     assert_eq!(repository.command(&["rev-parse", "HEAD"]).trim(), source);
     assert_eq!(
         repository

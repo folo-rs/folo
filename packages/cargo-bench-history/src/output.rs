@@ -346,7 +346,7 @@ mod tests {
         for path in paths {
             assert_eq!(writer.written(path).as_deref(), Some("existing contents"));
         }
-        assert!(reporter.notes().is_empty());
+        assert_eq!(reporter.notes(), Vec::<String>::new());
     }
 
     #[test]
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(writer.written(json).as_deref(), Some("existing JSON"));
         assert!(writer.written(markdown).is_none());
         assert!(writer.written(outcome).is_none());
-        assert!(reporter.notes().is_empty());
+        assert_eq!(reporter.notes(), Vec::<String>::new());
     }
 
     #[test]
@@ -438,7 +438,7 @@ mod tests {
             );
             assert!(writer.written(json).is_none());
             assert!(writer.written(outcome).is_none());
-            assert!(reporter.notes().is_empty());
+            assert_eq!(reporter.notes(), Vec::<String>::new());
         }
     }
 

@@ -274,11 +274,11 @@ mod tests {
 
         // Display writes something (anything - as long as it writes something and does not panic).
         let displayed = format!("{processor}");
-        assert!(!displayed.is_empty());
+        assert_ne!(displayed, "");
 
         // Debug writes something (anything - as long as it writes something and does not panic).
         let debugged = format!("{processor:?}");
-        assert!(!debugged.is_empty());
+        assert_ne!(debugged, "");
     }
 
     #[test]

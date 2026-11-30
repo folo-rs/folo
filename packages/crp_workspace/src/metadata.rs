@@ -2099,11 +2099,14 @@ mod tests {
     /// An absent allow-list permits no external type, so it exposes no crate.
     #[test]
     fn an_absent_allow_list_exposes_no_crate() {
-        assert!(allowed_external_crates(&Value::Null).is_empty());
-        assert!(allowed_external_crates(&serde_json::json!({})).is_empty());
-        assert!(
-            allowed_external_crates(&serde_json::json!({ "cargo_check_external_types": {} }))
-                .is_empty()
+        assert_eq!(allowed_external_crates(&Value::Null), Vec::<String>::new());
+        assert_eq!(
+            allowed_external_crates(&serde_json::json!({})),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            allowed_external_crates(&serde_json::json!({ "cargo_check_external_types": {} })),
+            Vec::<String>::new()
         );
     }
 

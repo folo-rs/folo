@@ -1015,7 +1015,10 @@ mod tests {
 
     #[test]
     fn an_unknown_decision_key_has_no_members() {
-        assert!(members_for_key("ghost", &nm_groups(), &current()).is_empty());
+        assert_eq!(
+            members_for_key("ghost", &nm_groups(), &current()),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

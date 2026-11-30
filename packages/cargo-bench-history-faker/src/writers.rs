@@ -663,7 +663,7 @@ mod tests {
         let case = parse_criterion_arg("group|func=12.5");
         assert_eq!(case.group, "group");
         assert_eq!(case.function, "func");
-        assert!(case.value.is_empty());
+        assert_eq!(case.value, "");
         assert!((case.nanos - 12.5).abs() < f64::EPSILON);
         assert!(case.dispersion.is_none());
     }

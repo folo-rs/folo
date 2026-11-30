@@ -289,12 +289,11 @@ mod tests {
             .expect_probe()
             .returning(|_| ProcessLiveness::Dead);
 
-        assert!(
-            live_sessions(&store, &processes, Trace::default())
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            live_sessions(&store, &processes, Trace::default()).unwrap(),
+            Vec::new()
         );
-        assert!(store.list_reservations().unwrap().is_empty());
+        assert_eq!(store.list_reservations().unwrap(), Vec::new());
         // The id is free again, so the next claim takes it.
         assert_eq!(
             store.allocate_id(&ProcessIdentity::for_test(13)).unwrap(),
@@ -313,10 +312,9 @@ mod tests {
             .expect_probe()
             .returning(|_| ProcessLiveness::Live);
 
-        assert!(
-            live_sessions(&store, &processes, Trace::default())
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            live_sessions(&store, &processes, Trace::default()).unwrap(),
+            Vec::new()
         );
         assert_eq!(store.list_reservations().unwrap(), vec![(claimed, owner)]);
     }
@@ -334,10 +332,9 @@ mod tests {
 
         // An unreadable owner is not a confirmed death, so the claim stays and
         // reaping reports success.
-        assert!(
-            live_sessions(&store, &processes, Trace::default())
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            live_sessions(&store, &processes, Trace::default()).unwrap(),
+            Vec::new()
         );
         assert_eq!(store.list_reservations().unwrap().len(), 1);
     }

@@ -72,7 +72,7 @@ fn marker_invalidation_requires_source_admission_and_precedes_proposal_reads() {
 
     fs::write(&proposal, r#"{"schema_version":8,"increments":[]}"#).unwrap();
     let (_, plan) = preview_inputs(&proposal, &prepared, output, |_| Ok(())).unwrap();
-    assert!(plan.increments.is_empty());
+    assert_eq!(plan.increments, Vec::new());
     assert!(!marker.exists());
 }
 

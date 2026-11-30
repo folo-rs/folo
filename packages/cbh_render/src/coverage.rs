@@ -734,7 +734,7 @@ mod tests {
     fn coverage_states_explain_distinct_verdict_reach() {
         let reaches = CoverageState::ALL.map(CoverageState::reach);
         for (index, reach) in reaches.iter().enumerate() {
-            assert!(!reach.is_empty());
+            assert_ne!(*reach, "");
             assert!(!reaches.iter().skip(index + 1).any(|other| other == reach));
         }
     }

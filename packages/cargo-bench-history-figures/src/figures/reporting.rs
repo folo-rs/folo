@@ -954,7 +954,7 @@ mod tests {
             finding_block(report, "bench"),
             ["bench", "  headline", "  detail"]
         );
-        assert!(finding_block(report, "missing").is_empty());
+        assert_eq!(finding_block(report, "missing"), Vec::<String>::new());
     }
 
     #[test]

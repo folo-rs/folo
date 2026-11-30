@@ -50,7 +50,7 @@ fn rejects_index_flags_that_conceal_changes() {
             repository.ensure_clean_head().unwrap();
             command(repository.root(), &["update-index", set, "Cargo.toml"]);
             fs::write(repository.root().join("Cargo.toml"), "concealed input").unwrap();
-            assert!(command(repository.root(), &["status", "--porcelain"]).is_empty());
+            assert_eq!(command(repository.root(), &["status", "--porcelain"]), "");
             _ = repository.ensure_clean_head().unwrap_err();
             fs::write(repository.root().join("Cargo.toml"), "tracked input").unwrap();
             command(repository.root(), &["update-index", unset, "Cargo.toml"]);

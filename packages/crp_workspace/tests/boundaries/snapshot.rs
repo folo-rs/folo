@@ -21,12 +21,12 @@ fn snapshot_reports_source_facts_without_release_policy() {
             snapshot.first_parent(head.trim()).unwrap().trim(),
             head.trim()
         );
-        assert!(snapshot.status().unwrap().is_empty());
+        assert_eq!(snapshot.status().unwrap(), Vec::<u8>::new());
         assert!(snapshot.index().unwrap().starts_with(b"H "));
         snapshot.tracked("Cargo.toml".as_ref()).unwrap();
         snapshot.tracked("absent".as_ref()).unwrap_err();
         fixture.write("Cargo.toml", b"[workspace]\nresolver = '3'\n");
-        assert!(!snapshot.status().unwrap().is_empty());
+        assert_ne!(snapshot.status().unwrap(), Vec::<u8>::new());
     });
 }
 

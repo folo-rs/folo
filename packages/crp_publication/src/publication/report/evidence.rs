@@ -703,7 +703,7 @@ mod tests {
         let receipt = read(&value, &publication).unwrap();
         assert!(!receipt.complete);
         assert!(receipt.batches.is_empty());
-        assert!(receipt.errors.is_empty());
+        assert_eq!(receipt.errors, Vec::<String>::new());
         assert_eq!(receipt.summaries.len(), 2);
 
         value["dry_run"] = json!(false);

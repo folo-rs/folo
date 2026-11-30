@@ -679,7 +679,7 @@ mod tests {
     fn a_scattered_plot_joins_nothing() {
         let plot = Plot::new("sample", 3).values(&[1.0, 2.0, 3.0]).scattered();
 
-        assert!(plot.segments().is_empty());
+        assert_eq!(plot.segments(), Vec::new());
     }
 
     #[test]

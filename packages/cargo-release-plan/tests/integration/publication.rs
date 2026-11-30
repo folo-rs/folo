@@ -165,8 +165,8 @@ fn publication_preflight_does_not_query_or_change_nonpublishable_members() {
             panic!()
         };
         assert!(passed);
-        assert!(!message.is_empty());
-        assert!(warnings.is_empty());
+        assert_ne!(message, "");
+        assert_eq!(warnings, "");
     }
     assert_eq!(fs::read(fixture.manifest()).unwrap(), manifest);
     assert_eq!(fixture.read("Cargo.lock"), lockfile);
@@ -193,7 +193,7 @@ fn publication_preflight_accepts_a_workspace_with_no_publishable_targets() {
         panic!("publication preflight must return a check verdict");
     };
     assert!(passed);
-    assert!(warnings.is_empty());
+    assert_eq!(warnings, "");
     assert_eq!(
         message,
         "Every selected publishable package is established on crates.io."
@@ -340,7 +340,7 @@ pkg-fmt = "zip"
         assert!(staging.join(format!("{base}.zip")).is_file());
         assert!(staging.join(format!("{base}.sha256")).is_file());
         assert_eq!(fs::read(publication).unwrap(), intent);
-        assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
     });
 }
 
@@ -467,7 +467,7 @@ fn prepares_frozen_requests_and_reuses_identical_output_without_changing_source(
         manifest.pointer("/publication/packages/0/binary").unwrap(),
         &Value::Null
     );
-    assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
     run(&input).unwrap();
     assert_eq!(fs::read(&path).unwrap(), original);
 }
@@ -562,13 +562,9 @@ fn empty_publication_phases_need_no_identity_and_never_overwrite_intent() {
             let report: Value = serde_json::from_slice(&fs::read(&outcome).unwrap()).unwrap();
             assert_eq!(report.get("complete").unwrap(), !dry_run);
             assert_eq!(report.get("dry_run").unwrap(), dry_run);
-            assert!(
-                report
-                    .get("packages")
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                report.get("packages").unwrap().as_array().unwrap(),
+                &Vec::<Value>::new()
             );
             let manifest: Value = serde_json::from_slice(&intent).unwrap();
             assert_eq!(report.get("publication_id"), manifest.get("id"));
@@ -612,7 +608,10 @@ fn empty_publication_phases_need_no_identity_and_never_overwrite_intent() {
         ));
         let report: Value = serde_json::from_slice(&fs::read(outcome).unwrap()).unwrap();
         assert_eq!(report.get("complete").unwrap(), false);
-        assert!(!report.get("errors").unwrap().as_array().unwrap().is_empty());
+        assert_ne!(
+            report.get("errors").unwrap().as_array().unwrap(),
+            &Vec::<Value>::new()
+        );
     }
 }
 
@@ -973,7 +972,7 @@ fn credential_provider_entry_requires_context_and_rejects_unrequested_uploads() 
             .output()
             .unwrap();
         assert!(!missing.status.success());
-        assert!(missing.stdout.is_empty());
+        assert_eq!(missing.stdout, Vec::<u8>::new());
         let mut child = Command::new(executable)
             .arg("--cargo-plugin")
             .env("CARGO_RELEASE_PLAN_CREDENTIAL_CONTEXT", context)

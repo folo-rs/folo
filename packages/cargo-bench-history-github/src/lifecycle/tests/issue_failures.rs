@@ -233,5 +233,5 @@ fn invalid_run_links_fail_even_without_an_issue_or_placeholder() {
     .unwrap_err();
     block_on(issue_failed(&github, &context(), &clock(1), &args)).unwrap_err();
     block_on(comment_failed(&github, &context(), 7, &args)).unwrap_err();
-    assert!(github.issues().is_empty());
+    assert_eq!(github.issues(), Vec::new());
 }

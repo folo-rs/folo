@@ -29,7 +29,7 @@ fn logging_panics_propagate_without_poisoning_capture() {
         |message| assert!(message.contains("display canary")),
     );
 
-    assert!(capture.snapshot().is_empty());
+    assert_eq!(capture.snapshot(), Vec::<String>::new());
     trace!("capture survives formatting panics");
     let entries = capture.snapshot();
     assert_eq!(entries.len(), 1);

@@ -400,7 +400,7 @@ fn links_reject_non_http_schemes_even_with_a_host() {
     let url = Url::parse(value).unwrap();
     assert_eq!(url.scheme(), "ftp");
     assert_eq!(url.host_str(), Some("example.com"));
-    assert!(url.username().is_empty());
+    assert_eq!(url.username(), "");
     assert_eq!(url.password(), None);
     assert_rejected_link(value);
 }
@@ -418,7 +418,7 @@ fn links_reject_username_without_password() {
 fn links_reject_password_without_username() {
     let value = "https://:password@example.com/report";
     let url = Url::parse(value).unwrap();
-    assert!(url.username().is_empty());
+    assert_eq!(url.username(), "");
     assert_eq!(url.password(), Some("password"));
     assert_rejected_link(value);
 }

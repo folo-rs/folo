@@ -628,7 +628,7 @@ mod tests {
         let bytes = block_on(storage.get(&blessings[0])).unwrap();
         let record = BlessingRecord::from_json(&String::from_utf8(bytes).unwrap()).unwrap();
         // An empty prefix list accepts every benchmark.
-        assert!(record.prefixes.is_empty());
+        assert_eq!(record.prefixes, Vec::<BenchmarkIdPrefix>::new());
     }
 
     #[test]
@@ -718,8 +718,8 @@ mod tests {
         let bytes = block_on(storage.get(&blessings[0])).unwrap();
         let record = ScopedBlessingRecord::from_json(&String::from_utf8(bytes).unwrap()).unwrap();
         assert_eq!(record.scope.engine, ["callgrind"]);
-        assert!(record.scope.target_triple.is_empty());
-        assert!(record.scope.machine_key.is_empty());
+        assert_eq!(record.scope.target_triple, Vec::<String>::new());
+        assert_eq!(record.scope.machine_key, Vec::<String>::new());
     }
 
     #[test]

@@ -1637,7 +1637,7 @@ mod tests {
             1
         );
         assert!(verbose.contains("series census:"));
-        assert!(quiet.notes().is_empty());
+        assert_eq!(quiet.notes(), Vec::<String>::new());
     }
 
     #[test]

@@ -96,7 +96,7 @@ mod tests {
             "",
             async |_| Ok(()),
             async |_, contents| {
-                assert!(contents.is_empty());
+                assert_eq!(contents, "");
                 called.set(true);
                 Ok(())
             },

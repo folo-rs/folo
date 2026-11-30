@@ -156,8 +156,7 @@ impl HardwareBuilder {
                 clippy::cast_possible_truncation,
                 reason = "unrealistic to have more than u32::MAX memory regions"
             )]
-            #[expect(clippy::arithmetic_side_effects, reason = "modulo cannot overflow")]
-            let region = (i % memory_region_count.get()) as u32;
+            let region = (i % memory_region_count) as u32;
 
             processors.push(ProcessorBuilder::new().memory_region(region));
         }
