@@ -4,6 +4,10 @@ User-visible scope selection and command behavior belong in the package
 [design](design.md). This guide follows the workspace rules for
 [implementation documentation](../../../docs/implementation.md).
 
+The crate-level documentation and README direct consumers to move off the unmaintained crate.
+The library's module declarations and exports remain necessary for the published binary and
+the repository's automation consumer to compile; the detection implementation remains intact.
+
 The application is organized around workspace discovery, manifest parsing, package detection, and
 child-process execution. A composition layer coordinates those responsibilities. Filesystem access
 passes through the package's platform abstraction so discovery logic does not depend directly on

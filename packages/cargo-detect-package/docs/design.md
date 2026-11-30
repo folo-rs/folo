@@ -1,5 +1,9 @@
 # cargo-detect-package - Design
 
+This package is obsolete and no longer maintained. Consumers should move off the crate
+and remove it from their dependencies and tooling. The package remains publishable so its
+README, registry description and crate documentation communicate that message.
+
 `cargo-detect-package` derives the Cargo package scope for a target path and applies that
 scope to another command. It exists so editor and automation entry points can select the same
 package for a target without duplicating manifest-ancestry rules.

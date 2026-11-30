@@ -1,9 +1,9 @@
 [package]
 # Cargo has its own logic for naming and expects dashes. Okay.
 name = "cargo-detect-package"
-description = "A Cargo tool to detect the package that a file belongs to, passing the package name to a subcommand"
+description = "This package is no longer maintained. Consumers should move off cargo-detect-package."
 publish = true
-version = "1.1.8"
+version = "2.0.0"
 
 authors.workspace = true
 edition.workspace = true
