@@ -86,7 +86,6 @@
                 "all_the_time",
                 "alloc_tracker",
                 "benchmarks",
-                "cargo-detect-package",
                 "cargo-freeze-deps",
                 "cpulist",
                 "events",

@@ -229,9 +229,7 @@ selections, not a promise that the binaries have the same package version:
 * The **faker** is independently pinned for the action's tests. Its version is not inferred
   from the tool or companion version.
 
-The companion links `cargo-detect-package` as a Rust library for workflow scope selection (§4.7).
-It follows the companion's ordinary Cargo dependency/version plan; the action neither installs
-a detector executable nor carries a separate detector pin.
+The companion performs workflow scope selection (§4.7) without another executable.
 
 Workspace release groups are derived from exact first-party dependency requirements
 ([release versioning](../../../docs/release-versioning.md#version-groups)). The tool and its
@@ -876,8 +874,7 @@ hardest part of adoption unsolved while claiming the flow is one `uses:` line. T
 therefore computes it as follows:
 
 1. **Changed files → owning packages.** The diff against the base names files; each file
-   belongs to a package. The companion uses `cargo-detect-package`'s read-only Rust library
-   query for this lookup rather than installing another executable or duplicating its logic.
+   belongs to a package. The companion resolves ownership within the selected workspace.
 2. **Expand to dependents.** A change to a package can move the numbers of anything that
    depends on it, so the set is closed over reverse dependencies within the workspace.
 3. **Keep the packages that carry benchmarks and apply configured exclusions.** `cargo

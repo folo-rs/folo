@@ -83,6 +83,11 @@ helpers, then `cbh_model`'s storage-segment normalization. Compatible version-pl
 dependencies reuse that behavior without declaring a lockstep release group with the core.
 No core types enter this package's public API.
 
+Workflow scope selection resolves package ownership locally, using canonical paths and
+manifest ancestry so deleted paths retain the nearest existing package context without
+changing the process working directory. Filesystem failures remain errors rather than
+silently expanding or narrowing benchmark scope.
+
 The action planner translates publication input names into the existing typed CLI argument
 groups and uses the same lifecycle dispatcher. Analysis output projection uses the existing
 validated report and platform evidence, not Markdown interpretation. The report's regression

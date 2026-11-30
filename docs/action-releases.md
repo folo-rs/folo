@@ -65,9 +65,8 @@ verified pending release set, including retained increments, not only a newly ap
 The benchmark action's release manifest defines the executable tool set, including test-only tools:
 `cargo-bench-history`, `cargo-bench-history-github` and `cargo-bench-history-faker`.
 Check the actual manifest for additional pins; do not maintain a second machine-readable list
-in this repository. Workflow scope selection links `cargo-detect-package` as a Rust library
-dependency of the companion, not as a separately installed executable or action pin. Its
-release effects reach the action through the companion's ordinary Cargo dependency/version plan.
+in this repository. Workflow scope selection is part of the companion and has no separate
+action pin.
 
 The release-plan action pins `cargo-release-plan` and its external checker. Any pending CRP
 release requires its own paired action PR, even if no benchmark-action tool moves.

@@ -256,7 +256,7 @@ pub(crate) async fn affected_packages(
         if let Some(name) = host.package(&workspace.root, directory)? {
             owners.insert(name);
         } else if directory == workspace.root {
-            // The detector treats the workspace root as workspace scope even when Cargo
+            // Ownership treats the workspace root as workspace scope even when Cargo
             // declares a root member. Its metadata identity preserves package/dependent scope.
             owners.insert(name.to_owned());
         }
