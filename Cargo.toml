@@ -148,7 +148,6 @@ static_assertions = { version = "1.1.0", default-features = false }
 syn = { version = "3.0.3", default-features = false }
 tar = { version = "0.4.44", default-features = false }
 tempfile = { version = "3.20.0", default-features = false }
-thread_aware = { version = "0.12.1", default-features = false, features = ["std"] }
 threadpool = { version = "1.8.1", default-features = false }
 tick = { version = "0.9.0", default-features = false }
 tiny_http = { version = "0.12.0", default-features = false }
@@ -384,12 +383,6 @@ verbose_bit_mask = "warn"
 volatile_composites = "warn"
 while_float = "warn"
 with_capacity_zero = "warn"
-
-[patch.crates-io]
-# `thread_aware` depends on a compatible published version of this package. Resolve that transitive
-# requirement to the workspace package so Cargo package selectors remain unambiguous.
-# Registry and path packages remain distinct identities even when their names and versions match.
-nm = { path = "packages/nm" }
 
 [profile.release]
 # This ensures we have high quality data with proper stack traces when profiling.
