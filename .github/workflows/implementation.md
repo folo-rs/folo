@@ -534,6 +534,70 @@ have separate imports, while setup installers live beside the setup module. Work
 entrypoints stay in GitHub's required location. Co-location reduces selection coupling but
 does not replace declared dependencies.
 
+### Public API diff publication
+
+`public-api-diff-publish.yml` listens only for completed `Public API diff` workflow
+runs. Its job accepts only pull-request runs, checks out
+`github.event.repository.default_branch` and requests Actions-read plus Pull-requests-write.
+Its head-repository/branch concurrency group uses `queue: max`; completed producer runs
+can wait without replacing one another while a publisher is running. GitHub bounds this
+queue, cancels new runs when it is full and orders retained runs by entry into the
+concurrency group rather than producer notification arrival; see
+[GitHub's queue semantics][github-concurrency-queue].
+It resolves the exact `public-api-diff-<run>-<attempt>` artifact through trusted GitHub
+metadata, verifies its reported archive size and digest when supplied, bounds the streamed
+download, validates the ZIP entry names and expanded size, and atomically stages only
+`public-api-diff.json`. It never auto-extracts the producer archive or checks out its head.
+
+`scripts/workflow/PublicApiComment.psm1` owns the version-one artifact contract:
+repository, PR number, base/head SHAs, workflow run/attempt and a `packages` array.
+That array may be empty. Each entry has a unique `name`, `status` (`changed`,
+`unchanged` or `error`) and bounded `output`. The
+publisher does not depend on `workflow_run.pull_requests`, which may be empty for forks.
+It resolves the one open PR whose live head repository and SHA match the completed run.
+The producer selects the correct merge base and supplies `merge_base_sha`; the publisher
+checks that field's object-ID format but does not recompute or authenticate the comparison
+base. The publisher separately compares repository, PR, run, attempt and `head_sha` with
+immutable workflow-event or live-PR inputs. It rejects malformed text, duplicate package
+names, stale or closed PRs and duplicate publisher-owned marker comments. A marker
+qualifies as owned only when the body begins with it and
+`github-actions[bot]` authored the comment. Tool output is rendered through a code fence
+longer than any backtick sequence it contains. Runs larger than the comment limit retain
+bounded scope counts and links to the authoritative artifact; unsuccessful producers keep
+any valid evidence but qualify it as non-authoritative. Immediately before a POST or PATCH,
+the publisher also reads the producer run and requires its live attempt to equal the
+triggering attempt, preventing an older same-head publication from replacing a rerun.
+
+The artifact acceptance policy uses internal budgets rather than cargo-public-api limits:
+the 8 MiB JSON total and 2 MiB per-package caps bound in-memory validation; the 12 MiB ZIP
+cap permits a worst-case report plus archive overhead. The 60 KiB rendered-comment cutoff
+leaves headroom beneath the stricter 65,536-byte writer guard, after which GitHub receives
+a compact count-based summary and the full evidence remains in the artifact.
+
+`GetPublicApiArtifact.ps1` is the trusted download entry point. It refuses unexpected
+artifact identities or metadata over the archive budget, streams the binary into a
+runner-temporary file with an enforced byte cap, validates the optional GitHub digest,
+and checks ZIP entries and expanded bytes before atomically publishing the one expected
+JSON file. The workflow discards that staged path again when acquisition fails.
+
+`PublishPublicApiComment.ps1` is the thin workflow entry point. GitHub CLI owns the
+paginated API reads and single create/update write; a failed ambiguous write is
+reconciled by reading the marker-owned comment before the publisher reports failure.
+Immediately before the write, the publisher resolves the latest matching
+`Public API diff` run for the same head repository, branch and SHA, regardless of
+whether that run is currently active, and requires that
+run ID and attempt to match the triggering producer. This also prevents a delayed older
+run from replacing a newer same-head result.
+If the publisher cannot obtain a report, its diagnostic directs maintainers to both the
+producer upload and publisher download steps; this becomes a contract failure only for a
+successful producer. If the publisher obtains and rejects a report, it fails the contract
+regardless of producer conclusion.
+This split keeps token authority in the default-branch workflow even when a fork PR
+produces the report.
+
+[github-concurrency-queue]:
+https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#example-queueing-multiple-pending-runs
+
 ### Workflow lint environment
 
 `setup-workflow-lint` restores the same portable actionlint/ShellCheck cache as
