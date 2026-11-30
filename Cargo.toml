@@ -27,8 +27,6 @@ azure_core = { version = "1.0.0", default-features = false }
 azure_identity = { version = "1.0.0", default-features = false }
 azure_storage_blob = { version = "1.0.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-cargo-freeze-deps = { version = "0.1.23", path = "packages/cargo-freeze-deps", default-features = false }
-cargo-release-plan = { version = "0.9.1", path = "packages/cargo-release-plan", default-features = false }
 cbh_analyze = { version = "=0.7.4", path = "packages/cbh_analyze", default-features = false }
 cbh_cli = { version = "=0.7.4", path = "packages/cbh_cli", default-features = false }
 cbh_codec = { version = "=0.7.4", path = "packages/cbh_codec", default-features = false }
@@ -152,7 +150,6 @@ toml = { version = "1.1.2", default-features = false }
 toml_edit = { version = "0.25.12", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std"] }
-vicinal = { version = "0.4.0", path = "packages/vicinal", default-features = false }
 windows = { version = "0.62.0", default-features = false, features = ["std"] }
 zip = { version = "9.0.3", default-features = false }
 
