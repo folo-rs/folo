@@ -202,6 +202,7 @@ Describe 'Public API comment reconciliation' {
             }
             return @{ id = 7; body = $script:publishedBody }
         }
+        Mock Assert-PublicApiCurrentProducerRun -ModuleName PublicApiComment { @{} }
     }
 
     It 'creates the first owned comment' {
@@ -210,7 +211,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         $comment = Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body $body
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -RunId 123 -RunAttempt 1 -Body $body
 
         $comment.body | Should -BeExactly $body
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
@@ -229,7 +231,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body $body
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -RunId 123 -RunAttempt 1 -Body $body
 
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
             -ParameterFilter { $Method -eq 'PATCH' -and $Endpoint -eq 'repos/example/repository/issues/comments/9' }
@@ -253,7 +256,8 @@ Describe 'Public API comment reconciliation' {
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
         } | Should -Throw '*multiple public API diff marker comments*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -271,7 +275,8 @@ Describe 'Public API comment reconciliation' {
         $script:publishedBody = $body
 
         Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-            -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body $body
+            -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+            -RunId 123 -RunAttempt 1 -Body $body
 
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 1 -Exactly `
             -ParameterFilter { $Method -eq 'POST' -and $Endpoint -eq 'repos/example/repository/issues/42/comments' }
@@ -287,7 +292,8 @@ Describe 'Public API comment reconciliation' {
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body "$script:marker`nold"
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nold"
         } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -308,7 +314,8 @@ Describe 'Public API comment reconciliation' {
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
         } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -329,28 +336,23 @@ Describe 'Public API comment reconciliation' {
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nreplacement"
         } | Should -Throw '*no longer open at workflow head*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
     }
 
     It 'rejects an obsolete producer attempt for the same live head' {
-        Mock Invoke-PublicApiGitHubJson -ModuleName PublicApiComment {
-            param($Endpoint)
-            if ($Endpoint -like '*/pulls/*') {
-                return @{ state = 'open'; head = @{ sha = $script:sha } }
-            }
-            if ($Endpoint -like '*/actions/runs/*') {
-                return @{ run_attempt = 2 }
-            }
-            return @{ id = 7; body = $script:publishedBody }
+        Mock Assert-PublicApiCurrentProducerRun -ModuleName PublicApiComment {
+            throw 'Producer run 123 is now at a newer attempt than 1.'
         }
         Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment { @() }
 
         {
             Publish-PublicApiPullRequestComment -Repository example/repository -PullRequest 42 `
-                -HeadSha $script:sha -RunId 123 -RunAttempt 1 -Body "$script:marker`nold attempt"
+                -HeadSha $script:sha -HeadRepository example/fork -HeadBranch feature `
+                -RunId 123 -RunAttempt 1 -Body "$script:marker`nold attempt"
         } | Should -Throw '*newer attempt*'
         Should -Invoke Invoke-PublicApiGitHubJson -ModuleName PublicApiComment -Times 0 -Exactly `
             -ParameterFilter { $Method -in @('POST', 'PATCH') }
@@ -416,9 +418,95 @@ Describe 'Public API GitHub collection' {
         $script:resolvedApiArguments | Should -Contain 'GET'
         $script:resolvedApiArguments | Should -Contain 'head=contributor:feature'
     }
+
+    It 'rejects an older producer run for the same live head' {
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(
+                @{
+                    id = 123
+                    name = 'Public API diff'
+                    head_branch = 'feature'
+                    head_sha = ('a' * 40)
+                    head_repository = @{ full_name = 'contributor/repository' }
+                    run_attempt = 1
+                }
+                @{
+                    id = 124
+                    name = 'Public API diff'
+                    head_branch = 'feature'
+                    head_sha = ('a' * 40)
+                    head_repository = @{ full_name = 'contributor/repository' }
+                    run_attempt = 1
+                }
+            )
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Assert-PublicApiCurrentProducerRun `
+                    -Repository example/repository -HeadRepository contributor/repository `
+                    -HeadBranch feature -HeadSha ('a' * 40) -RunId 123 -RunAttempt 1
+            }
+        } | Should -Throw '*no longer the latest eligible run*'
+    }
 }
 
 Describe 'Public API artifact archive staging' {
+    It 'streams a bounded binary download successfully' {
+        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1).Path
+        $output = Join-Path $TestDrive 'binary-output.bin'
+        $bytes = [byte[]] @(0, 1, 2, 255)
+        $expression = '$s = [Console]::OpenStandardOutput(); ' +
+            '$b = [byte[]]@(0, 1, 2, 255); $s.Write($b, 0, $b.Length); $s.Flush()'
+
+        $written = InModuleScope PublicApiComment -Parameters @{
+            Executable = $executable
+            Expression = $expression
+            Output = $output
+            MaximumBytes = $bytes.Length
+        } {
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes $MaximumBytes `
+                -Executable $Executable -ArgumentList @(
+                    '-NoProfile', '-NonInteractive', '-Command', $Expression)
+        }
+
+        $written | Should -Be $bytes.Length
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'terminates an over-budget transfer and removes its partial output' {
+        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1).Path
+        $output = Join-Path $TestDrive 'oversized-output.bin'
+        $pidPath = Join-Path $TestDrive 'fake-gh.pid'
+        $pidLiteral = $pidPath | ConvertTo-Json -Compress
+        $expression = "[IO.File]::WriteAllText($pidLiteral, " +
+            "[string][Diagnostics.Process]::GetCurrentProcess().Id); " +
+            '$s = [Console]::OpenStandardOutput(); $b = [byte[]]::new(4096); ' +
+            '$s.Write($b, 0, $b.Length); $s.Flush(); [Threading.Thread]::Sleep(30000)'
+
+        {
+            InModuleScope PublicApiComment -Parameters @{
+                Executable = $executable
+                Expression = $expression
+                Output = $output
+            } {
+                Invoke-PublicApiBoundedGitHubDownload `
+                    -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                    -Path $Output -MaximumBytes 1024 `
+                    -Executable $Executable -ArgumentList @(
+                        '-NoProfile', '-NonInteractive', '-Command', $Expression)
+            }
+        } | Should -Throw '*exceeded the 1024 byte limit*'
+
+        Test-Path -LiteralPath $output | Should -BeFalse
+        $pidValue = [int](Get-Content -LiteralPath $pidPath -Raw)
+        Get-Process -Id $pidValue -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+    }
+
     It 'extracts exactly the expected JSON without decompressing other entries' {
         $report = '{"schema_version":1}'
         $archive = Write-PublicApiArchive -Entry @{ 'public-api-diff.json' = $report }
@@ -470,6 +558,60 @@ Describe 'Public API artifact archive staging' {
         } | Should -Throw '*archive byte budget*'
         Should -Invoke Invoke-PublicApiBoundedGitHubDownload -ModuleName PublicApiComment `
             -Times 0 -Exactly
+    }
+
+    It 'stages an accepted artifact with a matching digest' {
+        $report = '{"schema_version":1}'
+        $archive = Write-PublicApiArchive -Entry @{ 'public-api-diff.json' = $report }
+        $script:digestArchive = $archive
+        $digest = 'sha256:' + (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(@{
+                id = 7
+                name = 'public-api-diff-123-1'
+                expired = $false
+                size_in_bytes = (Get-Item -LiteralPath $script:digestArchive).Length
+                digest = $digest
+            })
+        }
+        Mock Invoke-PublicApiBoundedGitHubDownload -ModuleName PublicApiComment {
+            param($Path)
+            Copy-Item -LiteralPath $script:digestArchive -Destination $Path -Force
+            return (Get-Item -LiteralPath $Path).Length
+        }
+        $output = Join-Path $TestDrive 'digest-ok\public-api-diff.json'
+
+        Get-PublicApiArtifact -Repository example/repository -RunId 123 -RunAttempt 1 `
+            -ArtifactName 'public-api-diff-123-1' -OutputPath $output
+
+        Get-Content -LiteralPath $output -Raw | Should -BeExactly $report
+    }
+
+    It 'rejects a digest mismatch without staging JSON' {
+        $report = '{"schema_version":1}'
+        $archive = Write-PublicApiArchive -Entry @{ 'public-api-diff.json' = $report }
+        $script:digestArchive = $archive
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(@{
+                id = 7
+                name = 'public-api-diff-123-1'
+                expired = $false
+                size_in_bytes = (Get-Item -LiteralPath $script:digestArchive).Length
+                digest = 'sha256:' + ('0' * 64)
+            })
+        }
+        Mock Invoke-PublicApiBoundedGitHubDownload -ModuleName PublicApiComment {
+            param($Path)
+            Copy-Item -LiteralPath $script:digestArchive -Destination $Path -Force
+            return (Get-Item -LiteralPath $Path).Length
+        }
+        $output = Join-Path $TestDrive 'digest-bad\public-api-diff.json'
+
+        {
+            Get-PublicApiArtifact -Repository example/repository -RunId 123 -RunAttempt 1 `
+                -ArtifactName 'public-api-diff-123-1' -OutputPath $output
+        } | Should -Throw '*digest did not match*'
+        Test-Path -LiteralPath $output | Should -BeFalse
     }
 }
 

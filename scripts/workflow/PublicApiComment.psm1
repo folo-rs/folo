@@ -448,13 +448,18 @@ function Invoke-PublicApiBoundedGitHubDownload {
     param(
         [Parameter(Mandatory)][string] $Endpoint,
         [Parameter(Mandatory)][string] $Path,
-        [Parameter(Mandatory)][long] $MaximumBytes
+        [Parameter(Mandatory)][long] $MaximumBytes,
+        [string] $Executable = (Get-Command gh -CommandType Application -ErrorAction Stop).Source,
+        [string[]] $ArgumentList
     )
 
-    $gh = Get-Command gh -CommandType Application -ErrorAction Stop
-    $arguments = @('api', $Endpoint, '--method', 'GET')
+    $arguments = if ($null -eq $ArgumentList) {
+        @('api', $Endpoint, '--method', 'GET')
+    } else {
+        $ArgumentList
+    }
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $gh.Source
+    $start.FileName = $Executable
     foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
@@ -713,29 +718,49 @@ function Assert-PublicApiLiveHead {
     return $pull
 }
 
-function Assert-PublicApiCurrentRunAttempt {
-    # The run ID remains stable across manual reruns. Before every write, require the producer
-    # attempt that generated this report to still be the live attempt, even when the head SHA
-    # itself has not changed.
+function Assert-PublicApiCurrentProducerRun {
+    # Run attempts identify reruns of one ID, but GitHub can start distinct runs for the same
+    # head after reopen or dispatch events. Resolve the latest eligible producer run as well
+    # as its attempt so an older publication cannot overwrite a newer same-head report.
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
         [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][string] $HeadRepository,
+        [Parameter(Mandatory)][string] $HeadBranch,
+        [Parameter(Mandatory)][string] $HeadSha,
         [Parameter(Mandatory)][long] $RunId,
         [Parameter(Mandatory)][long] $RunAttempt
     )
 
-    $run = Invoke-PublicApiGitHubJson "repos/$Repository/actions/runs/$RunId"
-    if ($run -isnot [hashtable] -or -not $run.ContainsKey('run_attempt')) {
-        throw "Could not determine the live attempt for producer run $RunId."
+    $runs = @(Get-PublicApiGitHubCollection `
+            -Endpoint "repos/$Repository/actions/runs" `
+            -ItemProperty workflow_runs `
+            -Field @{ event = 'pull_request'; status = 'completed' })
+    $eligible = @(
+        $runs |
+            Where-Object {
+                $_.name -ceq 'Public API diff' -and
+                $_.head_branch -ceq $HeadBranch -and
+                $_.head_sha -ceq $HeadSha -and
+                $_.head_repository -is [hashtable] -and
+                $_.head_repository.full_name -ceq $HeadRepository
+            } |
+            Sort-Object @{ Expression = { [long]$_.id }; Descending = $true }
+    )
+    if ($eligible.Count -eq 0) {
+        throw "Could not resolve a completed Public API diff run for $HeadSha."
     }
-    $liveAttempt = $run.run_attempt
-    if (
-        ($liveAttempt -isnot [long] -and $liveAttempt -isnot [int]) -or
-        [long]$liveAttempt -ne $RunAttempt) {
+    $latest = $eligible[0]
+    if ($latest.id -isnot [long] -and $latest.id -isnot [int] -or
+        [long]$latest.id -ne $RunId) {
+        throw "Producer run $RunId is no longer the latest eligible run for $HeadSha."
+    }
+    if ($latest.run_attempt -isnot [long] -and $latest.run_attempt -isnot [int] -or
+        [long]$latest.run_attempt -ne $RunAttempt) {
         throw "Producer run $RunId is now at a newer attempt than $RunAttempt."
     }
-    return $run
+    return $latest
 }
 
 function Test-PublicApiOwnedComment {
@@ -760,6 +785,8 @@ function Publish-PublicApiPullRequestComment {
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][long] $PullRequest,
         [Parameter(Mandatory)][string] $HeadSha,
+        [Parameter(Mandatory)][string] $HeadRepository,
+        [Parameter(Mandatory)][string] $HeadBranch,
         [Parameter(Mandatory)][long] $RunId,
         [Parameter(Mandatory)][long] $RunAttempt,
         [Parameter(Mandatory)][string] $Body
@@ -790,7 +817,8 @@ function Publish-PublicApiPullRequestComment {
     # Revalidate immediately before mutation because a newer producer run can advance the PR
     # while this publisher reads the comment collection.
     $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest -HeadSha $HeadSha
-    $null = Assert-PublicApiCurrentRunAttempt -Repository $Repository `
+    $null = Assert-PublicApiCurrentProducerRun -Repository $Repository `
+        -HeadRepository $HeadRepository -HeadBranch $HeadBranch -HeadSha $HeadSha `
         -RunId $RunId -RunAttempt $RunAttempt
     try {
         return Invoke-PublicApiGitHubJson -Endpoint $writeEndpoint -Method $method -Body @{ body = $Body }
@@ -863,7 +891,8 @@ function Publish-PublicApiComment {
     }
 
     $comment = Publish-PublicApiPullRequestComment -Repository $Repository -PullRequest $pullRequest `
-        -HeadSha $HeadSha -RunId $RunId -RunAttempt $RunAttempt -Body $body
+        -HeadSha $HeadSha -HeadRepository $HeadRepository -HeadBranch $HeadBranch `
+        -RunId $RunId -RunAttempt $RunAttempt -Body $body
     if ($null -ne $contractFailure) { throw $contractFailure }
     return $comment
 }
