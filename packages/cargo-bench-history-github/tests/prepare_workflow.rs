@@ -368,10 +368,7 @@ fn native_unowned_changes_skip_pr_benchmarks_but_preserve_history_and_mixed_scop
 }
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "Native Git, Cargo metadata and package detector boundaries."
-)]
+#[cfg_attr(miri, ignore = "Native Git, Cargo metadata and filesystem boundaries.")]
 fn native_root_members_preserve_benchmarks_and_dependents() {
     // Cover standalone packages, benchmarked workspace roots and library-only roots.
     for (workspace, root_benchmark, expected) in [

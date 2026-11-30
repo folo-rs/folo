@@ -2,7 +2,7 @@
 name = "cargo-bench-history-github"
 description = "Unsupported GitHub automation companion for cargo-bench-history; no stable API or CLI"
 publish = true
-version = "0.2.47"
+version = "0.2.48"
 
 authors.workspace = true
 edition.workspace = true
@@ -57,7 +57,6 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt", "time"] }
-toml = { workspace = true, features = ["parse", "serde"] }
 
 [dev-dependencies]
 futures = { workspace = true, features = ["executor"] }

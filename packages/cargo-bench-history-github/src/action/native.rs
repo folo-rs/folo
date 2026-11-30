@@ -12,7 +12,6 @@ use tick::Clock;
 use tokio::process::Command as NativeCommand;
 
 use crate::action::errors::{ActionIo, InvalidInput, ProcessFailure};
-use crate::action::package::query_package;
 use crate::action::port::{Host, Output, Process, Publisher};
 use crate::cli::Command;
 use crate::github::RestGitHub;
@@ -49,10 +48,6 @@ impl Host for NativeHost {
     /// Loads input and report artifacts while retaining the failing filesystem path.
     fn read(&self, path: &Path) -> Result<Vec<u8>, AppError> {
         fs::read(path).map_err(|error| ActionIo::caused_by("read file", path, error).into())
-    }
-
-    fn package(&self, workspace: &Path, target: &Path) -> Result<Option<String>, AppError> {
-        query_package(workspace, target)
     }
 
     /// Resolves an existing physical directory before measured-checkout and containment use.

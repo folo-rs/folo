@@ -318,7 +318,6 @@ fn rolling_backfill_freezes_now_relative_cutoffs_and_oldest_first_parent() {
             "--".into(),
         ]
     );
-    assert!(host.package_queries.borrow().is_empty());
 }
 
 #[test]
@@ -594,7 +593,6 @@ fn backfill_freezes_refs_without_filtering_historical_scope_through_head_metadat
     let to = processes.get(3).unwrap();
     assert!(to.args.contains(&"--end-of-options".into()));
     assert_eq!(to.args.last().unwrap(), "release^{commit}");
-    assert!(host.package_queries.borrow().is_empty());
 }
 
 #[test]
@@ -646,7 +644,6 @@ fn history_workspace_scope_and_matrix_share_canonical_namespace() {
     assert!(output.contains("collection-job-prefix=cbh-collect:custom_project_\n"));
     assert!(output.contains(&format!("head={SHA}\nbase={SHA}\n")));
     assert!(output.contains("packages=other,owner\nskip-all=false\nskipped=false\n"));
-    assert!(host.package_queries.borrow().is_empty());
     assert_eq!(host.processes.borrow().len(), 3);
     assert!(
         host.processes
@@ -685,7 +682,6 @@ fn history_on_a_pull_request_uses_real_head_instead_of_merge_sha() {
     block_on(prepare_with(args(&host, Flow::History), &host)).unwrap();
     assert!(output(&host).contains(&format!("head={SHA}\nbase={SHA}\n")));
     assert!(output(&host).contains("packages=other,owner\n"));
-    assert!(host.package_queries.borrow().is_empty());
 }
 
 #[test]
@@ -721,7 +717,7 @@ fn resolved_base_must_match_the_frozen_event_commit() {
 
 #[test]
 fn affected_scope_expands_through_excluded_nonbenchmark_dependencies() {
-    let mut host = FakeHost::new(&json!({}));
+    let host = FakeHost::new(&json!({}));
     // The transitive chain must survive excluded intermediate members; an unrelated
     // benchmark is covered by the separate scope-projection cases.
     let root = serde_json::to_string(&host.root).unwrap();
@@ -747,13 +743,10 @@ fn affected_scope_expands_through_excluded_nonbenchmark_dependencies() {
     );
     host.reply(host.root.to_str().unwrap());
     host.reply("library/deleted.rs\0library/new.rs\0");
-    host.packages
-        .insert(host.root.join("library"), Some("library".to_owned()));
     assert_eq!(
         affected_selection(&host, &metadata, "library,middle"),
         "benchmark"
     );
-    assert_eq!(host.package_queries.borrow().len(), 2);
     let processes = host.processes.borrow();
     let diff = processes.last().unwrap();
     assert!(diff.args.contains(&"--no-renames".into()));
@@ -770,56 +763,52 @@ fn empty_affected_scope_is_explicit_instead_of_a_workspace_fallback() {
     host.reply("");
     block_on(prepare_with(args(&host, Flow::Pr), &host)).unwrap();
     assert!(output(&host).contains("packages=\nskip-all=true\nskipped=false\n"));
-    assert!(host.package_queries.borrow().is_empty());
 }
 
 #[test]
 fn workspace_file_changes_select_every_benchmark_package() {
     for path in workspace_input_paths() {
-        assert_pr_scope(&format!("{path}\0"), "", "other,owner", 0);
+        assert_pr_scope(&format!("{path}\0"), "", "other,owner");
     }
 }
 
 #[test]
 fn workspace_file_changes_preserve_exclusions() {
     for path in workspace_input_paths() {
-        assert_pr_scope(&format!("{path}\0"), "other", "owner", 0);
+        assert_pr_scope(&format!("{path}\0"), "other", "owner");
     }
 }
 
 #[test]
 fn unowned_paths_do_not_widen_pr_scope() {
     for path in unowned_paths() {
-        assert_pr_scope(&format!("{path}\0"), "", "", 0);
+        assert_pr_scope(&format!("{path}\0"), "", "");
     }
 }
 
 #[test]
 fn unowned_paths_before_owned_paths_do_not_widen_pr_scope() {
     for path in unowned_paths() {
-        assert_affected_scope(&format!("{path}\0owner/deleted.rs\0"), "owner", 1);
+        assert_affected_scope(&format!("{path}\0owner/deleted.rs\0"), "owner");
     }
 }
 
 #[test]
 fn unowned_paths_after_owned_paths_do_not_widen_pr_scope() {
     for path in unowned_paths() {
-        assert_affected_scope(&format!("owner/deleted.rs\0{path}\0"), "owner", 1);
+        assert_affected_scope(&format!("owner/deleted.rs\0{path}\0"), "owner");
     }
 }
 
 /// Exercises path ordering without repeating event, configuration and output preparation.
-fn assert_affected_scope(changes: &str, packages: &str, package_queries: usize) {
-    let mut host = FakeHost::new(&json!({}));
+fn assert_affected_scope(changes: &str, packages: &str) {
+    let host = FakeHost::new(&json!({}));
     host.reply(host.root.to_str().unwrap());
     host.reply(changes);
-    host.packages
-        .insert(host.root.join("owner"), Some("owner".to_owned()));
     assert_eq!(
         affected_selection(&host, &benchmark_pair_metadata(&host), ""),
         packages
     );
-    assert_eq!(host.package_queries.borrow().len(), package_queries);
 }
 
 /// Runs the production ownership and dependency phases; output wiring has separate full-flow tests.
@@ -847,7 +836,7 @@ fn affected_selection(host: &FakeHost, metadata: &str, exclude: &str) -> String 
 }
 
 /// Distinguishes affected from workspace scope without repeating dependency-closure coverage.
-fn assert_pr_scope(changes: &str, exclude: &str, packages: &str, package_queries: usize) {
+fn assert_pr_scope(changes: &str, exclude: &str, packages: &str) {
     let mut host = FakeHost::new(&json!({"platforms":"linux", "exclude":exclude}));
     host.event("pull_request", &event());
     host.reply("false");
@@ -862,16 +851,12 @@ fn assert_pr_scope(changes: &str, exclude: &str, packages: &str, package_queries
     }
     host.reply(host.root.to_str().unwrap());
     host.reply(changes);
-    host.packages
-        .insert(host.root.join("owner"), Some("owner".to_owned()));
-
     block_on(prepare_with(args(&host, Flow::Pr), &host)).unwrap();
 
     assert!(output(&host).contains(&format!(
         "packages={packages}\nskip-all={}\nskipped=false\n",
         packages.is_empty(),
     )));
-    assert_eq!(host.package_queries.borrow().len(), package_queries);
 }
 
 /// Supplies distinct benchmark owners without allocating a JSON value tree for serialization.
@@ -942,32 +927,10 @@ fn assert_nested_workspace_scope(changes: &str, packages: &str) {
     host.root = repository.join("measured");
     host.reply(repository.to_str().unwrap());
     host.reply(changes);
-    host.packages
-        .insert(host.root.join("owner"), Some("owner".to_owned()));
-
     assert_eq!(
         affected_selection(&host, &single_member_metadata(&host).to_string(), ""),
         packages
     );
-    assert_eq!(
-        host.package_queries.borrow().len(),
-        usize::from(!packages.is_empty())
-    );
-}
-
-#[test]
-fn missing_detected_owner_does_not_widen_pr_scope() {
-    let mut host = FakeHost::new(&json!({}));
-    host.reply(host.root.to_str().unwrap());
-    host.reply("other/deleted.rs\0owner/src/lib.rs\0");
-    host.packages.insert(host.root.join("other"), None);
-    host.packages
-        .insert(host.root.join("owner"), Some("owner".to_owned()));
-    assert_eq!(
-        affected_selection(&host, &benchmark_pair_metadata(&host), ""),
-        "owner"
-    );
-    assert_eq!(host.package_queries.borrow().len(), 2);
 }
 
 #[test]
@@ -987,7 +950,7 @@ fn root_member_does_not_override_nested_owners() {
 
 /// An unrelated benchmark distinguishes root ownership from an accidental workspace-wide fallback.
 fn assert_root_member_scope(path: &str, expected: &str) {
-    let mut host = FakeHost::new(&json!({}));
+    let host = FakeHost::new(&json!({}));
     let root = serde_json::to_string(&host.root).unwrap();
     let root_manifest = serde_json::to_string(&host.root.join("Cargo.toml")).unwrap();
     let nested_manifest =
@@ -1006,27 +969,18 @@ fn assert_root_member_scope(path: &str, expected: &str) {
     );
     host.reply(host.root.to_str().unwrap());
     host.reply(&format!("{path}\0"));
-    // The native detector reports workspace scope for a root member.
-    host.packages.insert(host.root.clone(), None);
-    host.packages
-        .insert(host.root.join("nested"), Some("nested".to_owned()));
     assert_eq!(affected_selection(&host, &metadata, ""), expected);
 }
 
 #[test]
-fn fixture_workspaces_within_members_query_the_declared_package_boundary() {
+fn fixture_workspaces_within_members_belong_to_the_declared_package() {
     let mut host = FakeHost::new(&json!({"platforms":"linux"}));
     host.event("pull_request", &event());
     prepare_single_member_responses(&host);
     host.reply(host.root.to_str().unwrap());
     host.reply("owner/tests/fixture/Cargo.toml\0");
-    host.packages
-        .insert(host.root.join("owner"), Some("owner".to_owned()));
     block_on(prepare_with(args(&host, Flow::Pr), &host)).unwrap();
     assert!(output(&host).contains("packages=owner\nskip-all=false\nskipped=false\n"));
-    let queries = host.package_queries.borrow();
-    assert_eq!(queries.len(), 1);
-    assert_eq!(queries[0].1, host.root.join("owner"));
 }
 
 #[test]
@@ -1045,7 +999,7 @@ fn declared_member_boundaries_choose_the_deepest_member_without_prefix_collision
     let workspace = Workspace::parse(&metadata.to_string(), &host).unwrap();
     assert_eq!(
         workspace.package_owner(&nested.join("src").join("lib.rs")),
-        Some((nested.as_path(), "nested"))
+        Some("nested")
     );
     assert_eq!(
         workspace.package_owner(&host.root.join("owner-other").join("lib.rs")),
@@ -1053,7 +1007,7 @@ fn declared_member_boundaries_choose_the_deepest_member_without_prefix_collision
     );
     assert_eq!(
         workspace.package_owner(&host.root.join("owner").join("lib.rs")),
-        Some((host.root.join("owner").as_path(), "owner"))
+        Some("owner")
     );
 }
 
@@ -1211,17 +1165,17 @@ fn duplicate_package_names_are_an_error() {
 }
 
 #[test]
-fn unterminated_git_paths_cannot_become_package_queries_or_success_outputs() {
+fn unterminated_git_paths_cannot_become_success_outputs() {
     assert_invalid_git_path("library/file.rs");
 }
 
 #[test]
-fn empty_git_paths_cannot_become_package_queries_or_success_outputs() {
+fn empty_git_paths_cannot_become_success_outputs() {
     assert_invalid_git_path("\0");
 }
 
 #[test]
-fn parent_git_paths_cannot_become_package_queries_or_success_outputs() {
+fn parent_git_paths_cannot_become_success_outputs() {
     assert_invalid_git_path("../escape\0");
 }
 
@@ -1248,7 +1202,6 @@ fn assert_invalid_git_path(changed: &str) {
             .unwrap(),
         "diff"
     );
-    assert!(host.package_queries.borrow().is_empty());
     assert!(host.outputs.borrow().is_empty());
 }
 
@@ -1260,7 +1213,6 @@ fn absolute_git_paths_are_not_reinterpreted_as_repository_relative() {
     host.reply(host.root.to_str().unwrap());
     host.reply(&format!("{}\0", host.root.join("file.rs").display()));
     block_on(prepare_with(args(&host, Flow::Pr), &host)).unwrap_err();
-    assert!(host.package_queries.borrow().is_empty());
     assert!(host.outputs.borrow().is_empty());
 }
 

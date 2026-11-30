@@ -241,13 +241,12 @@ its measured head as base. Preparation requires full Git history and never fetch
 GitHub credentials.
 
 History collects the workspace with configured exclusions. The PR workflow selects affected scope:
-the merge-base diff identifies changed files, Cargo member directories bound the package-detector
-queries, and
+the merge-base diff identifies changed files, Cargo member directories identify their owners, and
 reverse workspace path dependencies expand the affected set. All dependency kinds and target
 conditions participate so development/build dependencies and another platform's dependencies
 are not missed. Filtering retains explicit benchmark targets and then applies exact
 package-name exclusions. Excluded or non-benchmark packages still participate in expansion.
-Unknown exclusions or owners are errors, not silently ignored names.
+Unknown package exclusions are errors, not silently ignored names.
 
 Independent fixture workspaces do not add candidates to the selected Cargo workspace.
 Unowned paths, including unrelated documentation, workflow files, removed members and paths

@@ -248,16 +248,8 @@ pub(crate) async fn affected_packages(
         {
             return Ok(None);
         }
-        // A separate nested workspace is not part of this Cargo inventory. Resolve the
-        // declared owner boundary so its test fixtures cannot become foreign package names.
-        let Some((directory, name)) = workspace.package_owner(&path) else {
-            continue;
-        };
-        if let Some(name) = host.package(&workspace.root, directory)? {
-            owners.insert(name);
-        } else if directory == workspace.root {
-            // Ownership treats the workspace root as workspace scope even when Cargo
-            // declares a root member. Its metadata identity preserves package/dependent scope.
+        // The deepest enclosing declared member owns the path, even inside a fixture workspace.
+        if let Some(name) = workspace.package_owner(&path) {
             owners.insert(name.to_owned());
         }
     }
