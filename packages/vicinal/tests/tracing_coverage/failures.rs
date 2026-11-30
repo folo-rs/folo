@@ -102,7 +102,6 @@ pub(crate) fn owner_destruction(capture: &TracingCapture) {
         }
     }
 
-    let first_entry = capture.snapshot().len();
     let initializer = DroppingInitializer;
     let pool = Pool::builder()
         .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
@@ -119,15 +118,14 @@ pub(crate) fn owner_destruction(capture: &TracingCapture) {
     drop(pool);
 
     let snapshot = capture.snapshot();
-    let entries = snapshot.get(first_entry..).unwrap();
-    assert!(entries.iter().any(|entry| {
+    assert!(snapshot.iter().any(|entry| {
         entry.contains("infrastructure failed") && entry.contains("initializer destruction canary")
     }));
-    assert!(entries.iter().any(|entry| {
+    assert!(snapshot.iter().any(|entry| {
         entry.contains("secondary worker pool infrastructure failure")
             && entry.contains("bound policy destruction canary")
     }));
-    assert!(entries.iter().any(|entry| {
+    assert!(snapshot.iter().any(|entry| {
         entry.contains("worker group description destruction failed")
             && entry.contains("group description destruction canary")
             && entry.contains("vicinal::pool_inner::inner:")

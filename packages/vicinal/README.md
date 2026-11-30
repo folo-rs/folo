@@ -92,8 +92,9 @@ async fn system_wide() -> Result<(), AppError> {
 ```
 
 The regional count is per region, not per processor. The system count is per pool, not per
-region. A shared group's initial affinity is the eager selection for that group, or the
-first submitting processor if the group starts lazily. Submissions from new processors
+region. Regional and system policies can route multiple submitting processors to one shared
+group. Its initial affinity is the eager selection for that group, or the first submitting
+processor if the group starts lazily. Submissions from new processors
 expand the group's permitted set without adding workers; processors neither selected nor
 submitting remain excluded.
 Membership is per pool and cumulative.
@@ -200,9 +201,10 @@ Infrastructure failures, including worker startup and affinity refresh, log an e
 failure site and stop the entire pool. Queued joined tasks are cancelled recoverably; queued
 fire-and-forget tasks release their captures. Executing tasks may finish.
 
-The pool remains poisoned after its owner is dropped. The first later spawn call resumes the
-original panic payload; other spawn calls use a generic poisoned-pool panic. Dropping the pool
-never propagates the original panic or cleanup failures. Task panics do not poison the pool.
+The pool remains poisoned after its owner is dropped. The first submission to claim the
+failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.
+The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool never propagates the
+original panic or cleanup failures. Task panics do not poison the pool.
 
 ## Platform support
 

@@ -139,7 +139,7 @@ impl WorkerGroups {
 
     #[cfg(test)]
     pub(crate) fn sole_group(&self) -> WorkerGroup {
-        let groups = self.snapshot();
+        let groups = self.inner.groups.lock().expect(NEVER_POISONED);
         let [group] = groups.as_slice() else {
             panic!("the fixture requires exactly one existing worker group")
         };
@@ -290,6 +290,14 @@ mod tests {
     assert_not_impl_any!(WorkerGroups: Copy);
     assert_not_impl_any!(WorkerGroup: Copy);
 
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, _f: &mut Formatter<'_>) -> FmtResult {
+            panic!("ordinary group formatting must not call the policy description")
+        }
+    }
+
     #[test]
     fn foreign_group_id_is_rejected() {
         let hardware = || SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
@@ -304,7 +312,7 @@ mod tests {
     fn registry_and_group_handles_format() {
         let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
         let pool = Pool::builder().hardware(hardware).build().unwrap();
-        let group = pool.inner.groups.add("");
+        let group = pool.inner.groups.add(PanickingDescription);
 
         _ = format!("{:?}", pool.inner.groups);
         _ = format!("{group:?}");

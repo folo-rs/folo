@@ -48,8 +48,9 @@ This keeps routing, affinity and naming choices available equally to built-in an
 
 Each group owns its `Display` value rather than preformatted text or a reference to the bound
 policy. A worker can therefore report its group even during binding. Format only when a diagnostic
-needs the text, outside pool locks. Group lookup and the first-poison report must not invoke
-the formatter: one uses the group's identity, and the other must work even when policy code fails.
+needs the text, outside pool locks. Group lookup and the first infrastructure-failure event must
+not invoke the formatter: one uses the group's identity, and the other must work even when policy
+code fails.
 
 Each group owns its queues, wake and shutdown signals, task storage, result channels and
 participation state. Workers consume only their group's queues.

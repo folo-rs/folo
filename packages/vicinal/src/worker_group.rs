@@ -11,11 +11,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(test)]
+use std::sync::Condvar;
+#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -26,7 +28,7 @@ use events_once::EventLake;
 #[cfg(test)]
 use many_cpus::ProcessorSet;
 use plurality::MultiPool;
-use tracing::debug;
+use tracing::{debug, error};
 
 #[cfg(test)]
 use crate::GroupId;
@@ -75,7 +77,7 @@ impl Drop for WorkerGroupDescription {
             let message = extract_panic_message(&payload);
             let mut failures = PanicFailures::new(payload);
             failures.record_diagnostic(|| {
-                tracing::error!(
+                error!(
                     target: POOL_LOG_TARGET,
                     message,
                     "worker group description destruction failed"
@@ -147,7 +149,6 @@ impl WorkerGroup {
     ///
     /// The request coalesces with other pending updates and does not wait for a worker. An
     /// update that arrives during a callback remains pending for the next task boundary.
-    #[inline]
     pub fn enqueue_update(&self) {
         // Release publishes policy state written before this method. Each worker acquires the
         // revision before invoking its callback on its own thread.
@@ -278,6 +279,7 @@ impl WorkerGroup {
 
         if let Err(failures) = result.map_err(PanicFailures::new).flatten() {
             self.runtime.fail(failures);
+            #[cfg(test)]
             self.state.notify_initialization_failure();
             #[cfg(test)]
             if let Some(before_exit) = self.state.before_failure_exit.get() {
@@ -384,7 +386,7 @@ impl WorkerGroup {
         Ok(())
     }
 
-    /// Prepares concrete entries that share one startup mask and its captured revision.
+    /// Prepares concrete entries that share one startup mask.
     #[cfg(test)]
     fn prepare_workers(
         &self,
@@ -393,8 +395,6 @@ impl WorkerGroup {
         count: NonZero<u32>,
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
     ) -> impl Iterator<Item = (Builder, impl FnOnce() + Send + 'static)> {
-        // Pair the revision with the shared startup snapshot before any worker is spawned.
-        // Ref: docs/implementation.md, "Affinity and failure coordination".
         (0..count.get()).map(move |worker_index| {
             let entry = worker_entry(self.add_worker(), Arc::clone(affinity), pin.clone());
             let builder = Builder::new().name(format!(
@@ -408,16 +408,18 @@ impl WorkerGroup {
     // Omitting the participation publication can leave lazy startup waiting forever.
     #[cfg_attr(test, mutants::skip)]
     fn mark_worker_participating(&self) {
-        // The readiness condition and its notification share the same mutex with the waiter,
-        // closing the predicate-check/wait interval.
-        let progress = self
-            .state
-            .initialization
-            .lock()
-            .expect("worker initialization state remains valid");
         self.state.worker_count.fetch_add(1, Ordering::Release);
-        self.state.initialization_changed.notify_all();
-        drop(progress);
+        #[cfg(test)]
+        {
+            // The fixture readiness condition and notification share this mutex with the waiter.
+            let progress = self
+                .state
+                .initialization
+                .lock()
+                .expect("worker initialization state remains valid");
+            self.state.initialization_changed.notify_all();
+            drop(progress);
+        }
     }
 
     /// Publishes test readiness only after the production reservation has completed.
@@ -444,16 +446,18 @@ impl WorkerGroup {
     // Omitting worker-count removal can make shutdown wait forever for a nonexistent decrement.
     #[cfg_attr(test, mutants::skip)]
     fn mark_worker_finished(&self) {
-        // Participation can terminate only under the readiness mutex so a waiter cannot miss
-        // the terminal transition.
-        let progress = self
-            .state
-            .initialization
-            .lock()
-            .expect("worker initialization state remains valid");
         self.state.worker_count.fetch_sub(1, Ordering::Release);
-        self.state.initialization_changed.notify_all();
-        drop(progress);
+        #[cfg(test)]
+        {
+            // Test readiness observes this decrement through the same locked predicate and wakeup.
+            let progress = self
+                .state
+                .initialization
+                .lock()
+                .expect("worker initialization state remains valid");
+            self.state.initialization_changed.notify_all();
+            drop(progress);
+        }
     }
 
     // A wrong participation predicate can wait for a worker that startup never creates.
@@ -558,7 +562,6 @@ impl Debug for WorkerGroup {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct(type_name::<Self>())
             .field("id", &self.id())
-            .field("description", &self.state.description)
             .field("workers", &self.worker_count())
             .finish_non_exhaustive()
     }
@@ -617,10 +620,8 @@ pub(crate) struct WorkerGroupState {
     pub(crate) tasks_spawned: AtomicU64,
 
     next_worker_index: AtomicU32,
-    // Acquire observations in worker_count(), lazy-startup reservation and the mutex-held
-    // waiter pair with Release updates made under initialization. That mutex is also required
-    // to keep the predicate check and condition-variable wait from missing an increment or
-    // terminal decrement.
+    // Acquire observations in worker_count() pair with Release updates from worker threads.
+    // Test fixtures additionally lock and notify `initialization` around those transitions.
     worker_count: AtomicUsize,
     #[cfg(test)]
     // Test-only initializer-completion observations. Completion publishes Release while holding
@@ -638,7 +639,9 @@ pub(crate) struct WorkerGroupState {
     #[cfg(test)]
     pub(crate) before_failure_exit:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     initialization: Mutex<()>,
+    #[cfg(test)]
     initialization_changed: Condvar,
 }
 
@@ -666,7 +669,9 @@ impl WorkerGroupState {
             before_wait: OnceLock::new(),
             #[cfg(test)]
             before_failure_exit: OnceLock::new(),
+            #[cfg(test)]
             initialization: Mutex::new(()),
+            #[cfg(test)]
             initialization_changed: Condvar::new(),
         }
     }
@@ -690,6 +695,7 @@ impl WorkerGroupState {
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
     // transition, which cannot be detected deterministically without a real-time timeout.
     #[cfg_attr(test, mutants::skip)]
+    #[cfg(test)]
     pub(crate) fn notify_initialization_failure(&self) {
         let progress = self
             .initialization

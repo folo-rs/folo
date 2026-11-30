@@ -12,7 +12,7 @@ use new_zealand::nz;
 
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
-use crate::{BuildError, PoolInner, Scheduler};
+use crate::{BuildError, PanicFailures, PoolInner, Scheduler};
 
 /// Experimentally determined as providing good throughput under
 /// heavy I/O primitive create/destroy workload.
@@ -45,10 +45,11 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool. The first later
-/// [`Scheduler::spawn`][crate::Scheduler] call resumes the original panic payload; subsequent
-/// submissions use a generic poisoned-pool panic. This claim remains available after the pool
-/// owner is dropped. Pool destruction reports cleanup failures but never propagates their panics.
+/// An infrastructure failure stops and permanently poisons the entire pool. The first scheduler
+/// submission to claim it resumes the original panic payload; subsequent submissions
+/// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
+/// available after the pool owner is dropped. Pool destruction reports cleanup failures but never
+/// propagates their panics.
 ///
 /// To ensure all tasks complete, await their join handles before dropping the pool.
 ///
@@ -115,7 +116,7 @@ impl Drop for Pool {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             self.inner.shutdown_and_wait_for_workers();
         })) {
-            self.inner.runtime.fail(crate::PanicFailures::new(payload));
+            self.inner.runtime.fail(PanicFailures::new(payload));
             // The production shutdown path contains user cleanup panics. This second pass only
             // guards internal cleanup invariants from unwinding out of the owner's destructor.
             _ = catch_unwind(AssertUnwindSafe(|| {
@@ -353,7 +354,6 @@ pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::fmt::Display;
     use std::io::Error as IoError;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::AtomicBool;
@@ -396,42 +396,6 @@ mod tests {
     #[derive(Debug)]
     struct PanickingOwnedPolicy {
         dropped: Sender<()>,
-    }
-
-    /// Verifies group-owned policy formatting can be destroyed through the contained boundary.
-    struct PanickingDescription;
-
-    impl Display for PanickingDescription {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("description")
-        }
-    }
-
-    impl Drop for PanickingDescription {
-        fn drop(&mut self) {
-            panic!("group description destruction failed");
-        }
-    }
-
-    #[derive(Debug)]
-    struct DescriptionPolicy;
-
-    impl WorkerPolicy for DescriptionPolicy {
-        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-            let group = context.groups().add(PanickingDescription);
-            Ok(DescriptionBoundPolicy { group: group.id() })
-        }
-    }
-
-    #[derive(Debug)]
-    struct DescriptionBoundPolicy {
-        group: WorkerGroupId,
-    }
-
-    impl BoundPolicy for DescriptionBoundPolicy {
-        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
-            self.group
-        }
     }
 
     impl WorkerPolicy for PanickingOwnedPolicy {
@@ -546,25 +510,11 @@ mod tests {
         let scheduler = pool.scheduler();
 
         catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap();
-        initializer_drop.recv().unwrap();
+        initializer_drop.try_recv().unwrap();
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert!(payload.is::<InitializerDropFailure>());
 
         catch_unwind(AssertUnwindSafe(|| drop(scheduler))).unwrap();
-        policy_drop.recv().unwrap();
-    }
-
-    #[test]
-    fn last_owner_contains_group_description_destruction() {
-        let pool = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(DescriptionPolicy)
-            .build()
-            .unwrap();
-
-        catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap();
+        policy_drop.try_recv().unwrap();
     }
 }

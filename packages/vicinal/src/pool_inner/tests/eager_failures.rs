@@ -438,10 +438,42 @@ fn eager_rejection_prioritizes_initializer_drop_panic() {
 }
 
 #[test]
-fn worker_failure_survives_bound_policy_drop_panic() {
-    /// Distinguishes the worker initializer failure from policy cleanup.
-    struct InitializationFailure;
+fn binding_error_reports_initializer_cleanup_panic() {
+    struct BindingInitializerDrop {
+        dropped: Sender<()>,
+    }
 
+    impl Drop for BindingInitializerDrop {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any("initializer cleanup canary");
+        }
+    }
+
+    let (dropped, initializer_dropped) = channel();
+    let marker = BindingInitializerDrop { dropped };
+    let error = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(FailingBindingPolicy {
+            worker: None,
+            dropped: None,
+        })
+        .thread_init(move || {
+            _ = &marker;
+        })
+        .build()
+        .unwrap_err();
+
+    initializer_dropped.recv().unwrap();
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("initializer cleanup canary"));
+}
+
+#[test]
+fn worker_failure_survives_bound_policy_drop_panic() {
     let (dropped, policy_dropped) = channel();
     let builder = Pool::builder()
         .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
@@ -449,18 +481,16 @@ fn worker_failure_survives_bound_policy_drop_panic() {
             nz!(1),
         )))
         .worker_policy(PanickingBoundDropPolicy { dropped })
-        .thread_init(|| panic_any(InitializationFailure));
+        .thread_init(|| panic_any("worker initializer canary"));
 
     let error = builder.build().unwrap_err();
     policy_dropped.recv().unwrap();
-    assert!(error.find_source::<BuildPanicked>().is_some());
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("worker initializer canary"));
 }
 
 #[test]
 fn worker_failure_survives_initializer_drop_panic() {
-    /// Distinguishes the worker initializer failure from destructor cleanup.
-    struct InitializationFailure;
-
     let (dropped, initializer_dropped) = channel();
     let marker = PanickingInitializerDrop { dropped };
     let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
@@ -476,13 +506,14 @@ fn worker_failure_survives_initializer_drop_panic() {
         })
         .thread_init(move || {
             _ = &marker;
-            panic_any(InitializationFailure);
+            panic_any("worker initializer canary");
         });
 
     let error = builder.build().unwrap_err();
     initializer_dropped.recv().unwrap();
     drop(observer);
-    assert!(error.find_source::<BuildPanicked>().is_some());
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("worker initializer canary"));
 }
 
 #[test]

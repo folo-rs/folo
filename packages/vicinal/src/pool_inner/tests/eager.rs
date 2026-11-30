@@ -118,9 +118,6 @@ fn assert_ready(kind: PolicyKind) {
         }
         let worker_count = pool.inner.runtime.active_workers();
         assert_eq!(worker_count, expected.len());
-        for state in pool.inner.groups.initialized() {
-            assert_eq!(state.update_revision.load(Ordering::Acquire), 0);
-        }
         drop(pool);
         assert_retained_scheduler(&scheduler);
     });

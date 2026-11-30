@@ -156,10 +156,11 @@ pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
 
 /// Drops an infrastructure payload without allowing secondary destruction to escape the owner.
 pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
-    let mut pending = VecDeque::from([payload]);
+    let mut current = Some(payload);
+    let mut pending = VecDeque::new();
 
     for _ in 0..PANIC_DISPOSAL_ATTEMPTS {
-        let Some(payload) = pending.pop_front() else {
+        let Some(payload) = current.take().or_else(|| pending.pop_front()) else {
             return;
         };
         let replacement = catch_unwind(AssertUnwindSafe(|| drop(payload))).err();
@@ -180,6 +181,9 @@ pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
         }
     }
 
+    if let Some(payload) = current {
+        forget(payload);
+    }
     for payload in pending {
         // The payload crossed the exceptional-disposal budget. Forgetting this terminal
         // remainder prevents another destructor from escaping or recursively extending cleanup.
@@ -211,7 +215,7 @@ mod tests {
     use std::any::Any;
     use std::panic::panic_any;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -262,24 +266,34 @@ mod tests {
     #[test]
     fn recursive_payload_disposal_is_bounded() {
         /// Produces another panicking payload until its finite depth reaches zero.
-        struct RecursivePayload(usize);
+        struct RecursivePayload {
+            remaining: usize,
+            drops: Arc<AtomicUsize>,
+        }
 
         impl Drop for RecursivePayload {
             fn drop(&mut self) {
-                if self.0 != 0 {
-                    panic_any(Box::new(Self(
-                        self.0
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                if self.remaining != 0 {
+                    panic_any(Box::new(Self {
+                        remaining: self
+                            .remaining
                             .checked_sub(1)
                             .expect("a nonzero depth always supports one decrement"),
-                    )));
+                        drops: Arc::clone(&self.drops),
+                    }));
                 }
             }
         }
 
-        discard_panic_safely(Box::new(RecursivePayload(
-            PANIC_DISPOSAL_ATTEMPTS
+        let drops = Arc::new(AtomicUsize::new(0));
+        discard_panic_safely(Box::new(RecursivePayload {
+            remaining: PANIC_DISPOSAL_ATTEMPTS
                 .checked_add(4)
                 .expect("the bounded test depth fits in process memory"),
-        )));
+            drops: Arc::clone(&drops),
+        }));
+
+        assert_eq!(drops.load(Ordering::Relaxed), PANIC_DISPOSAL_ATTEMPTS);
     }
 }

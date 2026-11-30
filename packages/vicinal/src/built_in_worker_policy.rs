@@ -4,6 +4,7 @@ use std::any::type_name;
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult, Write as FmtWrite};
 use std::io;
+use std::iter::repeat_with;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -12,7 +13,8 @@ use std::thread::Builder;
 use many_cpus::{MemoryRegionId, Processor, ProcessorId, ProcessorSet, SystemHardware};
 
 use crate::worker_policy::{
-    BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
+    BindContext, BindError, BoundPolicy, Worker, WorkerGroup, WorkerGroupId, WorkerGroups,
+    WorkerPolicy,
 };
 use crate::{EagerProcessorHardwareMismatch, GroupId, NEVER_POISONED, SubmissionTarget};
 
@@ -85,7 +87,7 @@ impl BuiltInWorkerPolicy {
     fn bind_built_in_with(
         self,
         context: BindContext<'_>,
-        mut spawn: impl FnMut(Builder, PolicyWorkerEntry) -> io::Result<()>,
+        mut spawn: impl FnMut(Builder, Worker) -> io::Result<()>,
     ) -> Result<BoundBuiltInPolicy, BindError> {
         let bound = BoundBuiltInPolicy::new(
             context.hardware(),
@@ -129,7 +131,7 @@ impl BoundBuiltInPolicy {
     ) -> Self {
         let routes = match kind {
             PolicyKind::Processor => PolicyRoutes::Processor {
-                groups: std::iter::repeat_with(OnceLock::new)
+                groups: repeat_with(OnceLock::new)
                     .take(hardware.max_processor_count())
                     .collect(),
             },
@@ -142,9 +144,7 @@ impl BoundBuiltInPolicy {
                     .into_iter()
                     .collect::<Box<[_]>>();
                 PolicyRoutes::MemoryRegion {
-                    groups: std::iter::repeat_with(OnceLock::new)
-                        .take(ids.len())
-                        .collect(),
+                    groups: repeat_with(OnceLock::new).take(ids.len()).collect(),
                     ids,
                     members: member_processors(hardware),
                 }
@@ -166,7 +166,7 @@ impl BoundBuiltInPolicy {
         &self,
         registry: &WorkerGroups,
         processors: &ProcessorSet,
-        spawn: &mut impl FnMut(Builder, PolicyWorkerEntry) -> io::Result<()>,
+        spawn: &mut impl FnMut(Builder, Worker) -> io::Result<()>,
     ) -> Result<(), BindError> {
         let mut groups = Vec::new();
         for_each_eager_group(self.routes.kind(), processors, |locality, affinity| {
@@ -255,6 +255,9 @@ impl BoundBuiltInPolicy {
     ) -> WorkerGroupId {
         let route = slot.get_or_init(|| {
             let route = self.prepare_singleton(registry, target.group, target.processor);
+            // The OnceLock publishes both the group route and this initial membership flag.
+            // Submitters acquire the route before reading the member, so that publication also
+            // orders the singleton's affinity with later established-route observations.
             membership(members, target.processor).store(true, Ordering::Release);
             start_workers_or_panic(
                 &route.group,
@@ -326,33 +329,34 @@ impl BoundBuiltInPolicy {
                     members,
                     &prepared.affinity.read().expect(NEVER_POISONED),
                 );
-                let route = SharedRoute {
-                    group: prepared.group.clone(),
-                    affinity: Arc::clone(&prepared.affinity),
-                };
-                groups
-                    .get(
-                        ids.binary_search(&region)
-                            .expect("the eager region came from this hardware"),
-                    )
-                    .expect("the matching region group slot exists")
-                    .set(route)
-                    .expect("eager preparation visits each region once");
+                Self::install_shared_route(
+                    groups
+                        .get(
+                            ids.binary_search(&region)
+                                .expect("the eager region came from this hardware"),
+                        )
+                        .expect("the matching region group slot exists"),
+                    prepared,
+                );
             }
             (PolicyRoutes::System { group, members }, GroupId::System) => {
                 Self::mark_initial_members(
                     members,
                     &prepared.affinity.read().expect(NEVER_POISONED),
                 );
-                group
-                    .set(SharedRoute {
-                        group: prepared.group.clone(),
-                        affinity: Arc::clone(&prepared.affinity),
-                    })
-                    .expect("eager preparation visits the system once");
+                Self::install_shared_route(group, prepared);
             }
             _ => panic!("the prepared worker group's locality does not match the built-in policy"),
         }
+    }
+
+    /// Publishes one fully prepared shared route into its selected slot.
+    fn install_shared_route(slot: &OnceLock<SharedRoute>, prepared: &PreparedGroup) {
+        slot.set(SharedRoute {
+            group: prepared.group.clone(),
+            affinity: Arc::clone(&prepared.affinity),
+        })
+        .expect("eager preparation visits each shared route once");
     }
 
     fn expand_if_needed(
@@ -371,19 +375,22 @@ impl BoundBuiltInPolicy {
             return;
         }
 
-        let existing = current.iter().map(Processor::id).collect::<BTreeSet<_>>();
         *current = self
             .hardware
             .all_processors()
             .to_builder()
             .filter(|processor| {
                 target.group.contains(processor)
-                    && (processor.id() == target.processor || existing.contains(&processor.id()))
+                    && (processor.id() == target.processor
+                        || membership(members, processor.id()).load(Ordering::Acquire))
             })
             .take_all()
             .expect("the filter includes the policy's sampled processor");
 
         // Keep the snapshot, update revision and membership bit in one serialized publication.
+        // The write lock publishes the affinity. Release on this member publishes the route as
+        // ready to established submitters, while Acquire on the fast path observes that complete
+        // snapshot and update request.
         // A competing submitter either observes the member as ready or rebuilds from this
         // snapshot after acquiring the write lock, so it cannot erase an earlier processor.
         route.group.enqueue_update();
@@ -393,6 +400,9 @@ impl BoundBuiltInPolicy {
 
     fn mark_initial_members(members: &[(ProcessorId, AtomicBool)], affinity: &ProcessorSet) {
         for processor in affinity {
+            // The eager route is published after these stores. OnceLock acquisition then
+            // observes the complete startup mask; the flags are not independently fast-path
+            // visible until that route becomes available.
             membership(members, processor.id()).store(true, Ordering::Release);
         }
     }
@@ -501,13 +511,16 @@ struct EagerWorkerSpawnRefused {
 }
 
 /// Starts the configured public worker reservations without a worker-readiness handshake.
+// Replacing this boundary with success without starting a worker strands accepted tasks in
+// synchronization tests that cannot recover under mutation testing's disabled watchdog.
+#[cfg_attr(test, mutants::skip)]
 fn start_workers(
     group: &WorkerGroup,
     locality: GroupId,
     affinity: &Arc<RwLock<ProcessorSet>>,
     count: NonZero<u32>,
     pool_name: &str,
-    spawn: &mut impl FnMut(Builder, PolicyWorkerEntry) -> io::Result<()>,
+    spawn: &mut impl FnMut(Builder, Worker) -> io::Result<()>,
 ) -> io::Result<()> {
     for worker_index in 0..count.get() {
         let worker = group.add_worker().on_update({
@@ -520,11 +533,14 @@ fn start_workers(
             }
         });
         let builder = Builder::new().name(format!("{pool_name}-{locality}-{worker_index}"));
-        spawn(builder, Box::new(move || worker.run()))?;
+        spawn(builder, worker)?;
     }
     Ok(())
 }
 
+// Replacing lazy startup with an empty body strands accepted tasks before the fixture can
+// observe the route, which mutates a blocking synchronization contract rather than a pure value.
+#[cfg_attr(test, mutants::skip)]
 fn start_workers_or_panic(
     group: &WorkerGroup,
     locality: GroupId,
@@ -543,12 +559,12 @@ fn start_workers_or_panic(
     .unwrap_or_else(|error| panic!("failed to start worker in {locality:?}: {error}"));
 }
 
-fn spawn_entry(builder: Builder, entry: PolicyWorkerEntry) -> io::Result<()> {
-    _ = builder.spawn(entry)?;
+// A successful spawn entry with no OS thread makes every lazy task fixture wait forever.
+#[cfg_attr(test, mutants::skip)]
+fn spawn_entry(builder: Builder, worker: Worker) -> io::Result<()> {
+    _ = builder.spawn(move || worker.run())?;
     Ok(())
 }
-
-pub(crate) type PolicyWorkerEntry = Box<dyn FnOnce() + Send>;
 
 pub(crate) fn validate_eager_processors(
     hardware: &SystemHardware,
@@ -664,8 +680,12 @@ mod tests {
             .build()
             .unwrap_err();
 
-        assert!(error.find_source::<EagerWorkerSpawnRefused>().is_some());
-        _ = refusal.recv().unwrap();
+        let failure = error.find_source::<EagerWorkerSpawnRefused>().unwrap();
+        let locality = refusal.recv().unwrap();
+        assert_eq!(failure.locality, locality);
+        let source = error.find_source::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::Other);
+        assert_eq!(source.to_string(), "injected eager refusal");
     }
 
     #[test]
@@ -704,7 +724,7 @@ mod tests {
                         _ = self.refused.get().unwrap().send(GroupId::MemoryRegion(1));
                         Err(io::Error::other("injected eager refusal"))
                     } else {
-                        _ = builder.spawn(entry)?;
+                        _ = builder.spawn(move || entry.run())?;
                         Ok(())
                     }
                 },

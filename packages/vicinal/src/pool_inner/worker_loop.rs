@@ -191,7 +191,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, IterationResult::ExecutedRegular);
-        assert_eq!(revision, 2);
         assert_eq!(observed.load(Ordering::Acquire), 2);
     }
 

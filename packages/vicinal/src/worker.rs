@@ -53,7 +53,6 @@ impl Worker {
     /// worker leaves during shutdown or after an infrastructure failure. If configured through
     /// [`on_update`][Self::on_update], the initial policy callback runs on this thread before the
     /// pool's initialization callback. The policy must call this method at most once.
-    #[inline]
     pub fn run(self) {
         let Self {
             group,

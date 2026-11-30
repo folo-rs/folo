@@ -43,8 +43,8 @@ use crate::{
 /// The pool becomes permanently poisoned: every subsequent submission panics synchronously,
 /// including through retained schedulers after the pool is dropped.
 ///
-/// The failure site emits an error event immediately. The first submission to observe a poisoned
-/// pool resumes the original panic payload; later submissions panic with a generic message.
+/// The failure site emits an error event immediately. The first submission to claim the retained
+/// failure resumes the original panic payload; later submissions panic with a generic message.
 /// This exactly-once claim remains available after the pool owner is dropped. A worker-side
 /// failure can therefore occur after the triggering submission returns without changing that
 /// call's result. Task panics retain their separate joined/fire-and-forget behavior and do not
@@ -321,7 +321,7 @@ mod tests {
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
-    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler};
+    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler, extract_panic_message};
 
     assert_impl_all!(Scheduler: UnwindSafe, RefUnwindSafe);
 
@@ -470,9 +470,10 @@ mod tests {
             .unwrap()
     }
 
-    fn assert_primary_panic(f: impl FnOnce()) {
+    fn assert_primary_panic(f: impl FnOnce(), expected: &str) {
         let payload = panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_err();
         assert!(!payload.is::<PanickingPayload>());
+        assert!(extract_panic_message(&payload).contains(expected));
     }
 
     /// Rejected capture cleanup must remain contained even through a retained poisoned scheduler.
@@ -491,7 +492,7 @@ mod tests {
             }
         })));
 
-        assert_primary_panic(|| submit(&scheduler, capture));
+        assert_primary_panic(|| submit(&scheduler, capture), "worker pool is poisoned");
 
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
@@ -533,9 +534,12 @@ mod tests {
         let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
 
         CLOCK.with_borrow_mut(|_| {
-            assert_primary_panic(|| {
-                _ = scheduler.spawn(move || drop(capture));
-            });
+            assert_primary_panic(
+                || {
+                    _ = scheduler.spawn(move || drop(capture));
+                },
+                "already borrowed",
+            );
         });
 
         assert!(pool.inner.runtime.is_poisoned());
@@ -559,9 +563,12 @@ mod tests {
         let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
 
         CLOCK.with_borrow_mut(|_| {
-            assert_primary_panic(|| {
-                _ = scheduler.spawn(move || drop(capture));
-            });
+            assert_primary_panic(
+                || {
+                    _ = scheduler.spawn(move || drop(capture));
+                },
+                "already borrowed",
+            );
         });
 
         assert!(queued.now_or_never().unwrap().unwrap_err().is_cancel());
@@ -609,13 +616,16 @@ mod tests {
                 });
 
                 let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-                assert_primary_panic(|| {
-                    if joined {
-                        _ = scheduler.spawn(move || drop(capture));
-                    } else {
-                        scheduler.spawn_and_forget(move || drop(capture));
-                    }
-                });
+                assert_primary_panic(
+                    || {
+                        if joined {
+                            _ = scheduler.spawn(move || drop(capture));
+                        } else {
+                            scheduler.spawn_and_forget(move || drop(capture));
+                        }
+                    },
+                    "we never panic while holding this lock",
+                );
 
                 assert!(pool.inner.runtime.is_poisoned());
                 assert!(pool.inner.runtime.is_shutdown());

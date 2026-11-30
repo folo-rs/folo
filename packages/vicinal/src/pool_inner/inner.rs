@@ -207,8 +207,8 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
-    let failure = runtime.take_failure();
     runtime.release_thread_init();
+    let failure = runtime.take_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }
 

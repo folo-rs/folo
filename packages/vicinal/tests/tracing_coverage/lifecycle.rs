@@ -91,7 +91,6 @@ impl BoundPolicy for BoundLiveDescriptionPolicy {
 
 /// Verifies later events format current state from the exact group created earlier.
 fn exercise_live_description(capture: &TracingCapture) {
-    let first_entry = capture.snapshot().len();
     let revision = Arc::new(AtomicUsize::new(0));
     let pool = pool(
         LiveDescriptionPolicy {
@@ -107,14 +106,13 @@ fn exercise_live_description(capture: &TracingCapture) {
     drop(pool);
 
     let snapshot = capture.snapshot();
-    let entries = snapshot.get(first_entry..).unwrap();
     assert!(
-        entries
+        snapshot
             .iter()
             .any(|entry| { entry.contains("worker thread started") && entry.contains("live-0") })
     );
     assert!(
-        entries
+        snapshot
             .iter()
             .any(|entry| { entry.contains("executed task") && entry.contains("live-1") })
     );

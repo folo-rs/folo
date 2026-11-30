@@ -41,7 +41,7 @@ use crate::worker_policy::{BindContext, BindError, WorkerGroupId, WorkerGroups};
 /// impl WorkerPolicy for OneGroupPolicy {
 ///     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
 ///         let group = context.groups().add("one-group");
-///         let worker = group.add_worker().on_update(|| {});
+///         let worker = group.add_worker();
 ///         _ = Builder::new()
 ///             .spawn(move || worker.run())
 ///             .map_err(BindError::new)?;

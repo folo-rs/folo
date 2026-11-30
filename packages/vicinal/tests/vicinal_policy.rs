@@ -16,7 +16,7 @@ use many_cpus::SystemHardware;
 use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use ohno::ErrorExt;
-use testing::{assert_panics, with_watchdog};
+use testing::{assert_panics_with, with_watchdog};
 use vicinal::Pool;
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -91,14 +91,20 @@ impl WorkerPolicy for UpdatingPolicy {
             }
         });
         _ = spawn(move || worker.run());
-        Ok(BoundUpdatingPolicy { group: group.id() })
+        Ok(BoundFixedGroupPolicy { group: group.id() })
     }
 }
 
-/// Routes to the policy's single update-enabled group.
+/// Routes every submission to one fixed group.
 #[derive(Debug)]
-struct BoundUpdatingPolicy {
+struct BoundFixedGroupPolicy {
     group: WorkerGroupId,
+}
+
+impl BoundPolicy for BoundFixedGroupPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        self.group
+    }
 }
 
 /// Distinguishes the original worker failure from rejection and secondary cleanup panics.
@@ -135,7 +141,7 @@ impl WorkerPolicy for ObservedGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         let group = context.groups().add("late-worker");
         self.group.set(group.clone()).unwrap();
-        Ok(BoundUpdatingPolicy { group: group.id() })
+        Ok(BoundFixedGroupPolicy { group: group.id() })
     }
 }
 
@@ -162,7 +168,29 @@ impl WorkerPolicy for UpdateFailurePolicy {
             }
         });
         _ = spawn(move || worker.run());
-        Ok(BoundUpdatingPolicy { group: group.id() })
+        Ok(BoundFixedGroupPolicy { group: group.id() })
+    }
+}
+
+/// Starts two idle workers that report every invocation of their policy update callback.
+#[derive(Debug)]
+struct BroadcastUpdatePolicy {
+    group: Arc<OnceLock<WorkerGroup>>,
+    updated: Sender<()>,
+}
+
+impl WorkerPolicy for BroadcastUpdatePolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add("broadcast-update");
+        self.group.set(group.clone()).unwrap();
+        for _ in 0..2 {
+            let worker = group.add_worker().on_update({
+                let updated = self.updated.clone();
+                move || updated.send(()).unwrap()
+            });
+            _ = spawn(move || worker.run());
+        }
+        Ok(BoundFixedGroupPolicy { group: group.id() })
     }
 }
 
@@ -187,7 +215,7 @@ impl WorkerPolicy for GatedSetupPolicy {
     }
 }
 
-/// Routes work before waiting for the policy-owned lazy worker to finish setup.
+/// Starts its lazy worker without waiting while that worker completes gated setup.
 #[derive(Debug)]
 struct BoundGatedSetupPolicy {
     group: WorkerGroup,
@@ -211,12 +239,6 @@ impl BoundPolicy for BoundGatedSetupPolicy {
             _ = spawn(move || worker.run());
         });
         self.group.id()
-    }
-}
-
-impl BoundPolicy for BoundUpdatingPolicy {
-    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
-        self.group
     }
 }
 
@@ -363,6 +385,32 @@ fn worker_updates_run_before_initialization_and_after_coalesced_requests() {
 }
 
 #[test]
+fn group_update_reaches_every_idle_worker() {
+    with_watchdog(|| {
+        let group = Arc::new(OnceLock::new());
+        let (updated, updates) = channel();
+        let _pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(BroadcastUpdatePolicy {
+                group: Arc::clone(&group),
+                updated,
+            })
+            .build()
+            .unwrap();
+
+        updates.recv().unwrap();
+        updates.recv().unwrap();
+        group.get().unwrap().enqueue_update();
+        updates.recv().unwrap();
+        updates.recv().unwrap();
+        assert!(updates.try_recv().is_err());
+    });
+}
+
+#[test]
 fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
     with_watchdog(|| {
         for variant in 0..4 {
@@ -410,14 +458,26 @@ fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
             .unwrap_err();
             assert!(payload.is::<OriginalInfrastructureFailure>());
 
-            assert_panics(|| {
-                _ = scheduler.spawn(|| ());
-            });
-            assert_panics(|| {
-                _ = scheduler.spawn_urgent(|| ());
-            });
-            assert_panics(|| scheduler.spawn_and_forget(|| ()));
-            assert_panics(|| scheduler.spawn_urgent_and_forget(|| ()));
+            assert_panics_with(
+                || {
+                    _ = scheduler.spawn(|| ());
+                },
+                |message| assert!(message.contains("worker pool is poisoned")),
+            );
+            assert_panics_with(
+                || {
+                    _ = scheduler.spawn_urgent(|| ());
+                },
+                |message| assert!(message.contains("worker pool is poisoned")),
+            );
+            assert_panics_with(
+                || scheduler.spawn_and_forget(|| ()),
+                |message| assert!(message.contains("worker pool is poisoned")),
+            );
+            assert_panics_with(
+                || scheduler.spawn_urgent_and_forget(|| ()),
+                |message| assert!(message.contains("worker pool is poisoned")),
+            );
         }
     });
 }

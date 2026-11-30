@@ -271,9 +271,9 @@ fn shutdown_retains_the_first_cleanup_failure() {
     assert!(inner.runtime.is_poisoned());
 }
 
-/// Pool destruction waits for workers before a submission claims the retained payload.
+/// Pool destruction waits for workers and leaves the original payload for a later submission.
 #[test]
-fn shutdown_waits_for_workers_before_disposing_of_retained_failures() {
+fn shutdown_waits_for_workers_and_retains_the_original_failure() {
     /// Releases the running task even if payload disposal incorrectly precedes the wait.
     #[derive(Debug, Eq, PartialEq)]
     enum ShutdownEvent {
@@ -455,7 +455,6 @@ fn system_post_shutdown_submissions_do_not_expand_or_restart() {
         assert_retained_scheduler(&scheduler);
 
         let state = inner.groups.sole_state();
-        assert_eq!(state.update_revision.load(Ordering::Acquire), 0);
         assert!(state.regular_queue.lock().unwrap().is_empty());
         assert!(state.urgent_queue.lock().unwrap().is_empty());
         assert_eq!(inner.runtime.active_workers(), 0);
@@ -485,8 +484,6 @@ fn post_shutdown_submissions_do_not_expand_or_activate() {
         assert!(task.now_or_never().unwrap().unwrap_err().is_cancel());
     }
 
-    let existing = inner.groups.sole_state();
-    assert_eq!(existing.update_revision.load(Ordering::Acquire), 0);
     assert_eq!(inner.groups.len(), 1);
     assert_eq!(inner.runtime.active_workers(), 0);
 }

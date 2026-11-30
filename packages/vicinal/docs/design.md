@@ -49,7 +49,9 @@ For each submission that reaches routing, `BoundPolicy::select_group()` returns 
 A policy creates each group with `WorkerGroups::add(description)` during binding, selection or
 later through a cloned `WorkerGroups` handle. The description implements `Display`. A string
 literal gives the group a fixed description; `""` produces no text. A policy can instead supply
-a value that formats its current state, such as a shared group's permitted processors.
+a value that formats its current state, such as the permitted processors of a shared group.
+A built-in regional or system group is shared when tasks from multiple submitting processors
+can route to the same worker group.
 
 The group can describe itself from creation, even before `bind()` returns. Diagnostics format
 the description when they need it. Its text need not be unique or stay the same: only the

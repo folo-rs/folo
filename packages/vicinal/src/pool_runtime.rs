@@ -220,11 +220,13 @@ impl PoolRuntime {
 
         for group in groups.iter() {
             group.state.signal_shutdown();
-            group.state.notify_initialization_failure();
             #[cfg(test)]
-            group
-                .state
-                .mark_startup_failed_if_started(self.is_poisoned());
+            {
+                group.state.notify_initialization_failure();
+                group
+                    .state
+                    .mark_startup_failed_if_started(self.is_poisoned());
+            }
         }
         self.workers_changed.notify_all();
     }
@@ -256,11 +258,11 @@ impl PoolRuntime {
         self.workers.lock().expect(NEVER_POISONED).active
     }
 
-    /// Retains the original worker failure and reports any later failures as secondary.
+    /// Retains the original worker failure and reports later failures as secondary.
     ///
     /// Ref: docs/implementation.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
-        let (message, secondary, retained_secondary) = {
+        let (message, secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             match &mut *failure {
                 FailureState::Vacant => {
@@ -269,16 +271,12 @@ impl PoolRuntime {
                     // Publication and permanent admission rejection become one decision for
                     // submissions and reentrant cleanup. Tracing runs only after this release.
                     self.poisoned.store(true, Ordering::Release);
-                    (Some(message), None, None)
+                    (Some(message), None)
                 }
-                FailureState::Retained(retained) => {
-                    let message = extract_panic_message(failures.primary());
-                    retained.append(failures);
-                    (None, None, Some(message))
-                }
+                FailureState::Retained(_) => (None, Some(failures)),
                 FailureState::Unavailable => {
                     drop(failure);
-                    (None, Some(failures), None)
+                    (None, Some(failures))
                 }
             }
         };
@@ -288,47 +286,19 @@ impl PoolRuntime {
             return;
         }
 
-        if let Some(message) = retained_secondary
-            && let Some(diagnostic) = self.record_secondary_diagnostic(&message)
-        {
-            let disposal = {
-                let mut failure = self.failure.lock().expect(NEVER_POISONED);
-                match &mut *failure {
-                    FailureState::Retained(retained) => {
-                        retained.append(diagnostic);
-                        None
-                    }
-                    _ => Some(diagnostic),
-                }
-            };
-            if let Some(diagnostic) = disposal {
-                drop(diagnostic);
-            }
-            return;
-        }
-
         let Some(message) = message else {
             return;
         };
 
         if let Some(cleanup) = self.complete_failure(&message) {
-            let mut failure = self.failure.lock().expect(NEVER_POISONED);
-            match &mut *failure {
-                FailureState::Retained(retained) => retained.append(cleanup),
-                FailureState::Unavailable => {
-                    drop(failure);
-                    self.report_secondary_failure(cleanup);
-                }
-                // First publication installs Retained or Unavailable before cleanup starts.
-                FailureState::Vacant => unreachable!("failure cleanup follows publication"),
-            }
+            self.report_secondary_failure(cleanup);
         }
     }
 
     /// Publishes a failure whose submitting thread owns the payload through diagnostic reentry.
     ///
-    /// Only first publication performs diagnostics. If a failure was already retained, it
-    /// outranks the new submission panic but not incidental cleanup panics.
+    /// Only first publication performs diagnostics. An already-retained infrastructure panic
+    /// remains primary; a new submission panic joins the owned secondary payloads.
     pub(crate) fn fail_for_submission(
         &self,
         payload: Box<dyn Any + Send>,
@@ -341,11 +311,11 @@ impl PoolRuntime {
                     let failures = PanicFailures::new(payload);
                     let message = extract_panic_message(failures.primary());
                     self.poisoned.store(true, Ordering::Release);
-                    (Some(failures), Some(message))
+                    (failures, Some(message))
                 }
                 FailureState::Retained(mut retained) => {
                     retained.append(PanicFailures::new(payload));
-                    (Some(retained), None)
+                    (retained, None)
                 }
                 FailureState::Unavailable => {
                     drop(failure);
@@ -358,13 +328,10 @@ impl PoolRuntime {
         if let Some(message) = message
             && let Some(cleanup) = self.complete_failure(&message)
         {
-            failures
-                .as_mut()
-                .expect("a new failure always has an owning submission result")
-                .append(cleanup);
+            failures.append(cleanup);
         }
 
-        failures
+        Some(failures)
     }
 
     /// Reports first publication and drains queues without disposing of caught payloads.
@@ -399,27 +366,8 @@ impl PoolRuntime {
     fn report_secondary_failure(&self, mut failures: PanicFailures) {
         let message = extract_panic_message(failures.primary());
         failures.record_diagnostic(|| {
-            error!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.pool_id,
-                message,
-                "secondary worker pool infrastructure failure"
-            );
+            trace_secondary_failure(self.pool_id, &message);
         });
-    }
-
-    /// Emits a secondary diagnostic while its primary payload remains in the retained failure.
-    fn record_secondary_diagnostic(&self, message: &str) -> Option<PanicFailures> {
-        catch_unwind(AssertUnwindSafe(|| {
-            error!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.pool_id,
-                message,
-                "secondary worker pool infrastructure failure"
-            );
-        }))
-        .err()
-        .map(PanicFailures::new)
     }
 
     /// Drains every registered queue outside the registry lock after terminal publication.
@@ -498,12 +446,22 @@ fn drain_queue(
     }
 }
 
+/// Emits the common incidental infrastructure-failure event from its owner boundary.
+fn trace_secondary_failure(pool_id: u64, message: &str) {
+    error!(
+        target: POOL_LOG_TARGET,
+        pool_id,
+        message,
+        "secondary worker pool infrastructure failure"
+    );
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::Any;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
@@ -582,5 +540,28 @@ mod tests {
             .expect("the infrastructure failure remains claimable")
             .into_primary();
         assert!(failure.is::<OriginalFailure>());
+    }
+
+    #[test]
+    fn secondary_payload_is_disposed_without_entering_shared_retention() {
+        struct SecondaryPayload(Arc<AtomicUsize>);
+
+        impl Drop for SecondaryPayload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        runtime.fail(PanicFailures::new(Box::new("primary")));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        runtime.fail(PanicFailures::new(Box::new(SecondaryPayload(Arc::clone(
+            &drops,
+        )))));
+
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let failure = runtime.take_failure().unwrap().into_primary();
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"primary"));
     }
 }
