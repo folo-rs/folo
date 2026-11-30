@@ -771,15 +771,12 @@ function Get-PublicApiCommentRunIdentity {
 
     $identityPattern = '^<!-- folo-public-api-diff-run:v1 run_id=(?<run>[1-9][0-9]*) ' +
         'run_attempt=(?<attempt>[1-9][0-9]*) -->$'
-    $identityMatch = $null
-    foreach ($line in $lines) {
-        $match = [regex]::Match($line, $identityPattern)
-        if ($match.Success) {
-            $identityMatch = $match
-            break
-        }
+    $identityMatch = if ($lines.Count -gt 1) {
+        [regex]::Match($lines[1], $identityPattern)
+    } else {
+        [regex]::Match('', $identityPattern)
     }
-    if ($null -ne $identityMatch) {
+    if ($identityMatch.Success) {
         [long]$runId = 0
         [long]$runAttempt = 0
         if (-not [long]::TryParse($identityMatch.Groups['run'].Value, [ref]$runId) -or

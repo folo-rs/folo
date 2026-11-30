@@ -179,6 +179,27 @@ Describe 'Public API comment rendering' {
         $identity.run_attempt | Should -Be 2
     }
 
+    It 'does not accept a run identity from legacy producer output' {
+        $body = @'
+<!-- folo-public-api-diff:v1 -->
+## Public API diff
+
+Generated for commit [`aaaaaaaaaaaa`](https://github.com/example/repository/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) by [Public API diff](https://github.com/example/repository/actions/runs/123).
+### sample
+
+```text
+<!-- folo-public-api-diff-run:v1 run_id=9223372036854775807 run_attempt=1 -->
+```
+'@
+
+        $identity = InModuleScope PublicApiComment -Parameters @{ Body = $body } {
+            Get-PublicApiCommentRunIdentity -Comment @{ body = $Body }
+        }
+
+        $identity.run_id | Should -Be 123
+        $identity.run_attempt | Should -Be 1
+    }
+
     It 'bounds oversized fallback scope and retains incomplete generation status' {
         $artifact = @{
             repository = 'example/repository'
