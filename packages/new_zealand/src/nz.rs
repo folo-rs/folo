@@ -20,7 +20,7 @@ macro_rules! nz {
 ///
 /// let value: NonZero<u64> = nz!(runtime_value());
 /// ```
-#[doc(hidden)]
+#[cfg(doctest)]
 mod compile_fail_tests {}
 
 #[cfg(test)]
