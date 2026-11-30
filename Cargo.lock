@@ -480,7 +480,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cargo-bench-history"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-figures"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_analyze",
  "cbh_detect",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-github"
-version = "0.2.48"
+version = "0.2.49"
 dependencies = [
  "cbh_config",
  "cbh_model",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-stress"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "all_the_time",
  "cargo-bench-history",
@@ -637,7 +637,7 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cbh_analyze"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyspawn",
  "cbh_command",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_cli"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_command",
  "cbh_model",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_codec"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "alloc_tracker",
  "cbh_model",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_command"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_model",
  "mutants",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_config"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_command",
  "cbh_model",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_detect"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyspawn",
  "cbh_model",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_diag"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "mutants",
  "testing",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_engines"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_git"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_model",
  "futures",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_model"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "criterion",
  "jiff",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_probe"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_git",
  "cbh_model",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_render"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "cbh_detect",
  "cbh_model",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_stats"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "criterion",
  "mutants",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_storage"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "cpulist"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "itertools 0.15.0",
  "new_zealand",
@@ -1812,12 +1812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
 name = "globset"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2158,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "infinity_pool"
-version = "0.8.33"
+version = "0.8.34"
 dependencies = [
  "alloc_tracker",
  "criterion",
@@ -2425,7 +2419,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "many_cpus"
-version = "2.4.28"
+version = "2.4.29"
 dependencies = [
  "many_cpus_impl",
  "new_zealand",
@@ -2435,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "many_cpus_benchmarking"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "cpulist",
  "criterion",
@@ -2452,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "many_cpus_impl"
-version = "2.4.28"
+version = "2.4.29"
 dependencies = [
  "cpulist",
  "criterion",
@@ -2566,7 +2560,7 @@ checksum = "add0ac067452ff1aca8c5002111bd6b1c895baee6e45fcbc44e0193aea17be56"
 
 [[package]]
 name = "new_zealand"
-version = "1.0.12"
+version = "1.0.13"
 dependencies = [
  "testing",
 ]
@@ -2837,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "par_bench"
-version = "0.2.70"
+version = "0.2.71"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -3308,7 +3302,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "region_cached"
-version = "1.0.45"
+version = "1.0.46"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3330,7 +3324,7 @@ dependencies = [
 
 [[package]]
 name = "region_local"
-version = "1.0.45"
+version = "1.0.46"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3852,12 +3846,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "target-tuple"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3867,15 +3855,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "termcolor"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
-dependencies = [
- "winapi-util",
 ]
 
 [[package]]
@@ -4119,12 +4098,10 @@ version = "1.2.1+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
 dependencies = [
- "indexmap",
  "serde_core",
  "serde_spanned",
  "toml_datetime",
  "toml_parser",
- "toml_writer",
  "winnow",
 ]
 
@@ -4285,21 +4262,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "trybuild"
-version = "1.0.125"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9838b494ee14d28f1eeea490e8f4f10248fa6dd371d4bc874b635de499408245"
-dependencies = [
- "glob",
- "serde",
- "serde_derive",
- "serde_json",
- "target-tuple",
- "termcolor",
- "toml",
-]
-
-[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4367,15 +4329,6 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "ui_tests"
-version = "0.0.0-never"
-dependencies = [
- "new_zealand",
- "testing",
- "trybuild",
 ]
 
 [[package]]

@@ -75,6 +75,10 @@ function Get-ValidationPlan {
             $workflows = $true
             Write-Verbose "'$path' is workflow/lint configuration; selecting workflow lint."
         }
+        if ($path -cin @('.github/workflows/public-api-diff.yml', '.github/workflows/public-api-diff-publish.yml')) {
+            $null = $domains.Add('build')
+            Write-Verbose "'$path' is part of public API comment publication; selecting producer/publisher contract tests."
+        }
         if ($path -cmatch '^infra/azure-bench-history-(prod|test)/' -or
             $path -cmatch '^packages/cargo-bench-history/src/azure_bundle/' -or
             $path -cmatch '^packages/cargo-bench-history/tests/fixtures/.+\.ps(m1|d1|1)$' -or
@@ -102,6 +106,15 @@ function Get-ValidationPlan {
             if ($path -ceq 'scripts/workflow/ArtifactVisibility.psm1') {
                 $null = $domains.Add('bench-history')
                 Write-Verbose "'$path' owns benchmark artifact handoff behavior; selecting that domain's tests."
+            } elseif ($path -cin @(
+                    'scripts/workflow/PublicApiComment.psm1'
+                    'scripts/workflow/PublishPublicApiComment.ps1'
+                )) {
+                $domains.Add('build') | Out-Null
+                Write-Verbose "'$path' owns workflow publication behavior; selecting build helper tests."
+            } elseif ($path -ceq 'scripts/workflow/GetPublicApiArtifact.ps1') {
+                $domains.Add('build') | Out-Null
+                Write-Verbose "'$path' owns public API artifact acquisition; selecting build helper tests."
             } elseif ($path -cmatch '^scripts/([^/]+)/' -and $Matches[1] -cin $script:ScriptDomains) {
                 $null = $domains.Add($Matches[1])
                 Write-Verbose "'$path' belongs to script domain '$($Matches[1])'; selecting that domain's tests."

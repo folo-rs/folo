@@ -23,7 +23,9 @@ jobs:
               && github.ref == 'refs/heads/main')
           || (github.event_name == 'pull_request'
               && github.event.pull_request.head.repo.full_name == github.repository))
-    runs-on: ubuntu-latest
+    # Configuration reads constants and git topology without building or measuring anything.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     permissions:
       contents: read
     outputs:
@@ -224,7 +226,9 @@ jobs:
 
   verify-no-work:
     needs: no-eligible-backfill
-    runs-on: ubuntu-latest
+    # One GitHub API read and a small evidence artifact keep this verification on the slim path.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     permissions:
       contents: read
       actions: read
@@ -366,7 +370,9 @@ jobs:
       - verify-no-work
       - verify-backfill
       - verify
-    runs-on: ubuntu-latest
+    # The final dependency fan-in needs only repository-local PowerShell assertions.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     permissions:
       contents: read
     steps:

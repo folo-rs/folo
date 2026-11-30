@@ -27,12 +27,28 @@ Describe 'Non-Cargo change domains' {
     It 'selects the owner and its consumers for <Path>' -ForEach @(
         @{ Path = 'scripts/book/BookSite.psm1'; Domains = @('book'); Analysis = $true; Workflows = $false },
         @{ Path = 'scripts/book/BookSite.Tests.ps1'; Domains = @('book'); Analysis = $true; Workflows = $false },
+        @{ Path = 'scripts/workflow/PublicApiComment.psm1'; Domains = @('build', 'scheduled'); Analysis = $true; Workflows = $false },
+        @{
+            Path = 'scripts/workflow/PublishPublicApiComment.ps1'
+            Domains = @('build', 'scheduled')
+            Analysis = $true
+            Workflows = $false
+        },
+        @{
+            Path = 'scripts/workflow/GetPublicApiArtifact.ps1'
+            Domains = @('build', 'scheduled')
+            Analysis = $true
+            Workflows = $false
+        },
+        @{ Path = 'scripts/build/PublicApiComment.Tests.ps1'; Domains = @('build', 'scheduled'); Analysis = $true; Workflows = $false },
         @{ Path = 'scripts/bench-history/fixtures/result.json'; Domains = @('bench-history'); Analysis = $false; Workflows = $false },
         @{ Path = 'scripts/build/Miri.psm1'; Domains = @('build', 'scheduled'); Analysis = $true; Workflows = $false },
         @{ Path = 'scripts/build/CargoExecutable.psm1'; Domains = @('build', 'release', 'scheduled'); Analysis = $true; Workflows = $false },
         @{ Path = 'scripts/release/ReleasePlan.psm1'; Domains = @('release'); Analysis = $true; Workflows = $false },
         @{ Path = 'PSScriptAnalyzerSettings.psd1'; Domains = @('analyzer'); Analysis = $true; Workflows = $false },
         @{ Path = '.github/workflows/release.yml'; Domains = @('release'); Analysis = $false; Workflows = $true },
+        @{ Path = '.github/workflows/public-api-diff.yml'; Domains = @('build', 'scheduled'); Analysis = $false; Workflows = $true },
+        @{ Path = '.github/workflows/public-api-diff-publish.yml'; Domains = @('build', 'scheduled'); Analysis = $false; Workflows = $true },
         @{ Path = '.github/workflows/book.yml'; Domains = @(); Analysis = $false; Workflows = $true },
         @{ Path = '.github/actionlint.yaml'; Domains = @(); Analysis = $false; Workflows = $true },
         @{ Path = '.github/actions/setup-workflow-lint/action.yml'; Domains = @(); Analysis = $false; Workflows = $true },
@@ -203,6 +219,12 @@ Describe 'Caller integration selection' {
         $selection = Get-ValidationCanarySelection -PlanJson $plan `
             -AffectedPackageJson (ConvertTo-Json -InputObject @('cbh_storage', $_))
         $selection.run_hosted | Should -BeTrue
+    }
+
+    It 'retains full coverage for unknown workflow helpers' {
+        $plan = Get-ValidationPlan -ChangedPath @('scripts/workflow/UnownedHelper.psm1')
+
+        @($plan.script_domains) | Should -Be $script:allDomains
     }
 
     It 'does not select Azure for unrelated documentation, packages or workflows' {

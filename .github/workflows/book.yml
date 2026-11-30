@@ -47,7 +47,9 @@ jobs:
   # Enumerates the books to build into a JSON array the `build` job fans out over. This needs only
   # the checkout and PowerShell (no Rust toolchain), so it skips setup-environment and stays fast.
   discover:
-    runs-on: ubuntu-latest
+    # Book discovery is bounded repository metadata work with no tool installation.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     outputs:
       books: ${{ steps.books.outputs.books }}
     steps:

@@ -130,6 +130,49 @@ prerequisites and evidence capture. Clippy stands in for a bare `cargo check` he
 prerequisite to linting it, so a standalone `check` job would only re-prove what a green
 Clippy already guarantees.
 
+## Public API diff publication
+
+Public API review uses a sticky PR comment generated for every open PR, including drafts,
+and refreshed by
+`opened`, `synchronize`, `reopened` and `ready_for_review` events. Target-branch updates alone
+do not refresh comments, avoiding a burst of comment updates across every open PR when a
+shared target advances. A PR author can refresh one comparison by merging the latest target
+into the PR branch, which triggers `synchronize`. The unprivileged `pull_request` producer
+may compile and inspect PR source but receives no write permission. It publishes a bounded,
+structured JSON artifact and never invokes GitHub comment APIs. It compares affected
+publishable libraries from the event's merge base to its frozen head and records
+package-level failures rather than hiding them. The producer runs on Linux, so the comment
+labels its simplified output as Linux-target coverage and does not imply that APIs gated to
+other platforms or filtered implementation details are unchanged. The rendered comment
+includes its merge-base commit so readers can assess how target advances affect freshness.
+
+A separate `workflow_run` workflow is the only comment writer. GitHub runs it from the
+trusted default branch, not from the completed run's head. Before writing, its PowerShell
+publisher resolves the unique open PR from the completed run's head repository, branch
+and SHA, which also covers fork runs whose `workflow_run.pull_requests` array is empty.
+It validates the artifact schema and workflow identity, verifies the live PR is still open
+at the completed run's head SHA and effective merge base, and requires the producer run's
+live attempt to match the triggering attempt before any comment write. A base-tip change alone
+does not invalidate a report when the merge base is unchanged. It renders only validated
+fields and tool output. A hidden marker at the start of a `github-actions[bot]` comment
+identifies publisher ownership;
+user-authored marker copies are ignored, while duplicate publisher ownership fails
+visibly. Older runs cannot replace a newer report, and failures without a verifiable
+comparison cannot replace a newer or unidentifiable report. Ambiguous writes are reconciled
+by reading the owned comment back instead of blindly retrying.
+The publisher uses non-cancelling `queue: max` concurrency so multiple notifications can
+wait without replacing one another. GitHub bounds that queue, orders it by entry into the
+concurrency group, and cancels newly arriving work when the queue is full. Serialized
+stale runs can still fail their live-head check.
+
+Producer failure or cancellation leaves a useful failure notice for the affected head.
+A valid artifact from an unsuccessful run retains its available diff but qualifies it as
+non-authoritative. A successful producer that omits its artifact, or any producer that
+publishes an invalid artifact, fails the publisher contract. The publisher posts diagnostics
+only when doing so cannot overwrite a newer or unidentifiable result. Oversized diffs link
+to the complete workflow artifact and retain bounded changed/incomplete package counts
+instead of exceeding GitHub's comment-body limit.
+
 ## Selective validation
 
 Package-scoped jobs consume Cargo dependency impact, so a one-package PR does not rebuild
@@ -187,6 +230,20 @@ Repository-owned macOS matrices use `macos-latest`. ARM64 validation and cache w
 labels; replacing them with `ubuntu-latest` or `windows-latest` would select x86_64.
 Reusable workflows delegate runner selection to their owning action; check that
 action's runner manifest and generated matrices when updating its caller revision.
+
+### Lightweight workflow jobs
+
+Short workflow coordination and metadata jobs use GitHub-hosted `ubuntu-slim` runners.
+These jobs avoid workspace compilation, runtime tests, benchmarks and long network or
+artifact retry paths. They fit the image's single CPU and 15-minute execution limit while
+using checkout, PowerShell, `git`, `gh`, small pinned tools or small evidence artifacts.
+Required-check fan-in, cancellation, planning, discovery, workflow lint and bounded issue
+publication can therefore preserve their result semantics without occupying a standard runner.
+
+Jobs keep standard runners when they need more capacity, a complete development environment,
+Rust compilation, external service workloads, benchmark execution, large artifact transfers or
+long retry headroom. Runner selection does not change their platforms, permissions, checks or
+gating relationships.
 
 Test passes are organised as an x86_64/ARM64 pair. The x64 pass carries coverage
 instrumentation (which needs a nightly-only toolchain component), while the ARM pass
@@ -963,9 +1020,10 @@ the image left it.
 The coding agent uses `copilot-setup-steps.yml` to provision the shared development tooling.
 Code review uses the independent `copilot-code-review.yml` configuration, which
 [takes precedence for reviews](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/request-a-code-review/use-code-review#customizing-copilot-code-reviews-environment).
-Reviews start on a fresh standard GitHub-hosted Ubuntu runner with only a repository checkout:
-no repository-specific tools or dependencies are installed. This keeps review startup fast
-and independent of development-toolchain provisioning without changing the coding environment.
+The full review and its context gathering run on a fresh standard GitHub-hosted Ubuntu
+runner. The setup job checks out the repository without installing repository-specific tools
+or dependencies. This keeps review startup fast and independent of development-toolchain
+provisioning without changing the coding environment.
 
 Standalone setup-validation runs use the workflow name and PR number as their concurrency
 identity, so same-named branches in different forks cannot cancel each other's checks.
