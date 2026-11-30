@@ -50,9 +50,15 @@ try {
     $packages = @(Select-PublicApiPackage -Affected $affected -Metadata $metadata `
         -BaselineMetadata $baselineMetadata)
     $headLibraries = [Collections.Generic.HashSet[string]]::new(
-        [string[]] @(Get-PublicApiLibraryName -Metadata $metadata), [StringComparer]::Ordinal)
+        [string[]] @(
+            Get-PublicApiWorkspaceLibraryPackage -Metadata $metadata |
+                ForEach-Object { $_.name }
+        ), [StringComparer]::Ordinal)
     $baselineLibraries = [Collections.Generic.HashSet[string]]::new(
-        [string[]] @(Get-PublicApiLibraryName -Metadata $baselineMetadata), [StringComparer]::Ordinal)
+        [string[]] @(
+            Get-PublicApiWorkspaceLibraryPackage -Metadata $baselineMetadata |
+                ForEach-Object { $_.name }
+        ), [StringComparer]::Ordinal)
     $constants = Read-DotEnvFile -Path 'constants.env'
     $nightly = Get-RequiredConstant -Values $constants -Name 'RUST_NIGHTLY'
 

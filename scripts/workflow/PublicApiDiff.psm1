@@ -27,9 +27,25 @@ function Get-PublicApiDeltaConfig {
 }
 
 function Get-PublicApiLibraryName {
-    # Cargo metadata supplies workspace membership, publication policy and target kinds for one revision.
+    # Only published workspace libraries can appear in the report, regardless of target presence.
     [CmdletBinding()]
     [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][hashtable] $Metadata
+    )
+
+    foreach ($package in @(Get-PublicApiWorkspaceLibraryPackage -Metadata $Metadata)) {
+        if ($null -eq $package.publish -or $package.publish.Count -gt 0) {
+            $package.name
+        }
+    }
+}
+
+function Get-PublicApiWorkspaceLibraryPackage {
+    # Target presence is independent of publish policy so a visibility-policy change cannot
+    # turn an existing library into a false one-sided API addition or removal.
+    [CmdletBinding()]
+    [OutputType([object[]])]
     param(
         [Parameter(Mandatory)][hashtable] $Metadata
     )
@@ -38,11 +54,10 @@ function Get-PublicApiLibraryName {
     foreach ($id in $Metadata.workspace_members) { $null = $members.Add($id) }
     foreach ($package in $Metadata.packages) {
         if ($members.Contains($package.id) -and
-            ($null -eq $package.publish -or $package.publish.Count -gt 0) -and
             @($package.targets | Where-Object {
                 @($_.kind | Where-Object { $_ -in @('lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro') }).Count -gt 0
             }).Count -gt 0) {
-            $package.name
+            $package
         }
     }
 }
@@ -179,5 +194,6 @@ function Get-PublicApiReport {
 }
 
 Export-ModuleMember -Function Get-PublicApiDeltaConfig, Select-PublicApiPackage, `
-    Get-PublicApiLibraryName, ConvertTo-PublicApiOneSidedDiff, `
+    Get-PublicApiLibraryName, Get-PublicApiWorkspaceLibraryPackage, `
+    ConvertTo-PublicApiOneSidedDiff, `
     ConvertTo-PublicApiPackageReport, Get-PublicApiReport

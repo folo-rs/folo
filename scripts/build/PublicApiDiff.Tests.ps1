@@ -64,6 +64,30 @@ Describe 'Public API producer' {
             Should -Be 0
     }
 
+    It 'keeps target presence independent from publication policy changes' {
+        $head = @{
+            workspace_members = @('current')
+            packages = @(
+                @{ id = 'current'; name = 'visibility-change'; publish = $null; targets = @(@{ kind = @('lib') }) }
+            )
+        }
+        $baseline = @{
+            workspace_members = @('previous')
+            packages = @(
+                @{ id = 'previous'; name = 'visibility-change'; publish = @(); targets = @(@{ kind = @('lib') }) }
+            )
+        }
+
+        @(Select-PublicApiPackage -Affected @('visibility-change') -Metadata $head `
+                -BaselineMetadata $baseline) |
+            Should -Be @('visibility-change')
+        @(Get-PublicApiWorkspaceLibraryPackage -Metadata $head).name |
+            Should -Be @('visibility-change')
+        @(Get-PublicApiWorkspaceLibraryPackage -Metadata $baseline).name |
+            Should -Be @('visibility-change')
+        @(Get-PublicApiLibraryName -Metadata $baseline) | Should -Be @()
+    }
+
     It 'classifies empty, changed, failed and malformed output' {
         (ConvertTo-PublicApiPackageReport -Name sample -Output $emptyDiff -ExitCode 0).status | Should -Be 'unchanged'
         $changed = $emptyDiff.Replace('(none)', '+pub struct Sample;', 1)

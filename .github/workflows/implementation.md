@@ -539,7 +539,9 @@ does not replace declared dependencies.
 `public-api-diff.yml` checks out the immutable PR head with full history and uses the
 event base and head to compute the merge base. The existing Cargo delta analysis selects
 affected packages against that commit. Live Cargo metadata limits the report to publishable
-workspace libraries present at either comparison revision. A temporary delta configuration
+workspace libraries present at either comparison revision. It tracks library-target presence
+independently from publication policy, so changing `publish` cannot create a false one-sided
+API diff. A temporary delta configuration
 binds its Git change detection to the same commit as the baseline snapshot, independent of the
 default `origin/main` setting.
 The pinned nightly and `cargo-public-api` compare each selected package with simplified output
