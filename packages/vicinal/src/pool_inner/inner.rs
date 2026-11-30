@@ -144,22 +144,6 @@ impl PoolInner {
         group.start_workers_with(locality, &Arc::new(affinity), count, handles, spawn, pin);
     }
 
-    /// Propagates the failure claimed by the current submission after terminal cleanup.
-    ///
-    /// Ref: docs/implementation.md, "Task storage" and "Affinity and failure coordination".
-    #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn poison(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> ! {
-        if let Some(mut failures) = failures {
-            if let Some(cleanup) = cleanup {
-                failures.append(cleanup);
-            }
-            failures.resume();
-        }
-        drop(cleanup);
-
-        panic!("worker pool is poisoned");
-    }
-
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
         self.policy

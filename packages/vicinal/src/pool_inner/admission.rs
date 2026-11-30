@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::mem::take;
 use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
@@ -13,55 +13,110 @@ use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PoolInner, WorkerGroupState, discard_task_after_failure,
+    ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolInner, WorkerGroupState,
+    discard_task_after_failure,
 };
+
+/// Carries a claimed infrastructure failure across nested submission boundaries.
+///
+/// `None` means another boundary already claimed the pool's original failure, so this submission
+/// may report only the generic poisoned state.
+pub(crate) struct SubmissionFailure {
+    /// The first-claim owner, absent after another submission has taken the original panic.
+    failures: Option<PanicFailures>,
+}
+
+impl SubmissionFailure {
+    fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
+        let mut failure = Self { failures };
+        failure.append(cleanup);
+        failure
+    }
+
+    /// Retains cleanup failures behind an already-claimed primary panic.
+    fn append(&mut self, cleanup: Option<PanicFailures>) {
+        if let Some(cleanup) = cleanup {
+            if let Some(failures) = &mut self.failures {
+                failures.append(cleanup);
+            } else {
+                drop(cleanup);
+            }
+        }
+    }
+
+    /// Transfers the owned cause or reports generic poisoning at the public boundary.
+    fn resume(self) -> ! {
+        if let Some(failures) = self.failures {
+            failures.resume();
+        }
+        panic!("worker pool is poisoned");
+    }
+}
 
 impl PoolInner {
     /// Holds caller-owned state outside fallible preparation and poisoned rejection.
+    #[cfg(test)]
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn submit<T, R>(&self, task: T, action: impl FnOnce(&mut Option<T>) -> R) -> R {
+        self.submit_result(task, |task| Ok(action(task)))
+    }
+
+    /// Completes a public submission after resolving ownership across its nested preparation.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn submit_result<T, R>(
+        &self,
+        task: T,
+        action: impl FnOnce(&mut Option<T>) -> Result<R, SubmissionFailure>,
+    ) -> R {
+        match self.submit_nested(task, action) {
+            Ok(result) => result,
+            Err(failure) => failure.resume(),
+        }
+    }
+
+    /// Retains a nested preparation failure until its public submission boundary.
+    ///
+    /// A nested joined submission may still own its receiver after another boundary claimed the
+    /// original cause. Returning the claim explicitly prevents a later boundary from replacing
+    /// that panic based on which task state the boundary still owns.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn submit_nested<T, R>(
+        &self,
+        task: T,
+        action: impl FnOnce(&mut Option<T>) -> Result<R, SubmissionFailure>,
+    ) -> Result<R, SubmissionFailure> {
         if self.runtime.is_poisoned() {
-            self.reject_poisoned(task);
+            return Err(self.reject_poisoned(task));
         }
 
         let mut task = Some(task);
         let result = catch_unwind(AssertUnwindSafe(|| action(&mut task)));
 
         match result {
-            Ok(result) => result,
-            Err(payload) => {
-                // Inner submission boundaries already claimed a first cause and retained no
-                // caller-owned state. Let that exact payload continue through outer boundaries.
-                if self.runtime.is_poisoned() && task.is_none() {
-                    resume_unwind(payload);
+            Ok(result) => match result {
+                Ok(result) => Ok(result),
+                Err(mut failure) => {
+                    failure.append(task.and_then(discard_task_after_failure));
+                    Err(failure)
                 }
-
+            },
+            Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
                 let cleanup = task.and_then(discard_task_after_failure);
-                Self::poison(failures, cleanup);
+                Err(SubmissionFailure::new(failures, cleanup))
             }
         }
     }
 
     /// Rejects admission after the original failure has already been published.
-    fn reject_poisoned<T>(&self, task: T) -> ! {
-        let mut failures = self.runtime.take_failure();
+    fn reject_poisoned<T>(&self, task: T) -> SubmissionFailure {
+        let failures = self.runtime.take_failure();
         let cleanup = discard_task_after_failure(task);
-        if let Some(retained) = &mut failures {
-            if let Some(cleanup) = cleanup {
-                retained.append(cleanup);
-            }
-        } else {
-            drop(cleanup);
-        }
-
-        if let Some(failures) = failures {
-            failures.resume();
-        }
-        panic!("worker pool is poisoned");
+        SubmissionFailure::new(failures, cleanup)
     }
 
     /// Admits a prepared task directly to policy-selected group storage.
+    #[cfg(test)]
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn enqueue(
         self: &Arc<Self>,
@@ -69,6 +124,20 @@ impl PoolInner {
         task: ErasedTaskHandle,
         urgent: bool,
     ) {
+        match self.enqueue_result(state, task, urgent) {
+            Ok(()) => {}
+            Err(failure) => failure.resume(),
+        }
+    }
+
+    /// Admits a task while retaining any claimed failure for an enclosing submission.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn enqueue_result(
+        self: &Arc<Self>,
+        state: &WorkerGroupState,
+        task: ErasedTaskHandle,
+        urgent: bool,
+    ) -> Result<(), SubmissionFailure> {
         let queue = if urgent {
             &state.urgent_queue
         } else {
@@ -98,7 +167,7 @@ impl PoolInner {
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
                 let cleanup = task.take().and_then(discard_task_after_failure);
-                Self::poison(failures, cleanup);
+                return Err(SubmissionFailure::new(failures, cleanup));
             }
         };
 
@@ -123,6 +192,7 @@ impl PoolInner {
                 );
             }
         }
+        Ok(())
     }
 
     /// Adapts controlled worker startup into the production admission path for race fixtures.
@@ -165,7 +235,7 @@ impl PoolInner {
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );
-            Self::poison(failures, cleanup);
+            SubmissionFailure::new(failures, cleanup).resume();
         }
 
         self.enqueue(
