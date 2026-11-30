@@ -291,10 +291,10 @@ or reading storage credentials.
 
 History selects workspace collection. PR preparation freezes the event's real head/base,
 checks the checkout head and computes the merge-base diff. Cargo metadata supplies the member
-directory boundaries and package identities. The deepest declared member owns a path,
-not an independent fixture manifest below it. Deleted files retain their surviving member;
-unowned paths and paths outside the measured workspace add no scope. A root member owns
-its paths when no deeper member applies.
+directory boundaries and package identities. The deepest declared member containing a path
+owns it, including paths inside independent fixtures nested in that member. Deleted files retain
+their surviving member; unowned paths and paths outside the measured workspace add no scope.
+A root member owns its paths when no deeper member applies.
 An explicit list of shared workspace-root build inputs selects workspace scope before
 ownership lookup; see the design's workflow preparation policy. No unknown-path fallback
 widens a partial or empty selection.

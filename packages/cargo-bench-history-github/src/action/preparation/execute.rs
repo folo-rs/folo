@@ -248,7 +248,7 @@ pub(crate) async fn affected_packages(
         {
             return Ok(None);
         }
-        // Only Cargo's declared members own paths, including nested fixture workspaces.
+        // The deepest enclosing declared member owns the path, even inside a fixture workspace.
         if let Some(name) = workspace.package_owner(&path) {
             owners.insert(name.to_owned());
         }
