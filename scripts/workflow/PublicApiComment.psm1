@@ -149,7 +149,7 @@ function Read-PublicApiArtifact {
             throw "Public API artifact field '$($field.Name)' does not match the workflow event."
         }
     }
-    foreach ($field in @('head_sha', 'merge_base_sha')) {
+    foreach ($field in @('head_sha', 'base_sha', 'merge_base_sha')) {
         $sha = Get-PublicApiJsonProperty $artifact $field
         if ($sha -isnot [string] -or $sha -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
             throw "Public API artifact field '$field' must be a full Git object ID."
@@ -206,6 +206,7 @@ function Read-PublicApiArtifact {
         repository = $artifact.repository
         pull_request = [long]$artifact.pull_request
         head_sha = $artifact.head_sha
+        base_sha = $artifact.base_sha
         merge_base_sha = $artifact.merge_base_sha
         run_id = [long]$artifact.run_id
         run_attempt = [long]$artifact.run_attempt
@@ -236,7 +237,8 @@ function Get-PublicApiCommentHeader {
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][string] $HeadSha,
         [Parameter(Mandatory)][long] $RunId,
-        [Parameter(Mandatory)][long] $RunAttempt
+        [Parameter(Mandatory)][long] $RunAttempt,
+        [AllowEmptyString()][string] $MergeBaseSha = ''
     )
 
     $commitUrl = "https://github.com/$Repository/commit/$HeadSha"
@@ -244,13 +246,22 @@ function Get-PublicApiCommentHeader {
     if ($RunAttempt -gt 1) {
         $runUrl += "/attempts/$RunAttempt"
     }
-    return @(
+    $lines = @(
         $script:PublicApiCommentMarker
+        "<!-- folo-public-api-diff-run:v1 run_id=$RunId run_attempt=$RunAttempt -->"
         '## Public API diff'
         ''
         "Generated for commit [``$($HeadSha.Substring(0, 12))``]($commitUrl) " +
             "by [Public API diff]($runUrl)."
     )
+    if (-not [string]::IsNullOrWhiteSpace($MergeBaseSha)) {
+        $lines += "Compared from merge base " +
+            "[``$($MergeBaseSha.Substring(0, 12))``]" +
+            "(https://github.com/$Repository/commit/$MergeBaseSha)."
+    }
+    $lines += '**Target: Linux.** Simplified output omits APIs not present on this target.'
+    $lines += 'Simplified output omits blanket, auto-trait and auto-derived implementations.'
+    return $lines
 }
 
 function ConvertTo-PublicApiComment {
@@ -266,9 +277,15 @@ function ConvertTo-PublicApiComment {
         [long] $MaximumBytes = $script:MaximumCommentBytes
     )
 
+    $mergeBaseSha = if ($Artifact.ContainsKey('merge_base_sha')) {
+        [string]$Artifact.merge_base_sha
+    } else {
+        ''
+    }
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($line in @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
-            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)) {
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt `
+            -MergeBaseSha $mergeBaseSha)) {
         $lines.Add($line)
     }
 
@@ -276,7 +293,7 @@ function ConvertTo-PublicApiComment {
     $errors = @($Artifact.packages | Where-Object { $_.status -eq 'error' })
     if ($changed.Count -eq 0 -and $errors.Count -eq 0) {
         $lines.Add('')
-        $lines.Add('No public API changes.')
+        $lines.Add('No public API changes. This result covers the simplified Linux comparison.')
     } else {
         foreach ($package in $changed) {
             $text = $package.output.Trim()
@@ -311,7 +328,8 @@ function ConvertTo-PublicApiComment {
     # Counts avoid enumerating arbitrary package names, so this compact fallback remains small
     # regardless of how many valid package records the accepted artifact contains.
     $fallback = @(Get-PublicApiCommentHeader -Repository $Artifact.repository `
-            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt)
+            -HeadSha $Artifact.head_sha -RunId $RunId -RunAttempt $RunAttempt `
+            -MergeBaseSha $mergeBaseSha)
     $fallback += @(
         ''
         "The complete diff exceeds the GitHub comment size limit. View the workflow artifact. " +
@@ -702,14 +720,15 @@ function Resolve-PublicApiPullRequest {
 }
 
 function Assert-PublicApiLiveHead {
-    # A completed run can become stale while its publisher waits. Never let an older run replace
-    # the comment for the current PR head.
+    # A completed run can become stale while its publisher waits. Compare the effective merge
+    # base, not the base tip, so unrelated target-branch commits do not invalidate this diff.
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][long] $PullRequest,
-        [Parameter(Mandatory)][string] $HeadSha
+        [Parameter(Mandatory)][string] $HeadSha,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $MergeBaseSha
     )
 
     $pull = Invoke-PublicApiGitHubJson "repos/$Repository/pulls/$PullRequest"
@@ -721,13 +740,99 @@ function Assert-PublicApiLiveHead {
         $pull.head.sha -cne $HeadSha) {
         throw "Pull request $Repository#$PullRequest is no longer open at workflow head $HeadSha."
     }
+    if (-not [string]::IsNullOrWhiteSpace($MergeBaseSha)) {
+        $liveBaseSha = if ($pull.base -is [hashtable]) { $pull.base.sha } else { $null }
+        if ($liveBaseSha -isnot [string] -or
+            $liveBaseSha -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
+            throw "Pull request $Repository#$PullRequest has no valid live base SHA."
+        }
+        $comparison = Invoke-PublicApiGitHubJson `
+            "repos/$Repository/compare/$liveBaseSha...$HeadSha"
+        $liveMergeBaseSha = if ($comparison -is [hashtable] -and
+            $comparison.merge_base_commit -is [hashtable]) {
+            $comparison.merge_base_commit.sha
+        } else {
+            $null
+        }
+        if ($liveMergeBaseSha -isnot [string] -or $liveMergeBaseSha -cne $MergeBaseSha) {
+            throw "Pull request $Repository#$PullRequest has changed merge base since " +
+                "workflow comparison $MergeBaseSha."
+        }
+    }
     return $pull
+}
+
+function Get-PublicApiCommentRunIdentity {
+    # A publisher-owned hidden record identifies the completed producer run independently of
+    # presentation text. Legacy comments retain link parsing until they are replaced.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][hashtable] $Comment)
+
+    if ($Comment.body -isnot [string]) { return $null }
+    $lines = @($Comment.body -split "`r?`n", 10)
+    if ($lines.Count -eq 0 -or $lines[0] -cne $script:PublicApiCommentMarker) {
+        return $null
+    }
+
+    $identityPattern = '^<!-- folo-public-api-diff-run:v1 run_id=(?<run>[1-9][0-9]*) ' +
+        'run_attempt=(?<attempt>[1-9][0-9]*) -->$'
+    $identityMatch = if ($lines.Count -gt 1) {
+        [regex]::Match($lines[1], $identityPattern)
+    } else {
+        [regex]::Match('', $identityPattern)
+    }
+    if ($identityMatch.Success) {
+        [long]$runId = 0
+        [long]$runAttempt = 0
+        if (-not [long]::TryParse($identityMatch.Groups['run'].Value, [ref]$runId) -or
+            -not [long]::TryParse($identityMatch.Groups['attempt'].Value, [ref]$runAttempt)) {
+            return $null
+        }
+        return @{ run_id = $runId; run_attempt = $runAttempt }
+    }
+
+    if ($lines.Count -lt 4 -or $lines[1] -cne '## Public API diff' -or $lines[2] -cne '' -or
+        -not $lines[3].StartsWith('Generated for commit ', [StringComparison]::Ordinal)) {
+        return $null
+    }
+    $pattern = '\[Public API diff\]\(https://github\.com/[^/]+/[^/]+/actions/runs/'
+    $pattern += '(?<run>[1-9][0-9]*)(?:/attempts/(?<attempt>[1-9][0-9]*))?\)\.$'
+    $match = [regex]::Match($lines[3], $pattern)
+    if (-not $match.Success) { return $null }
+
+    [long]$runId = 0
+    [long]$runAttempt = 1
+    if (-not [long]::TryParse($match.Groups['run'].Value, [ref]$runId) -or
+        ($match.Groups['attempt'].Success -and
+            -not [long]::TryParse($match.Groups['attempt'].Value, [ref]$runAttempt))) {
+        return $null
+    }
+    return @{ run_id = $runId; run_attempt = $runAttempt }
+}
+
+function Test-PublicApiCommentIsNewer {
+    # Workflow run IDs increase over time; attempts order reruns of one workflow execution.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][hashtable] $Comment,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt
+    )
+
+    $identity = Get-PublicApiCommentRunIdentity -Comment $Comment
+    return $null -ne $identity -and (
+        $identity.run_id -gt $RunId -or
+        ($identity.run_id -eq $RunId -and $identity.run_attempt -gt $RunAttempt)
+    )
 }
 
 function Assert-PublicApiCurrentProducerRun {
     # Run attempts identify reruns of one ID, but GitHub can start distinct runs for the same
     # head after reopen or dispatch events. Resolve the latest eligible producer run as well
     # as its attempt so an older publication cannot overwrite a newer same-head report.
+
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
@@ -794,6 +899,7 @@ function Publish-PublicApiPullRequestComment {
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][long] $PullRequest,
         [Parameter(Mandatory)][string] $HeadSha,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $MergeBaseSha,
         [Parameter(Mandatory)][string] $HeadRepository,
         [Parameter(Mandatory)][string] $HeadBranch,
         [Parameter(Mandatory)][long] $RunId,
@@ -806,7 +912,8 @@ function Publish-PublicApiPullRequestComment {
     if ([Text.Encoding]::UTF8.GetByteCount($Body) -gt 65536) {
         throw 'Public API comment exceeds the GitHub body limit.'
     }
-    $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest -HeadSha $HeadSha
+    $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest `
+        -HeadSha $HeadSha -MergeBaseSha $MergeBaseSha
     $endpoint = "repos/$Repository/issues/$PullRequest/comments"
     $comments = @(Get-PublicApiGitHubCollection $endpoint)
     $owned = @($comments | Where-Object { Test-PublicApiOwnedComment $_ })
@@ -818,6 +925,13 @@ function Publish-PublicApiPullRequestComment {
     $writeEndpoint = $endpoint
     if ($owned.Count -eq 1) {
         $existing = $owned[0]
+        if (Test-PublicApiCommentIsNewer -Comment $existing -RunId $RunId -RunAttempt $RunAttempt) {
+            return $existing
+        }
+        if ([string]::IsNullOrWhiteSpace($MergeBaseSha) -and
+            $null -eq (Get-PublicApiCommentRunIdentity -Comment $existing)) {
+            return $existing
+        }
         if ($existing.body -ceq $Body) { return $existing }
         $method = 'PATCH'
         $writeEndpoint = "repos/$Repository/issues/comments/$($existing.id)"
@@ -825,7 +939,8 @@ function Publish-PublicApiPullRequestComment {
 
     # Revalidate immediately before mutation because a newer producer run can advance the PR
     # while this publisher reads the comment collection.
-    $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest -HeadSha $HeadSha
+    $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest `
+        -HeadSha $HeadSha -MergeBaseSha $MergeBaseSha
     $null = Assert-PublicApiCurrentProducerRun -Repository $Repository `
         -HeadRepository $HeadRepository -HeadBranch $HeadBranch -HeadSha $HeadSha `
         -RunId $RunId -RunAttempt $RunAttempt
@@ -874,6 +989,7 @@ function Publish-PublicApiComment {
         throw 'Workflow conclusion must be a GitHub conclusion identifier.'
     }
     $contractFailure = $null
+    $mergeBaseSha = ''
     if (-not (Test-Path -LiteralPath $ArtifactPath -PathType Leaf)) {
         if ($Conclusion -eq 'success') {
             $contractFailure = [InvalidOperationException]::new(
@@ -889,9 +1005,11 @@ function Publish-PublicApiComment {
         try {
             $artifact = Read-PublicApiArtifact -Path $ArtifactPath -Repository $Repository `
                 -PullRequest $pullRequest -RunId $RunId -RunAttempt $RunAttempt -HeadSha $HeadSha
+            $mergeBaseSha = $artifact.merge_base_sha
             $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId $RunId `
                 -RunAttempt $RunAttempt -Conclusion $Conclusion
         } catch {
+            $mergeBaseSha = ''
             $contractFailure = $_.Exception
             $body = ConvertTo-PublicApiFailureComment -Repository $Repository -RunId $RunId `
                 -RunAttempt $RunAttempt -HeadSha $HeadSha `
@@ -900,7 +1018,8 @@ function Publish-PublicApiComment {
     }
 
     $comment = Publish-PublicApiPullRequestComment -Repository $Repository -PullRequest $pullRequest `
-        -HeadSha $HeadSha -HeadRepository $HeadRepository -HeadBranch $HeadBranch `
+        -HeadSha $HeadSha -MergeBaseSha $mergeBaseSha `
+        -HeadRepository $HeadRepository -HeadBranch $HeadBranch `
         -RunId $RunId -RunAttempt $RunAttempt -Body $body
     if ($null -ne $contractFailure) { throw $contractFailure }
     return $comment
