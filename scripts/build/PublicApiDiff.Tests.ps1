@@ -96,7 +96,10 @@ Describe 'Public API producer' {
         $report.output | Should -BeExactly $changed
         (ConvertTo-PublicApiPackageReport -Name sample -Output $changed -ExitCode 1).status | Should -Be 'error'
         (ConvertTo-PublicApiPackageReport -Name sample -Output 'unexpected' -ExitCode 0).status | Should -Be 'error'
-        (ConvertTo-PublicApiPackageReport -Name sample -Output ('x' * (2MB + 1)) -ExitCode 0).status | Should -Be 'error'
+        $oversized = ConvertTo-PublicApiPackageReport `
+            -Name sample -Output ('x' * (2MB + 1)) -ExitCode 0
+        $oversized.status | Should -Be 'error'
+        $oversized.output | Should -BeExactly 'Output exceeds the 2 MiB per-package artifact limit.'
     }
 
     It 'represents a newly introduced library API as additions' {

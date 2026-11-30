@@ -141,10 +141,12 @@ function ConvertTo-PublicApiPackageReport {
     }
     $text = if ($status -eq 'error') { "$Output`n$ErrorOutput".Trim() } else { $Output }
     # The trusted publisher rejects unsafe controls and enforces a per-package byte limit.
-    if ($text -cmatch '[\x00-\x08\x0B\x0C\x0E-\x1F]' -or
-        [Text.Encoding]::UTF8.GetByteCount($text) -gt 2MB) {
+    if ($text -cmatch '[\x00-\x08\x0B\x0C\x0E-\x1F]') {
         $status = 'error'
-        $text = 'Output contains unsupported control characters or exceeds the artifact limit; see the workflow log.'
+        $text = 'Output contains unsupported control characters.'
+    } elseif ([Text.Encoding]::UTF8.GetByteCount($text) -gt 2MB) {
+        $status = 'error'
+        $text = 'Output exceeds the 2 MiB per-package artifact limit.'
     }
     if ($status -eq 'error' -and [string]::IsNullOrWhiteSpace($text)) {
         $text = 'Public API diff generation failed or produced unrecognized output.'
