@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-github"
-version = "0.2.47"
+version = "0.2.48"
 dependencies = [
  "cbh_config",
  "cbh_model",
@@ -566,7 +566,6 @@ dependencies = [
  "testing",
  "tick",
  "tokio",
- "toml",
 ]
 
 [[package]]
