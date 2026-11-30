@@ -46,6 +46,16 @@ When the pinned Rust toolchain provides `clippy::definition_in_module_root` and
 `clippy::manual_bit_width`, enable both as warnings in the root `Cargo.toml` and
 adjust every reported violation. Rust 1.98.1 does not recognize either lint.
 
+## Move stable-only lint settings into the workspace manifest
+
+If the [Clippy recipe](justfiles/just_quality.just) passes `-W raw-borrows-via-references`,
+move it to `[workspace.lints.rust]` in [Cargo.toml](Cargo.toml) once the MSRV reaches 1.99
+and all pinned compilers that read the manifest recognize the lint.
+
+Once the MSRV reaches 1.100 and all pinned Cargo versions accept `[workspace.lints.cargo]`
+without warnings, configure `manual_readme`, `non_kebab_case_bins` and `non_kebab_case_features`
+there. Remove any separate manifest copy used to enable them only for stable validation.
+
 ## Isolate remaining workflow concurrency groups by pull request
 
 When updating general CI concurrency, replace source-branch grouping in
