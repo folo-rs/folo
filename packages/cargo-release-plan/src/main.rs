@@ -7,9 +7,8 @@ use cargo_release_plan::{Cli, RunOutcome, run};
 #[cfg(not(miri))]
 use mimalloc::MiMalloc;
 
-// Same allocator as the other workspace Cargo subcommands (`cargo-detect-package`,
-// `cargo-freeze-deps`). Miri cannot call mimalloc's FFI, so under Miri the
-// default allocator stands in.
+// Match the workspace Cargo subcommands. Miri cannot call mimalloc's FFI, so under Miri
+// the default allocator stands in.
 #[cfg(not(miri))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;

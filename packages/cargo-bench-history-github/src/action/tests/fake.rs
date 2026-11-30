@@ -31,8 +31,6 @@ pub(crate) struct FakeHost {
     pub(crate) environment_reads: RefCell<Vec<String>>,
     pub(crate) unreadable_environment: BTreeSet<String>,
     pub(crate) scratches: RefCell<Vec<PathBuf>>,
-    pub(crate) packages: BTreeMap<PathBuf, Option<String>>,
-    pub(crate) package_queries: RefCell<Vec<(PathBuf, PathBuf)>>,
 }
 
 impl FakeHost {
@@ -60,8 +58,6 @@ impl FakeHost {
             environment_reads: RefCell::new(Vec::new()),
             unreadable_environment: BTreeSet::new(),
             scratches: RefCell::new(Vec::new()),
-            packages: BTreeMap::new(),
-            package_queries: RefCell::new(Vec::new()),
         }
     }
 
@@ -146,12 +142,6 @@ impl Host for FakeHost {
         self.files.get(path).cloned().ok_or_else(|| {
             InvalidOutput::new(format!("missing fake file {}", path.display())).into()
         })
-    }
-    fn package(&self, workspace: &Path, target: &Path) -> Result<Option<String>, AppError> {
-        self.package_queries
-            .borrow_mut()
-            .push((workspace.to_owned(), target.to_owned()));
-        Ok(self.packages.get(target).unwrap().clone())
     }
     fn directory(&self, path: &Path) -> Result<PathBuf, AppError> {
         Ok(path.to_owned())

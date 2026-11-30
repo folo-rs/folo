@@ -83,6 +83,11 @@ helpers, then `cbh_model`'s storage-segment normalization. Compatible version-pl
 dependencies reuse that behavior without declaring a lockstep release group with the core.
 No core types enter this package's public API.
 
+Workflow scope selection compares paths with canonical Cargo-reported member directories,
+so deleted paths retain their package context without changing the process working directory.
+Cargo metadata and directory-resolution failures remain errors rather than silently expanding
+or narrowing benchmark scope.
+
 The action planner translates publication input names into the existing typed CLI argument
 groups and uses the same lifecycle dispatcher. Analysis output projection uses the existing
 validated report and platform evidence, not Markdown interpretation. The report's regression
@@ -286,11 +291,10 @@ or reading storage credentials.
 
 History selects workspace collection. PR preparation freezes the event's real head/base,
 checks the checkout head and computes the merge-base diff. Cargo metadata supplies the member
-directory boundaries. The detector's read-only query resolves the nearest declared member,
-not an independent fixture manifest below it. Deleted files retain their surviving member;
-unowned paths and paths outside the measured workspace add no scope.
-The detector reports workspace scope for the root directory, so Cargo metadata supplies
-the root member's package identity when one exists. Other missing detector owners add no scope.
+directory boundaries and package identities. The deepest declared member containing a path
+owns it, including paths inside independent fixtures nested in that member. Deleted files retain
+their surviving member; unowned paths and paths outside the measured workspace add no scope.
+A root member owns its paths when no deeper member applies.
 An explicit list of shared workspace-root build inputs selects workspace scope before
 ownership lookup; see the design's workflow preparation policy. No unknown-path fallback
 widens a partial or empty selection.
