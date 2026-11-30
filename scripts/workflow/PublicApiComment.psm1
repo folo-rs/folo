@@ -418,17 +418,19 @@ function Get-PublicApiGitHubCollection {
         throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
     }
     $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
-    $pages = @($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
+    # -NoEnumerate preserves gh's outer --slurp array. Wrapping the result in @() here would
+    # add another array layer and make an object page look like an array page.
+    $pages = $text | ConvertFrom-Json -AsHashtable -NoEnumerate
     return @(
         foreach ($page in $pages) {
-            $items = if ([string]::IsNullOrEmpty($ItemProperty)) {
-                $page
+            if ([string]::IsNullOrEmpty($ItemProperty)) {
+                $items = $page
             } else {
                 if ($page -isnot [hashtable] -or -not $page.ContainsKey($ItemProperty) -or
                     $page[$ItemProperty] -isnot [array]) {
                     throw "GitHub collection endpoint '$Endpoint' did not return array '$ItemProperty'."
                 }
-                $page[$ItemProperty]
+                $items = $page[$ItemProperty]
             }
             if ($items -isnot [array]) {
                 throw "GitHub collection endpoint '$Endpoint' returned a non-array page."
