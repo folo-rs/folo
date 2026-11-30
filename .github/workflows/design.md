@@ -221,6 +221,20 @@ labels; replacing them with `ubuntu-latest` or `windows-latest` would select x86
 Reusable workflows delegate runner selection to their owning action; check that
 action's runner manifest and generated matrices when updating its caller revision.
 
+### Lightweight workflow jobs
+
+Short workflow coordination and metadata jobs use GitHub-hosted `ubuntu-slim` runners.
+These jobs avoid workspace compilation, runtime tests, benchmarks and long network or
+artifact retry paths. They fit the image's single CPU and 15-minute execution limit while
+using checkout, PowerShell, `git`, `gh`, small pinned tools or small evidence artifacts.
+Required-check fan-in, cancellation, planning, discovery, workflow lint and bounded issue
+publication can therefore preserve their result semantics without occupying a standard runner.
+
+Jobs keep standard runners when they need more capacity, a complete development environment,
+Rust compilation, external service workloads, benchmark execution, large artifact transfers or
+long retry headroom. Runner selection does not change their platforms, permissions, checks or
+gating relationships.
+
 Test passes are organised as an x86_64/ARM64 pair. The x64 pass carries coverage
 instrumentation (which needs a nightly-only toolchain component), while the ARM pass
 doubles as the MSRV pass and exists to exercise architecture-gated code that x86_64 runners

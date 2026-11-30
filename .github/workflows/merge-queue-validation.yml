@@ -98,7 +98,9 @@ jobs:
     name: required-checks
     if: always()
     needs: [clippy-dev, validate-versions]
-    runs-on: ubuntu-latest
+    # The dependency fan-in needs only checkout, PowerShell and a repository-local module.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v7
         with:

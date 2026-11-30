@@ -26,7 +26,9 @@ concurrency:
 jobs:
   # Copilot requires this job ID even in the review-specific workflow.
   copilot-setup-steps:
-    runs-on: ubuntu-latest
+    # This workflow validates only its repository checkout, without setting up tools.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
 
     permissions:
       contents: read
