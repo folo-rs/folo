@@ -2,12 +2,14 @@
 
 use std::any::type_name;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::sync::Arc;
-
-use many_cpus::ProcessorSet;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
 
 use crate::PoolRuntime;
 use crate::worker_policy::WorkerGroup;
+
+/// Keeps a single-thread callback `Sync` while its `Worker` remains a movable reservation.
+type WorkerUpdate = AssertUnwindSafe<Mutex<Box<dyn FnMut() + Send>>>;
 
 /// A single-use reservation for one policy-owned worker thread.
 ///
@@ -23,6 +25,7 @@ use crate::worker_policy::WorkerGroup;
 pub struct Worker {
     group: WorkerGroup,
     reservation: BindingReservation,
+    update: Option<WorkerUpdate>,
 }
 
 impl Worker {
@@ -30,27 +33,41 @@ impl Worker {
         Self {
             group,
             reservation: BindingReservation::new(runtime, active),
+            update: None,
         }
+    }
+
+    /// Runs a policy-owned state refresh before initialization and at update boundaries.
+    ///
+    /// The callback first runs when this worker enters [`run`][Self::run], before the pool's
+    /// initialization callback. The policy calls [`WorkerGroup::enqueue_update`] after changing
+    /// shared state to request another invocation before the worker starts another task.
+    pub fn on_update(mut self, update: impl FnMut() + Send + 'static) -> Self {
+        self.update = Some(AssertUnwindSafe(Mutex::new(Box::new(update))));
+        self
     }
 
     /// Enters the pool's worker lifecycle on the current thread.
     ///
     /// The method blocks while this worker participates in task execution and returns when the
-    /// worker leaves during shutdown or after an infrastructure failure. The policy must apply
-    /// its intended initial affinity before calling this method and must not call it more than once.
-    #[inline]
+    /// worker leaves during shutdown or after an infrastructure failure. If configured through
+    /// [`on_update`][Self::on_update], the initial policy callback runs on this thread before the
+    /// pool's initialization callback. The policy must call this method at most once.
     pub fn run(self) {
-        self.run_with(|| {}, ProcessorSet::pin_current_thread_to, None);
-    }
-
-    pub(crate) fn run_with(
-        self,
-        initial_setup: impl FnOnce(),
-        pin: impl FnMut(&ProcessorSet) + Send,
-        applied_revision: Option<usize>,
-    ) {
-        let Self { group, reservation } = self;
-        group.execute_worker(reservation, initial_setup, pin, applied_revision);
+        let Self {
+            group,
+            reservation,
+            update,
+        } = self;
+        group.execute_worker(
+            reservation,
+            update.map(|update| {
+                update
+                    .0
+                    .into_inner()
+                    .expect("worker update callback has never been invoked before run")
+            }),
+        );
     }
 }
 
@@ -59,7 +76,8 @@ impl Debug for Worker {
         f.debug_struct(type_name::<Self>())
             .field("group", &self.group)
             .field("binding_pending", &self.reservation.is_binding_pending())
-            .finish()
+            .field("has_update", &self.update.is_some())
+            .finish_non_exhaustive()
     }
 }
 

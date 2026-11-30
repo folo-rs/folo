@@ -16,7 +16,7 @@ use testing::with_watchdog;
 
 use super::helpers::{affinity, assert_retained_scheduler, hardware, pin, regional_hardware};
 use crate::worker_policy::WorkerGroup;
-use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, GroupId, PolicyKind, Pool};
+use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, PolicyKind, Pool};
 
 thread_local! {
     static INITIALIZED: Cell<bool> = const { Cell::new(false) };
@@ -48,7 +48,7 @@ fn assert_ready(kind: PolicyKind) {
             .all_processors()
             .filter(|processor| [0, 3, 8].contains(&processor.id()))
             .unwrap();
-        // take_exact preserves repeated entries, but they still identify the same destinations.
+        // take_exact preserves repeated processors, but they still select the same worker groups.
         let mut selection = processors.processors().clone();
         selection.push(selection.first().clone());
         let processors = processors.to_builder().take_exact(selection);
@@ -118,13 +118,6 @@ fn assert_ready(kind: PolicyKind) {
         }
         let worker_count = pool.inner.runtime.active_workers();
         assert_eq!(worker_count, expected.len());
-        for state in pool.inner.groups.initialized() {
-            let expected_revision = usize::from(!matches!(kind, PolicyKind::Processor));
-            assert_eq!(
-                state.affinity_revision.load(Ordering::Acquire),
-                expected_revision
-            );
-        }
         drop(pool);
         assert_retained_scheduler(&scheduler);
     });
@@ -258,16 +251,9 @@ fn eager_setters_replace_configuration_without_starting_workers() {
         assert_eq!(pool.inner.groups.initialized().count(), 1);
         pool.inner
             .groups
-            .group(GroupId::MemoryRegion(5))
+            .sole_group()
             .wait_for_initialized_workers(nz!(1_usize));
-        assert_eq!(
-            pool.inner
-                .groups
-                .get_or_init(GroupId::MemoryRegion(5))
-                .startup
-                .get(),
-            Some(&Ok(()))
-        );
+        assert_eq!(pool.inner.groups.sole_state().startup.get(), Some(&Ok(())));
     });
 }
 
@@ -356,7 +342,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
         let scheduler = pool.scheduler();
         let worker_count = inner.runtime.active_workers();
         assert_eq!(worker_count, 2);
-        let state = inner.groups.get_or_init(GroupId::System);
+        let state = inner.groups.sole_state();
         assert_eq!(state.get_tasks_spawned(), 0);
         assert!(state.task_pool.lock().unwrap().is_empty());
 
@@ -369,7 +355,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
     });
 }
 
-/// Construction cannot serialize callbacks to completion, even across destination boundaries.
+/// Worker initializers in different groups can run concurrently during construction.
 #[test]
 fn eager_initializers_overlap_across_groups() {
     with_watchdog(|| {

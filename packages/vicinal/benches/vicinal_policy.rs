@@ -100,7 +100,7 @@ struct NoWorkerPolicy;
 impl WorkerPolicy for NoWorkerPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         Ok(BoundNoWorkerPolicy {
-            group: context.groups().add().id(),
+            group: context.groups().add("bench").id(),
         })
     }
 }

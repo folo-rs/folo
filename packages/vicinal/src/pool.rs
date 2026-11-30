@@ -12,7 +12,7 @@ use new_zealand::nz;
 
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
-use crate::{BuildError, PoolInner, Scheduler};
+use crate::{BuildError, PanicFailures, PoolInner, Scheduler};
 
 /// Experimentally determined as providing good throughput under
 /// heavy I/O primitive create/destroy workload.
@@ -27,10 +27,10 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// [`policies::WorkersPerSystem`][crate::policies::WorkersPerSystem] can instead share a fixed
 /// worker count across each submitting memory region or across the system. A custom
 /// [`WorkerPolicy`][crate::worker_policy::WorkerPolicy] can select and create groups independently.
-/// Built-in workers start on first submission unless
-/// [`PoolBuilder::eager`] selects destinations for them to initialize during construction.
-/// Shared workers use the initial selection plus processors included by policy selection in
-/// their pool and destination, refreshing affinity at task boundaries without adding workers.
+/// Built-in policies start a group's workers on first use unless [`PoolBuilder::eager`]
+/// requests their initialization during construction. A shared group's affinity starts with its
+/// initial processors and expands as the policy selects the group for new submitting processors.
+/// The group's worker count stays fixed, and its workers refresh their affinity at task boundaries.
 /// A pool's policy does not change after construction.
 ///
 /// # Lifetime
@@ -45,8 +45,11 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool; all further
-/// submissions then panic synchronously, even after the pool is dropped.
+/// An infrastructure failure stops and permanently poisons the entire pool. The first scheduler
+/// submission to claim it resumes the original panic payload; subsequent submissions
+/// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
+/// available after the pool owner is dropped. Pool destruction reports cleanup failures but never
+/// propagates their panics.
 ///
 /// To ensure all tasks complete, await their join handles before dropping the pool.
 ///
@@ -110,7 +113,16 @@ impl Default for Pool {
 impl Drop for Pool {
     #[cfg_attr(test, mutants::skip)] // Removing shutdown strands sleeping workers.
     fn drop(&mut self) {
-        self.inner.shutdown_and_wait_for_workers();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.inner.shutdown_and_wait_for_workers();
+        })) {
+            self.inner.runtime.fail(PanicFailures::new(payload));
+            // The production shutdown path contains user cleanup panics. This second pass only
+            // guards internal cleanup invariants from unwinding out of the owner's destructor.
+            _ = catch_unwind(AssertUnwindSafe(|| {
+                self.inner.shutdown_and_wait_for_workers();
+            }));
+        }
     }
 }
 
@@ -181,7 +193,7 @@ impl PoolBuilder {
     /// remains unchanged.
     ///
     /// This is an initial selection, not a permanent restriction. Later submissions from other
-    /// eligible processors start missing destinations lazily or expand shared-worker affinity.
+    /// eligible processors create worker groups on first use or expand a shared group's affinity.
     /// The selection must belong to the pool's
     /// [`many_cpus::SystemHardware`](https://docs.rs/many_cpus/latest/many_cpus/struct.SystemHardware.html)
     /// instance.
@@ -343,8 +355,9 @@ pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Error as IoError;
-    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{Sender, channel};
 
     use many_cpus::fake::HardwareBuilder;
     use ohno::ErrorExt;
@@ -360,6 +373,49 @@ mod tests {
 
     /// Detects accidental application callbacks in owner and scheduler diagnostics.
     struct PanickingDebugPolicy;
+
+    /// Identifies the initializer payload released by the final pool owner.
+    struct InitializerDropFailure;
+
+    /// Identifies a secondary panic from destruction of the bound policy.
+    struct PolicyDropFailure;
+
+    /// Reports a real panic from dropping the callback captured by `thread_init`.
+    struct PanickingInitializer {
+        dropped: Sender<()>,
+    }
+
+    impl Drop for PanickingInitializer {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any(InitializerDropFailure);
+        }
+    }
+
+    /// Reports a real panic when the last `PoolInner` owner releases its bound policy.
+    #[derive(Debug)]
+    struct PanickingOwnedPolicy {
+        dropped: Sender<()>,
+    }
+
+    impl WorkerPolicy for PanickingOwnedPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for PanickingOwnedPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            unreachable!("the destruction fixture never submits work")
+        }
+    }
+
+    impl Drop for PanickingOwnedPolicy {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any(PolicyDropFailure);
+        }
+    }
 
     impl fmt::Debug for PanickingDebugPolicy {
         fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -431,5 +487,34 @@ mod tests {
             .unwrap();
         assert!(default.inner.runtime.pool_name().starts_with("vicinal-"));
         assert_eq!(named.inner.runtime.pool_name(), "named");
+    }
+
+    #[test]
+    fn last_owner_contains_policy_and_initializer_destruction() {
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
+        let (initializer_dropped, initializer_drop) = channel();
+        let (policy_dropped, policy_drop) = channel();
+        let initializer = PanickingInitializer {
+            dropped: initializer_dropped,
+        };
+        let pool = Pool::builder()
+            .hardware(hardware)
+            .worker_policy(PanickingOwnedPolicy {
+                dropped: policy_dropped,
+            })
+            .thread_init(move || {
+                _ = &initializer;
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap();
+        initializer_drop.try_recv().unwrap();
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert!(payload.is::<InitializerDropFailure>());
+
+        catch_unwind(AssertUnwindSafe(|| drop(scheduler))).unwrap();
+        policy_drop.try_recv().unwrap();
     }
 }

@@ -74,7 +74,26 @@ fn assert_lazy_initialization(kind: PolicyKind) {
         // The shared region grows before work reaches a separate region.
         for processor in [0, 1, 3] {
             pin(&hardware, processor);
+            let groups_before = pool.inner.groups.len();
             assert!(block_on(scheduler.spawn(|| INITIALIZED.get())).unwrap());
+
+            let added_groups = pool
+                .inner
+                .groups
+                .iter()
+                .skip(groups_before)
+                .collect::<Vec<_>>();
+            match added_groups.as_slice() {
+                [] => {}
+                [group] => {
+                    // Lazy submission does not wait for startup. This test deliberately waits
+                    // only after creation so every worker initialized for the captured initial
+                    // mask is observed before expansion reaches this route.
+                    group.wait_for_initialized_workers(nz!(WORKERS as usize));
+                }
+                _ => panic!(),
+            }
+
             assert!(block_on(scheduler.spawn_urgent(|| INITIALIZED.get())).unwrap());
             let (result, received) = mpsc::channel();
             scheduler.spawn_and_forget({
@@ -89,7 +108,7 @@ fn assert_lazy_initialization(kind: PolicyKind) {
         }
         assert!(!INITIALIZED.get());
 
-        // Joining also accounts for workers that never received a task.
+        // Joining terminates workers after every route has completed its initializer count.
         drop(pool);
 
         let mut threads = HashSet::new();
@@ -191,7 +210,7 @@ fn shared_worker_refreshes_affinity_expanded_during_initialization() {
     });
 }
 
-/// A callback can submit to its own destination without waiting on its startup acknowledgment.
+/// A worker initializer can submit work to its own group before initialization finishes.
 #[test]
 fn initializer_can_submit_to_its_pool() {
     with_watchdog(|| {
@@ -255,7 +274,7 @@ fn initialization_panic_stops_the_pool() {
         assert!(!executed.load(Ordering::Relaxed));
         assert!(pool.inner.runtime.is_poisoned());
 
-        assert_panics(|| drop(pool));
+        drop(pool);
         assert_panics(|| scheduler.spawn(|| {}));
         assert_panics(|| scheduler.spawn_urgent(|| {}));
         assert_panics(|| scheduler.spawn_and_forget(|| {}));

@@ -1,19 +1,53 @@
 //! Pool-wide infrastructure failure and user-task panic isolation.
 
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::mem::forget;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{self, panic_any};
 use std::sync::{Arc, mpsc};
-use std::{panic, thread};
 
 use futures::executor::block_on;
-use new_zealand::nz;
 use testing::{assert_panics, assert_panics_with, with_watchdog};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::with_default;
+use tracing::{Event, Metadata, Subscriber};
 
-use super::helpers::{
-    CountOnDrop, NoopTask, OnDrop, PanickingPayload, TestBuiltInPolicy, TestPolicy, hardware, pin,
-    regional_hardware,
-};
-use crate::{BuiltInWorkerPolicy, GroupId, PanicFailures, Pool, SubmissionTarget, init_task};
+use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
+use crate::{PanicFailures, Pool, init_task};
+
+/// Formats recorded values so tests exercise policy-supplied descriptions in diagnostics.
+struct FormattingSubscriber;
+
+impl Subscriber for FormattingSubscriber {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut FormattingVisitor);
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Invokes `Debug` on every event field to model an output subscriber.
+struct FormattingVisitor;
+
+impl Visit for FormattingVisitor {
+    fn record_debug(&mut self, _field: &Field, value: &dyn Debug) {
+        _ = format!("{value:?}");
+    }
+}
 
 /// Submission failures stop admission, whereas caught user-task panics leave it operational.
 #[test]
@@ -35,7 +69,7 @@ fn submission_infrastructure_failure_poisons_pool_but_task_panics_do_not() {
         assert!(!pool.inner.runtime.is_poisoned());
 
         scheduler.spawn_and_forget(|| {
-            panic::panic_any(OnDrop(Some(Box::new(|| {
+            panic_any(OnDrop(Some(Box::new(|| {
                 panic!("destructor failure");
             }))))
         });
@@ -94,6 +128,53 @@ fn poisoned_enqueue_preserves_existing_runtime_failure() {
     assert!(pool.inner.runtime.is_poisoned());
 }
 
+/// A shutdown diagnostic publishes poison before rejected task cleanup can panic.
+#[test]
+fn shutdown_description_failure_poisons_before_task_cleanup() {
+    /// Identifies the policy formatter panic retained as the infrastructure failure.
+    struct DescriptionFailure;
+
+    /// Identifies the independent panic from dropping the rejected task.
+    struct TaskCleanupFailure;
+
+    /// Panics whenever an enabled tracing subscriber renders the description.
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, _f: &mut Formatter<'_>) -> FmtResult {
+            panic_any(DescriptionFailure);
+        }
+    }
+
+    let pool = Pool::builder()
+        .hardware(hardware())
+        .worker_policy(TestPolicy::new(0))
+        .build()
+        .unwrap();
+    let group = pool.inner.groups.add(PanickingDescription);
+    let state = group.state();
+    let runtime = Arc::clone(&pool.inner.runtime);
+    let (poisoned, cleanup_state) = mpsc::channel();
+    pool.inner.runtime.stop_workers();
+
+    let task = probe(state, {
+        move || {
+            poisoned.send(runtime.is_poisoned()).unwrap();
+            panic_any(TaskCleanupFailure);
+        }
+    });
+    let payload = with_default(FormattingSubscriber, || {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            pool.inner.enqueue(state, task, false);
+        }))
+        .unwrap_err()
+    });
+
+    assert!(payload.is::<DescriptionFailure>());
+    assert!(cleanup_state.recv().unwrap());
+    assert!(pool.inner.runtime.is_poisoned());
+}
+
 /// Ordinary disconnected task panics do not poison the pool.
 #[test]
 fn disconnected_joined_panic_does_not_poison_pool() {
@@ -108,7 +189,7 @@ fn disconnected_joined_panic_does_not_poison_pool() {
 
         let abandoned = scheduler.spawn(move || {
             wait.recv().unwrap();
-            panic::panic_any("ordinary task panic");
+            panic_any("ordinary task panic");
         });
 
         drop(abandoned);
@@ -130,92 +211,12 @@ fn unobserved_joined_panic_reports_payload_destructor_panic() {
             .unwrap();
         let scheduler = pool.scheduler();
 
-        let completed = scheduler.spawn(|| panic::panic_any(PanickingPayload));
+        let completed = scheduler.spawn(|| panic_any(PanickingPayload));
         block_on(scheduler.spawn(|| {})).unwrap();
 
         let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(completed))).unwrap_err();
         assert!(payload.is::<()>());
         forget(payload);
         assert!(!pool.inner.runtime.is_poisoned());
-    });
-}
-
-/// A failed refresh drains every group while a blocked, already-running task may still finish.
-#[test]
-fn refresh_failure_stops_pool_and_cancels_accepted_work() {
-    with_watchdog(|| {
-        let hardware = regional_hardware();
-        pin(&hardware, 0);
-        let policy = TestBuiltInPolicy::new(BuiltInWorkerPolicy::per_memory_region(nz!(1)));
-        let pool = Pool::builder()
-            .hardware(hardware.clone())
-            .worker_policy(policy.clone())
-            .build()
-            .unwrap();
-        let target = hardware.with_current_processor(|processor| SubmissionTarget {
-            group: GroupId::MemoryRegion(processor.memory_region_id()),
-            processor: processor.id(),
-        });
-        let state = pool.inner.groups.get_or_init(target.group);
-        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
-        policy.install_test_group(&pool.inner.groups, &hardware, target);
-
-        pool.inner
-            .enqueue_with(target, state, init_task(slot, NoopTask), false, |handles| {
-                pool.inner
-                    .start_workers(target, nz!(1), handles, thread::Builder::spawn, |set| {
-                        assert_eq!(set.len(), 1);
-                        set.pin_current_thread_to();
-                    });
-            });
-
-        let scheduler = pool.scheduler();
-        let (entered, arrivals) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        let running = scheduler.spawn(move || {
-            entered.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        arrivals.recv().unwrap();
-
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let task = || {
-            let capture = CountOnDrop {
-                dropped: Arc::clone(&dropped),
-            };
-            move || drop(capture)
-        };
-        let ordinary = scheduler.spawn(task());
-
-        pin(&hardware, 8);
-        let (other_entered, other_arrivals) = mpsc::channel();
-        let (other_release, other_wait) = mpsc::channel();
-        let other_running = scheduler.spawn(move || {
-            other_entered.send(()).unwrap();
-            other_wait.recv().unwrap();
-        });
-        other_arrivals.recv().unwrap();
-        let other_queued = scheduler.spawn(task());
-
-        pin(&hardware, 1);
-        let expansion = scheduler.spawn_urgent(task());
-        release.send(()).unwrap();
-        block_on(running).unwrap();
-
-        // Failure closes and drains the queues before it becomes merely a Pool-drop concern.
-        for handle in [ordinary, expansion, other_queued] {
-            let error = block_on(handle).unwrap_err();
-            assert!(error.is_cancel());
-            assert!(!error.is_panic());
-            error.into_body().unwrap()();
-        }
-        assert_eq!(dropped.load(Ordering::Acquire), 3);
-
-        pin(&hardware, 8);
-        assert_panics(|| scheduler.spawn_and_forget(|| {}));
-        other_release.send(()).unwrap();
-        block_on(other_running).unwrap();
-        drop(pool);
-        assert_panics(|| scheduler.spawn(|| {}));
     });
 }

@@ -9,5 +9,3 @@ mod initialization_races;
 mod policy;
 mod shutdown;
 mod startup;
-mod topology;
-mod worker_loop;

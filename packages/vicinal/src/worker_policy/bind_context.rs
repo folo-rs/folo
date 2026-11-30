@@ -67,7 +67,7 @@ impl BindContext<'_> {
         self.eager
     }
 
-    /// Returns the registry in which this policy can create task destinations.
+    /// Returns the registry in which this policy can create worker groups.
     #[must_use]
     #[inline]
     pub fn groups(&self) -> &WorkerGroups {

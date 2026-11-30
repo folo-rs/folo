@@ -12,8 +12,9 @@ use crate::worker_policy::{BindContext, BindError, WorkerGroupId, WorkerGroups};
 /// before a pool exists while requiring thread-safe state only from the bound value.
 ///
 /// A policy reserves a worker with
-/// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker], moves the returned
-/// [`Worker`][crate::worker_policy::Worker] into a thread, applies its intended affinity and calls
+/// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker], configures an
+/// optional [`Worker::on_update`][crate::worker_policy::Worker::on_update] callback, moves the
+/// returned [`Worker`][crate::worker_policy::Worker] into a thread and calls
 /// [`Worker::run`][crate::worker_policy::Worker::run]. That method blocks until the worker leaves
 /// the pool.
 /// `Debug` lets callers format configuration values directly. Builder diagnostics report only whether
@@ -39,7 +40,7 @@ use crate::worker_policy::{BindContext, BindError, WorkerGroupId, WorkerGroups};
 ///
 /// impl WorkerPolicy for OneGroupPolicy {
 ///     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-///         let group = context.groups().add();
+///         let group = context.groups().add("one-group");
 ///         let worker = group.add_worker();
 ///         _ = Builder::new()
 ///             .spawn(move || worker.run())
@@ -79,7 +80,7 @@ pub trait WorkerPolicy: Debug + 'static {
         Self: Sized;
 }
 
-/// Owns the state that selects task destinations for one completed pool.
+/// Selects a worker group for each task submitted to one pool.
 ///
 /// Schedulers can call this value concurrently and retain it until the pool shuts down, which is
 /// why `Send + Sync` and the unwind-safety traits are part of the contract. `Debug`
@@ -89,7 +90,7 @@ pub trait WorkerPolicy: Debug + 'static {
 /// creation and worker startup are cold paths and may retain or clone
 /// [`WorkerGroup`][crate::worker_policy::WorkerGroup] handles.
 pub trait BoundPolicy: Debug + Send + Sync + UnwindSafe + RefUnwindSafe + 'static {
-    /// Selects the destination for one submitted task that reaches routing.
+    /// Selects the worker group for a submitted task.
     ///
     /// Return an ID created by the supplied [`WorkerGroups`]. The scheduler calls this before
     /// admitting the task, so selection alone does not reserve queue capacity or guarantee that

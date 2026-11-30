@@ -1,19 +1,24 @@
 //! Submission, execution and shutdown diagnostics for each locality policy.
 
 use std::any::Any;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::mem::forget;
 use std::panic;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::spawn;
 
 use futures::executor::block_on;
 use new_zealand::nz;
 use testing::TracingCapture;
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
-use vicinal::worker_policy::WorkerPolicy;
+use vicinal::worker_policy::{
+    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+};
 
 use crate::fixtures::{PanickingPayload, pool};
 
-/// Exercises both destination formatters, priorities and task-panic payload representations.
+/// Exercises worker group descriptions, task priorities and task-panic payload representations.
 ///
 /// Tracing targets must follow their owning component so internal helpers share its log filters.
 pub(crate) fn exercise(capture: &TracingCapture) {
@@ -25,7 +30,6 @@ pub(crate) fn exercise(capture: &TracingCapture) {
         capture,
         WorkersPerProcessor::new(nz!(1)),
         "",
-        "Processor",
         [borrowed, Box::new(String::from("owned panic canary"))],
         &["borrowed panic canary", "owned panic canary"],
     );
@@ -33,15 +37,85 @@ pub(crate) fn exercise(capture: &TracingCapture) {
         capture,
         WorkersPerMemoryRegion::new(nz!(1)),
         "logging\ncanary",
-        "MemoryRegion",
         [Box::new(42_i32), Box::new(String::from("regional panic"))],
         &[],
     );
+    exercise_live_description(capture);
 
     exercise_payload_destruction();
     assert!(capture.snapshot().iter().any(|entry| {
         entry.contains("payload destruction failed") && entry.contains("vicinal::task:")
     }));
+}
+
+/// Formats the current value of policy state without allocating or freezing a description.
+#[derive(Clone)]
+struct LiveDescription {
+    revision: Arc<AtomicUsize>,
+}
+
+impl Display for LiveDescription {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(f, "live-{}", self.revision.load(Ordering::Acquire))
+    }
+}
+
+/// Supplies one group whose description observes state shared with the policy controller.
+#[derive(Debug)]
+struct LiveDescriptionPolicy {
+    revision: Arc<AtomicUsize>,
+}
+
+impl WorkerPolicy for LiveDescriptionPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add(LiveDescription {
+            revision: Arc::clone(&self.revision),
+        });
+        let worker = group.add_worker();
+        _ = spawn(move || worker.run());
+        Ok(BoundLiveDescriptionPolicy { group: group.id() })
+    }
+}
+
+/// Routes to the group created with the live diagnostic formatter.
+#[derive(Debug)]
+struct BoundLiveDescriptionPolicy {
+    group: WorkerGroupId,
+}
+
+impl BoundPolicy for BoundLiveDescriptionPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        self.group
+    }
+}
+
+/// Verifies later events format current state from the exact group created earlier.
+fn exercise_live_description(capture: &TracingCapture) {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let pool = pool(
+        LiveDescriptionPolicy {
+            revision: Arc::clone(&revision),
+        },
+        "live-description",
+    );
+    let scheduler = pool.scheduler();
+    block_on(scheduler.spawn(|| ())).unwrap();
+
+    revision.store(1, Ordering::Release);
+    block_on(scheduler.spawn(|| ())).unwrap();
+    drop(pool);
+
+    let snapshot = capture.snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|entry| { entry.contains("worker thread started") && entry.contains("live-0") })
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|entry| { entry.contains("executed task") && entry.contains("live-1") })
+    );
 }
 
 /// Exercises public task-error cleanup without recursively panicking in the tracing harness.
@@ -61,12 +135,11 @@ fn exercise_payload_destruction() {
     drop(pool);
 }
 
-/// Checks shared lifecycle events and the expected destination-specific `group` label.
+/// Checks shared lifecycle events and the policy-supplied diagnostic description.
 fn exercise_policy(
     capture: &TracingCapture,
     policy: impl WorkerPolicy,
     name: &str,
-    group: &str,
     payloads: [Box<dyn Any + Send>; 2],
     markers: &[&str],
 ) {
@@ -102,20 +175,22 @@ fn exercise_policy(
 
     let snapshot = capture.snapshot();
     let entries = snapshot.get(first_entry..).unwrap();
-    let group_field = format!("group={group}");
     let lifecycle_messages = [
         "worker thread started",
         "worker thread exiting",
         "executed task",
     ];
     for message in lifecycle_messages {
-        assert!(entries.iter().any(|entry| {
-            entry.contains(message)
-                && entry.contains("vicinal::pool_inner::inner:")
-                && entry.contains(&group_field)
-                && entry.contains("worker_index=")
-                && entry.contains("pool_id=")
-        }));
+        assert!(
+            entries.iter().any(|entry| {
+                entry.contains(message)
+                    && entry.contains("vicinal::pool_inner::inner:")
+                    && entry.contains("description=")
+                    && entry.contains("worker_index=")
+                    && entry.contains("pool_id=")
+            }),
+            "missing {message} lifecycle event in {entries:#?}"
+        );
     }
     for urgent in [false, true] {
         let urgent_field = format!("urgent={urgent}");

@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::num::NonZero;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread::spawn;
 
 use futures::executor::block_on;
@@ -9,11 +10,12 @@ use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 use testing::with_watchdog;
 
+use super::helpers::{affinity, pin, regional_hardware};
 use crate::policies::{WorkersPerMemoryRegion, WorkersPerSystem};
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{GroupId, Pool, Scheduler};
+use crate::{BuiltInWorkerPolicy, GroupId, Pool, Scheduler};
 
 /// Prepares one stable ID-only route for cached-group routing coverage.
 #[derive(Debug)]
@@ -21,7 +23,7 @@ struct SingleGroupPolicy;
 
 impl WorkerPolicy for SingleGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         let id = group.id();
 
         let affinity = context.hardware().processors();
@@ -55,7 +57,7 @@ struct ReentrantStartupPolicy {
 
 impl WorkerPolicy for ReentrantStartupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         assert!(
             group
                 .state()
@@ -172,10 +174,69 @@ fn cloning_empty_group_keeps_identity_and_adds_no_workers() {
         )))
         .build()
         .unwrap();
-    let group = pool.inner.groups.add();
+    let group = pool.inner.groups.add("");
     let id = group.id();
     let cloned = group.clone();
 
     assert_eq!(id, group.id());
     assert_eq!(cloned.worker_count(), 0);
+}
+
+#[test]
+fn concurrent_regional_additions_preserve_all_submitting_processors() {
+    assert_concurrent_additions(BuiltInWorkerPolicy::per_memory_region(nz!(1)), [1, 2]);
+}
+
+#[test]
+fn concurrent_system_additions_preserve_all_submitting_processors() {
+    assert_concurrent_additions(BuiltInWorkerPolicy::per_system(nz!(1)), [1, 8]);
+}
+
+fn assert_concurrent_additions(policy: BuiltInWorkerPolicy, processors: [u32; 2]) {
+    with_watchdog(move || {
+        let hardware = regional_hardware();
+        pin(&hardware, 0);
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(policy)
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let (entered, arrivals) = channel();
+        let (release, wait) = channel();
+        let running = scheduler.spawn({
+            let hardware = hardware.clone();
+            move || {
+                entered.send(affinity(&hardware)).unwrap();
+                wait.recv().unwrap();
+                affinity(&hardware)
+            }
+        });
+        assert_eq!(arrivals.recv().unwrap(), BTreeSet::from([0]));
+
+        let start = Arc::new(Barrier::new(3));
+        let submitters = processors.map(|processor| {
+            spawn({
+                let start = Arc::clone(&start);
+                let scheduler = scheduler.clone();
+                let hardware = hardware.clone();
+                move || {
+                    pin(&hardware, processor);
+                    start.wait();
+                    scheduler.spawn(move || affinity(&hardware))
+                }
+            })
+        });
+        start.wait();
+        let pending = submitters.map(|submitter| submitter.join().unwrap());
+
+        assert_eq!(pool.inner.runtime.active_workers(), 1);
+        release.send(()).unwrap();
+        assert_eq!(block_on(running).unwrap(), BTreeSet::from([0]));
+
+        let expected = BTreeSet::from([0, processors[0], processors[1]]);
+        for task in pending {
+            assert_eq!(block_on(task).unwrap(), expected);
+        }
+    });
 }

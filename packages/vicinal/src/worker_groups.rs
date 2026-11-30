@@ -1,24 +1,20 @@
 //! Dynamic registry and copyable routing identities for worker groups.
 
 use std::any::type_name;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
-#[cfg(test)]
-use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::ptr::NonNull;
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter as VecIntoIter;
 
 use crate::worker_policy::WorkerGroup;
-use crate::{GroupId, NEVER_POISONED, PoolRuntime, WorkerGroupState};
+use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 
 // The starting value is arbitrary: identities need uniqueness only, and a registry
 // receives its owner at construction rather than using a numeric initialization sentinel.
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Owns the worker-group destinations created for one pool.
+/// A registry of the worker groups in one pool.
 ///
 /// This is the registry a bound policy receives during routing. It can create new groups during
 /// binding or selection, and a retained clone can add groups later. Every group and
@@ -46,13 +42,15 @@ impl WorkerGroups {
                 owner,
                 runtime,
                 groups: Mutex::new(Vec::new()),
-                #[cfg(test)]
-                before_membership_selection: OnceLock::new(),
             }),
         }
     }
 
-    /// Adds one task destination and returns its participation and observation handle.
+    /// Creates a worker group with an owned diagnostic description.
+    ///
+    /// Vicinal formats the description when a diagnostic needs it. The text may change and need
+    /// not be unique; [`WorkerGroupId`] remains the routing identity. A string literal provides a
+    /// fixed description, and an empty string provides no descriptive text.
     ///
     /// To include a worker in binding-time readiness, reserve it with
     /// [`WorkerGroup::add_worker`] during binding before spawning its thread. Move the returned
@@ -60,16 +58,15 @@ impl WorkerGroups {
     ///
     /// # Panics
     ///
-    /// Panics after the pool has permanently failed. A cleanly shut-down registry can
-    /// still be used by a policy to construct and immediately abandon a submission.
+    /// Panics if the pool is poisoned. Clean shutdown alone does not prevent group creation.
     #[must_use]
     #[inline]
-    pub fn add(&self) -> WorkerGroup {
-        self.add_inner(None)
+    pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
+        self.add_inner(description)
     }
 
-    fn add_inner(&self, destination: Option<GroupId>) -> WorkerGroup {
-        let state = Arc::new(WorkerGroupState::new(destination));
+    fn add_inner(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
+        let state = Arc::new(WorkerGroupState::new(description));
         let id = WorkerGroupId {
             owner: self.inner.owner,
             state: NonNull::from(Arc::as_ref(&state)),
@@ -78,35 +75,19 @@ impl WorkerGroups {
             Arc::clone(&self.inner.runtime),
             GroupRegistration { id, state },
         );
-        #[cfg(test)]
-        if let Some(before_membership) = self.inner.before_membership_selection.get() {
-            assert!(
-                group
-                    .state()
-                    .before_membership_selection
-                    .set(Arc::clone(before_membership))
-                    .is_ok(),
-                "a newly created group has no membership hook"
-            );
-        }
-
         let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
         groups.push(group.clone());
 
         group
     }
 
-    pub(crate) fn add_for(&self, destination: GroupId) -> WorkerGroup {
-        self.add_inner(Some(destination))
-    }
-
-    /// Returns the current number of task destinations in this registry.
+    /// Returns the number of worker groups in this registry.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.groups.lock().expect(NEVER_POISONED).len()
     }
 
-    /// Returns whether this registry has no task destinations.
+    /// Returns whether this registry has no worker groups.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -143,20 +124,6 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_before_membership_selection(
-        &self,
-        hook: impl Fn() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
-    ) {
-        assert!(
-            self.inner
-                .before_membership_selection
-                .set(Arc::new(hook))
-                .is_ok(),
-            "test membership hook is installed once"
-        );
-    }
-
-    #[cfg(test)]
     pub(crate) fn initialized(&self) -> InitializedGroups<'_> {
         let ids = self
             .inner
@@ -171,35 +138,22 @@ impl WorkerGroups {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_or_init(&self, destination: GroupId) -> &WorkerGroupState {
-        self.resolve(self.group_id(destination))
+    pub(crate) fn sole_group(&self) -> WorkerGroup {
+        let groups = self.inner.groups.lock().expect(NEVER_POISONED);
+        let [group] = groups.as_slice() else {
+            panic!("the fixture requires exactly one existing worker group")
+        };
+        group.clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn group(&self, destination: GroupId) -> WorkerGroup {
-        let id = self.group_id(destination);
-        self.inner
-            .groups
-            .lock()
-            .expect(NEVER_POISONED)
-            .iter()
-            .find(|group| group.id() == id)
-            .expect("this ID came from the destination's group_id lookup in this registry")
-            .clone()
+    pub(crate) fn sole_state(&self) -> &WorkerGroupState {
+        self.resolve(self.sole_group().id())
     }
 
     #[cfg(test)]
-    pub(crate) fn group_id(&self, destination: GroupId) -> WorkerGroupId {
-        let existing = self
-            .inner
-            .groups
-            .lock()
-            .expect(NEVER_POISONED)
-            .iter()
-            .find(|group| group.state().destination == Some(destination))
-            .map(WorkerGroup::id);
-
-        existing.unwrap_or_else(|| self.add_for(destination).id())
+    pub(crate) fn add_synthetic(&self, description: &'static str) -> WorkerGroup {
+        self.add(description)
     }
 }
 
@@ -286,8 +240,6 @@ struct WorkerGroupsInner {
     owner: u64,
     runtime: Arc<PoolRuntime>,
     groups: Mutex<Vec<WorkerGroup>>,
-    #[cfg(test)]
-    before_membership_selection: OnceLock<Arc<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
 }
 
 #[cfg(test)]
@@ -338,12 +290,20 @@ mod tests {
     assert_not_impl_any!(WorkerGroups: Copy);
     assert_not_impl_any!(WorkerGroup: Copy);
 
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, _f: &mut Formatter<'_>) -> FmtResult {
+            panic!("ordinary group formatting must not call the policy description")
+        }
+    }
+
     #[test]
     fn foreign_group_id_is_rejected() {
         let hardware = || SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
         let first = Pool::builder().hardware(hardware()).build().unwrap();
         let second = Pool::builder().hardware(hardware()).build().unwrap();
-        let foreign = first.inner.groups.add().id();
+        let foreign = first.inner.groups.add("").id();
 
         assert_panics(|| second.inner.groups.resolve(foreign));
     }
@@ -352,7 +312,7 @@ mod tests {
     fn registry_and_group_handles_format() {
         let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
         let pool = Pool::builder().hardware(hardware).build().unwrap();
-        let group = pool.inner.groups.add();
+        let group = pool.inner.groups.add(PanickingDescription);
 
         _ = format!("{:?}", pool.inner.groups);
         _ = format!("{group:?}");
@@ -371,7 +331,7 @@ mod tests {
         assert!(groups.is_empty());
         assert_eq!(groups.len(), 0);
 
-        let group = groups.add();
+        let group = groups.add("");
         assert!(!groups.is_empty());
         assert_eq!(groups.len(), 1);
         assert_eq!(

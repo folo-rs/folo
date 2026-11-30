@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::spawn;
 
 use futures::FutureExt;
@@ -14,60 +14,7 @@ use many_cpus::{Processor, SystemHardware};
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{
-    BoundBuiltInPolicy, BuiltInWorkerPolicy, ErasedTaskHandle, Scheduler, SubmissionTarget,
-    VicinalTask, WorkerGroupState, init_task,
-};
-
-/// Retains the concrete built-in policy for white-box startup tests.
-#[derive(Clone, Debug)]
-pub(crate) struct TestBuiltInPolicy {
-    policy: BuiltInWorkerPolicy,
-    bound: Arc<Mutex<Option<Arc<BoundBuiltInPolicy>>>>,
-}
-
-impl TestBuiltInPolicy {
-    pub(crate) fn new(policy: BuiltInWorkerPolicy) -> Self {
-        Self {
-            policy,
-            bound: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub(crate) fn destination(&self, hardware: &SystemHardware) -> SubmissionTarget {
-        self.policy.destination(hardware)
-    }
-
-    pub(crate) fn install_test_group(
-        &self,
-        groups: &WorkerGroups,
-        hardware: &SystemHardware,
-        target: SubmissionTarget,
-    ) {
-        let affinity = hardware
-            .all_processors()
-            .to_builder()
-            .filter(|processor| {
-                processor.id() == target.processor && target.group.contains(processor)
-            })
-            .take_all()
-            .expect("a test target has one eligible processor");
-        self.bound
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("the builder binds a test policy before installation")
-            .install_test_group(&groups.group(target.group), self.policy.kind(), &affinity);
-    }
-}
-
-impl WorkerPolicy for TestBuiltInPolicy {
-    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let bound = Arc::new(self.policy.clone().bind_built_in(context)?);
-        *self.bound.lock().unwrap() = Some(Arc::clone(&bound));
-        Ok(bound)
-    }
-}
+use crate::{ErasedTaskHandle, Scheduler, VicinalTask, WorkerGroupState, init_task};
 
 /// Provides one stable group for tests unrelated to built-in topology routing.
 #[derive(Clone, Debug)]
@@ -99,7 +46,7 @@ impl TestPolicy {
     pub(crate) fn bind_test_policy(self, context: BindContext<'_>) -> Self {
         self.state
             .group
-            .set(context.groups().add())
+            .set(context.groups().add("test"))
             .expect("a test policy is bound once");
         self
     }
@@ -249,17 +196,6 @@ pub(crate) fn pin(hardware: &SystemHardware, processor: u32) {
         .take_all()
         .unwrap()
         .pin_current_thread_to();
-}
-
-/// Tracks cleanup of queued work after a worker fails its affinity refresh.
-pub(crate) struct CountOnDrop {
-    pub(crate) dropped: Arc<AtomicUsize>,
-}
-
-impl Drop for CountOnDrop {
-    fn drop(&mut self) {
-        self.dropped.fetch_add(1, Ordering::Release);
-    }
 }
 
 /// Exercises payload destructor failure without recursively unwinding the test harness.

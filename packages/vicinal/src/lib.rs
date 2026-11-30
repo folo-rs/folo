@@ -40,15 +40,14 @@
 //! locality groups as memory regions. A system with uniform memory access may contain only one
 //! region.
 //!
-//! A worker policy defines how tasks are distributed between worker threads and on which
-//! processors those threads may execute. The default processor-local policy creates worker
-//! threads for the processor that submits the first task. Work submitted from another processor
-//! uses another set of worker threads created for that processor. Implement custom policies with
+//! A worker policy selects a [worker group][worker_policy::WorkerGroup] for each task. Workers
+//! in a group take tasks from that group's queues. The default policy uses one worker group per
+//! submitting processor and pins its workers to that processor. Implement custom policies with
 //! the types in [`worker_policy`].
 //!
-//! [`policies::WorkersPerMemoryRegion`] creates one set of worker threads per submitting region.
+//! [`policies::WorkersPerMemoryRegion`] uses one worker group per submitting memory region.
 //! Submissions from processors in that region share those workers.
-//! [`policies::WorkersPerSystem`] creates one set of worker threads for the entire pool, so the
+//! [`policies::WorkersPerSystem`] uses one worker group for the entire pool, so the
 //! same workers handle submissions from every region.
 //!
 //! Placement and concurrency are separate choices. The worker count controls how many tasks may
@@ -100,10 +99,13 @@
 //!
 //! # Handling errors
 //!
-//! Worker-infrastructure failures stop and permanently poison the entire pool. Queued joined
-//! tasks return cancellation errors that retain their bodies; queued fire-and-forget tasks release
-//! their captures. Executing tasks may finish. Further submissions panic synchronously. A task
-//! panic remains a task result and does not poison the pool.
+//! Worker-infrastructure failures stop and permanently poison the entire pool. Vicinal emits an
+//! error event when the first failure occurs. Queued joined tasks return cancellation errors that
+//! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
+//! finish. The first submission to claim the failure resumes the original panic payload; later
+//! submissions use a generic poisoned-pool panic, including after pool destruction. Every
+//! `Scheduler::spawn*` variant shares this claim. Dropping the pool does not propagate either the
+//! original or cleanup panics. A task panic remains a task result and does not poison the pool.
 //!
 //! # Choosing a processor set
 //!
@@ -158,7 +160,7 @@ pub mod worker_policy;
 pub(crate) use build_error::EagerProcessorHardwareMismatch;
 pub use build_error::*;
 #[cfg(test)]
-pub(crate) use built_in_worker_policy::{BoundBuiltInPolicy, PolicyKind};
+pub(crate) use built_in_worker_policy::PolicyKind;
 pub(crate) use built_in_worker_policy::{BuiltInWorkerPolicy, validate_eager_processors};
 pub(crate) use constants::NEVER_POISONED;
 pub(crate) use group_id::*;

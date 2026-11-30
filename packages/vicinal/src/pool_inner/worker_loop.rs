@@ -1,18 +1,15 @@
-//! Worker-side affinity refresh and wake coordination around individual task execution.
+//! Worker-side policy updates and wake coordination around individual task execution.
 
-use std::sync::Arc;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
 use event_listener::{Listener, listener};
-use many_cpus::ProcessorSet;
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::{
-    IterationResult, NEVER_POISONED, PanicFailures, PoolRuntime, WorkerCore, WorkerGroupState,
-};
+use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState};
 
-/// Runs one worker through affinity refresh, task dispatch and wake/lost-notification handling.
+/// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
 ///
 /// Ref: docs/implementation.md, "Affinity and failure coordination".
 // A stripped or nonblocking worker loop can strand accepted work indefinitely.
@@ -22,21 +19,21 @@ pub(crate) fn worker_loop_with(
     state: &WorkerGroupState,
     worker_index: u32,
     mut revision: usize,
-    pin: impl FnMut(&ProcessorSet),
-) -> Result<(), PanicFailures> {
+    update: &mut Option<Box<dyn FnMut() + Send>>,
+) {
     let core = WorkerCore::new(
         &state.urgent_queue,
         &state.regular_queue,
         &state.shutdown_flag,
     );
-    let mut pin = pin;
-
     loop {
         if runtime.is_shutdown() {
             break;
         }
 
-        refresh_affinity(state, &mut revision, &mut pin);
+        if refresh_update(runtime, state, &mut revision, update).is_break() {
+            break;
+        }
 
         let outcome = core.run_one_iteration_with(
             || {
@@ -44,31 +41,27 @@ pub(crate) fn worker_loop_with(
                     return false;
                 }
 
-                refresh_affinity(state, &mut revision, &mut pin);
+                if refresh_update(runtime, state, &mut revision, update).is_break() {
+                    return false;
+                }
 
                 !runtime.is_shutdown()
             },
-            || runtime.stop_admission(),
-        )?;
+            |failures| runtime.fail(failures),
+        );
+        let Ok(outcome) = outcome else {
+            break;
+        };
 
         match outcome {
             IterationResult::ExecutedUrgent | IterationResult::ExecutedRegular => {
-                if let Some(group) = state.destination {
-                    trace!(
-                        target: POOL_LOG_TARGET,
-                        pool_id = runtime.pool_id(),
-                        group = ?group,
-                        worker_index,
-                        "executed task"
-                    );
-                } else {
-                    trace!(
-                        target: POOL_LOG_TARGET,
-                        pool_id = runtime.pool_id(),
-                        worker_index,
-                        "executed task"
-                    );
-                }
+                trace!(
+                    target: POOL_LOG_TARGET,
+                    pool_id = runtime.pool_id(),
+                    description = %state.description,
+                    worker_index,
+                    "executed task"
+                );
             }
             IterationResult::Shutdown => break,
             IterationResult::WaitingForWork => {
@@ -80,7 +73,7 @@ pub(crate) fn worker_loop_with(
                 if !state.urgent_queue.lock().expect(NEVER_POISONED).is_empty()
                     || !state.regular_queue.lock().expect(NEVER_POISONED).is_empty()
                     || state.shutdown_flag.load(Ordering::Acquire)
-                    || state.affinity_revision.load(Ordering::Acquire) != revision
+                    || state.update_revision.load(Ordering::Acquire) != revision
                 {
                     continue;
                 }
@@ -94,35 +87,157 @@ pub(crate) fn worker_loop_with(
             }
         }
     }
-    Ok(())
 }
 
-/// Applies a newly published shared affinity snapshot and advances this worker's local cursor.
+/// Applies a pending policy update and advances this worker's local cursor.
 ///
-/// The caller already holds a lifetime-protected state reference, so this path avoids searching
-/// the pool registry on every refresh. The revision/acquire pair establishes the immutable mask;
-/// pinning runs after the affinity read lock is released.
+/// The worker captures the request before invoking policy code. A request published during the
+/// callback therefore remains newer than the captured cursor and runs at the next boundary.
 #[cfg_attr(test, mutants::skip)]
-pub(crate) fn refresh_affinity(
+pub(crate) fn refresh_update(
+    runtime: &PoolRuntime,
     state: &WorkerGroupState,
     revision: &mut usize,
-    pin: impl FnOnce(&ProcessorSet),
-) {
-    if state.affinity_revision.load(Ordering::Acquire) == *revision {
-        return;
+    update: &mut Option<Box<dyn FnMut() + Send>>,
+) -> ControlFlow<()> {
+    loop {
+        if runtime.is_shutdown() {
+            return ControlFlow::Break(());
+        }
+
+        let latest = state.update_revision.load(Ordering::Acquire);
+        if latest == *revision {
+            return ControlFlow::Continue(());
+        }
+
+        if let Some(update) = update.as_deref_mut() {
+            update();
+        }
+        *revision = latest;
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{ErasedTaskHandle, VicinalTask, init_task};
+
+    /// Observes whether the final pending update ran before this dequeued task started.
+    struct ObserveUpdate {
+        applied: Arc<AtomicUsize>,
+        observed: Arc<AtomicUsize>,
     }
 
-    let (affinity, latest) = {
-        let affinity = state.affinity.read().expect(NEVER_POISONED);
-        (
-            Arc::clone(
-                affinity
-                    .as_ref()
-                    .expect("a revision publishes a nonempty mask"),
-            ),
-            state.affinity_revision.load(Ordering::Acquire),
-        )
-    };
-    pin(&affinity);
-    *revision = latest;
+    impl VicinalTask for ObserveUpdate {
+        fn call(self: Pin<&mut Self>) {
+            self.observed
+                .store(self.applied.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn update_published_during_post_dequeue_callback_precedes_task() {
+        let state = Arc::new(WorkerGroupState::new("updates"));
+        let applied = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        let task: ErasedTaskHandle = init_task(
+            slot,
+            ObserveUpdate {
+                applied: Arc::clone(&applied),
+                observed: Arc::clone(&observed),
+            },
+        );
+        state.regular_queue.lock().unwrap().push_back(task);
+        state.update_revision.store(1, Ordering::Release);
+
+        let mut revision = 0;
+        let mut calls = 0_u8;
+        let mut update: Option<Box<dyn FnMut() + Send>> = Some(Box::new({
+            let state = Arc::clone(&state);
+            let applied = Arc::clone(&applied);
+            move || {
+                calls = calls
+                    .checked_add(1)
+                    .expect("the test publishes only one nested update");
+                if calls == 1 {
+                    state.update_revision.fetch_add(1, Ordering::Release);
+                }
+                applied.store(calls.into(), Ordering::Release);
+            }
+        }));
+        let core = WorkerCore::new(
+            &state.urgent_queue,
+            &state.regular_queue,
+            &state.shutdown_flag,
+        );
+        let runtime = PoolRuntime::new(0, "updates".to_string(), None);
+
+        let outcome = core
+            .run_one_iteration_with(
+                || {
+                    assert!(
+                        refresh_update(&runtime, &state, &mut revision, &mut update).is_continue()
+                    );
+                    true
+                },
+                |_| panic!("the test task has no infrastructure failure"),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, IterationResult::ExecutedRegular);
+        assert_eq!(observed.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
+        let state = Arc::new(WorkerGroupState::new("shutdown-update"));
+        let runtime = PoolRuntime::new(0, "shutdown-update".to_string(), None);
+        let applied = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        state.regular_queue.lock().unwrap().push_back(init_task(
+            slot,
+            ObserveUpdate {
+                applied: Arc::clone(&applied),
+                observed: Arc::clone(&observed),
+            },
+        ));
+        state.update_revision.store(1, Ordering::Release);
+
+        let mut revision = 0;
+        let mut update: Option<Box<dyn FnMut() + Send>> = Some(Box::new({
+            let state = Arc::clone(&state);
+            let runtime = Arc::clone(&runtime);
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::Release);
+                state.update_revision.fetch_add(1, Ordering::Release);
+                runtime.stop_workers();
+            }
+        }));
+        let core = WorkerCore::new(
+            &state.urgent_queue,
+            &state.regular_queue,
+            &state.shutdown_flag,
+        );
+
+        let outcome = core
+            .run_one_iteration_with(
+                || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
+                |_| panic!("clean shutdown must not poison this test runtime"),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, IterationResult::Shutdown);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(observed.load(Ordering::Acquire), 0);
+        assert!(runtime.is_shutdown());
+    }
 }

@@ -18,7 +18,7 @@ testing::init_tracing!();
 
 #[test]
 fn tasks_execute_on_spawning_processor() {
-    // Repeated submissions exercise an established destination as well as its first startup.
+    // Repeated submissions exercise both first use and reuse of the processor's worker group.
     const TASKS_PER_PROCESSOR: usize = 5;
 
     with_watchdog(|| {

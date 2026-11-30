@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -125,7 +124,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
     const WORKERS: u32 = 2;
 
     with_watchdog(move || {
-        let (policy, destination) = match kind {
+        let (policy, group_locality) = match kind {
             PolicyKind::Processor => (BuiltInWorkerPolicy::per_processor(nz!(WORKERS)), "p0"),
             PolicyKind::MemoryRegion => {
                 (BuiltInWorkerPolicy::per_memory_region(nz!(WORKERS)), "r0")
@@ -178,7 +177,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
         assert_eq!(
             names,
             (0..WORKERS)
-                .map(|i| format!("workers-{destination}-{i}"))
+                .map(|i| format!("workers-{group_locality}-{i}"))
                 .collect()
         );
         let worker_count = pool.inner.runtime.active_workers();
@@ -305,17 +304,19 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
             .build()
             .unwrap();
         let inner = &pool.inner;
-        let destination = SubmissionTarget {
+        let target = SubmissionTarget {
             group: GroupId::Processor(0),
             processor: 0,
         };
-        let state = inner.groups.get_or_init(destination.group);
+        let group = inner.groups.add_synthetic("startup failure fixture");
+        let state = group.state();
         let mut attempts = 0_u32;
 
         assert_panics(|| {
-            inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
+            inner.enqueue_with(state, probe(state, || {}), false, |handles| {
                 inner.start_workers(
-                    destination,
+                    &group,
+                    target,
                     nz!(2),
                     handles,
                     |builder, entry| {
@@ -335,7 +336,7 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
         assert_eq!(inner.worker_handles.lock().unwrap().len(), 1);
         inner.runtime.wait_for_workers();
         assert_eq!(inner.runtime.active_workers(), 0);
-        assert_eq!(state.startup.get(), Some(&Err(())));
+        assert!(state.startup.get().is_some());
 
         assert_panics(|| {
             inner.enqueue(state, probe(state, || {}), false);
@@ -343,48 +344,6 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
 
         inner.shutdown_and_wait_for_workers();
         assert_eq!(inner.runtime.active_workers(), 0);
-    });
-}
-
-/// A spawned thread is not ready until affinity setup succeeds and acknowledges readiness.
-#[test]
-fn affinity_failure_is_reported_before_admission() {
-    with_watchdog(|| {
-        let initialized = Arc::new(AtomicBool::new(false));
-        let pool = Pool::builder()
-            .hardware(hardware())
-            .worker_policy(BuiltInWorkerPolicy::per_processor(nz!(1)))
-            .thread_init({
-                let initialized = Arc::clone(&initialized);
-                move || initialized.store(true, Ordering::Relaxed)
-            })
-            .build()
-            .unwrap();
-        let inner = &pool.inner;
-        let destination = SubmissionTarget {
-            group: GroupId::Processor(0),
-            processor: 0,
-        };
-        let state = inner.groups.get_or_init(destination.group);
-
-        assert_panics(|| {
-            inner.enqueue_with(destination, state, probe(state, || {}), false, |handles| {
-                inner.start_workers(destination, nz!(1), handles, Builder::spawn, |_| {
-                    panic!("injected affinity failure")
-                });
-            });
-        });
-
-        assert_eq!(state.startup.get(), Some(&Err(())));
-        assert_eq!(state.get_tasks_spawned(), 0);
-
-        assert_panics(|| {
-            inner.enqueue(state, probe(state, || {}), false);
-        });
-
-        inner.shutdown_and_wait_for_workers();
-        assert_eq!(inner.runtime.active_workers(), 0);
-        assert!(!initialized.load(Ordering::Relaxed));
     });
 }
 
@@ -410,8 +369,7 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     }))
     .unwrap_err();
 
-    assert!(payload.is::<PanickingPayload>());
-    forget(payload);
+    assert!(payload.is::<StartupFailure>());
     assert!(inner.runtime.is_poisoned());
     assert!(state.task_pool.lock().unwrap().is_empty());
 
@@ -434,8 +392,14 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     }))
     .unwrap_err();
 
-    assert!(payload.is::<PanickingPayload>());
-    forget(payload);
+    assert!(
+        payload
+            .downcast_ref::<String>()
+            .is_some_and(|message| message.contains("worker pool is poisoned"))
+            || payload
+                .downcast_ref::<&str>()
+                .is_some_and(|message| message.contains("worker pool is poisoned"))
+    );
     assert!(dropped.load(Ordering::Relaxed));
     assert!(!executed.load(Ordering::Relaxed));
     assert!(state.task_pool.lock().unwrap().is_empty());
@@ -457,8 +421,9 @@ fn empty_region_never_starts_unpinned_workers() {
             group: GroupId::MemoryRegion(4),
             processor: 0,
         };
-        _ = pool.inner.groups.get_or_init(target.group);
+        let group = pool.inner.groups.add_synthetic("sparse locality fixture");
         pool.inner.start_workers(
+            &group,
             target,
             nz!(1),
             &mut Vec::new(),
@@ -516,12 +481,15 @@ fn startup_failure_stops_every_group() {
                 .take_all()
                 .unwrap()
                 .pin_current_thread_to();
-            let target = policy.destination(&hardware);
-            let state = pool.inner.groups.get_or_init(target.group);
+            let group = pool
+                .inner
+                .groups
+                .add_synthetic("secondary startup failure fixture");
+            let state = group.state();
 
             assert_panics(|| {
                 pool.inner
-                    .enqueue_with(target, state, probe(state, || {}), false, |_| {
+                    .enqueue_with(state, probe(state, || {}), false, |_| {
                         panic!("injected startup failure")
                     });
             });

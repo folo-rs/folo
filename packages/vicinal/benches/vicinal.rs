@@ -92,7 +92,7 @@ fn initialization(criterion: &mut Criterion, one_processor: &ProcessorSet) {
 
     for (name, eager) in [("lazy", false), ("eager", true)] {
         let builder = || {
-            // Fix the destination capacity to match the dispatch comparison, independently
+            // Fix the number of workers per group to match the dispatch comparison, independently
             // of future changes to the library default. No application initializer is installed.
             let builder = Pool::builder().worker_policy(WorkersPerProcessor::new(nz!(2_u32)));
             if eager {
@@ -617,7 +617,7 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
     // A single submitter is the control; competing submitters expose regional queue contention.
     for callers in [1_usize, 2] {
         group.bench_function(format!("callers/{callers}"), |b| {
-            // Keep destination worker capacity fixed across submitter counts to isolate
+            // Keep the worker count per group fixed across submitter counts to isolate
             // producer contention.
             let pool = Pool::builder()
                 .worker_policy(WorkersPerMemoryRegion::new(nz!(2_u32)))

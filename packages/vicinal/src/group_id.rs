@@ -2,7 +2,7 @@ use std::fmt;
 
 use many_cpus::{MemoryRegionId, Processor, ProcessorId};
 
-/// Carries the sampled destination through allocation, startup, queueing and diagnostics.
+/// Identifies a built-in worker group by the processor, memory region or system it serves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GroupId {
     Processor(ProcessorId),
@@ -11,8 +11,8 @@ pub(crate) enum GroupId {
 }
 
 impl GroupId {
-    // Incorrect membership prevents routing from finding its sampled processor, so workers never
-    // satisfy the readiness handshakes that depend on this destination.
+    // Excluding the sampled processor prevents worker startup and can strand tests waiting
+    // for a worker to initialize.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn contains(self, processor: &Processor) -> bool {
         match self {
@@ -33,7 +33,7 @@ impl fmt::Display for GroupId {
     }
 }
 
-/// A destination and its submitting CPU, derived from one topology observation.
+/// The submitting processor and the group selected from the same topology observation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SubmissionTarget {
     pub(crate) group: GroupId,

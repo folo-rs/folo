@@ -8,7 +8,7 @@ use new_zealand::nz;
 use vicinal::Pool;
 use vicinal::worker_policy::WorkerPolicy;
 
-/// Provides deterministic simulated destinations for locality scenarios without real OS affinity.
+/// Supplies a pool with simulated processor topology so tracing tests need no OS affinity.
 pub(crate) fn pool(policy: impl WorkerPolicy, name: &str) -> Pool {
     let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
     Pool::builder()

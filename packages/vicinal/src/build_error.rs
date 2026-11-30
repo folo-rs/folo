@@ -6,7 +6,7 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use ohno::OhnoCore;
 
 use crate::worker_policy::BindError;
-use crate::{discard_panic, extract_panic_message};
+use crate::{discard_panic_safely, extract_panic_message};
 
 /// Aggregates failures that prevent a configured pool from completing construction.
 ///
@@ -31,7 +31,7 @@ impl RefUnwindSafe for BuildError {}
 impl BuildError {
     pub(crate) fn from_panic(payload: Box<dyn Any + Send>) -> Self {
         let error = BuildPanicked::new(extract_panic_message(&payload));
-        discard_panic(payload);
+        discard_panic_safely(payload);
         error.into()
     }
 }

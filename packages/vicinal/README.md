@@ -13,9 +13,10 @@ the calling thread's current logical processor; this is the task's submitting pr
 Tasks execute synchronously on that processor by default.
 A regional policy shares a fixed worker count across submitting processors in each memory
 region. A system policy shares a fixed count across all submitting processors, regardless
-of region. The pool coordinates worker participation and the queues shared by schedulers.
-Built-in policies start workers on first use of a destination by default. Opt into eager
-initialization to prepare selected destinations during pool construction.
+of region. A worker group owns the queues from which its workers take tasks.
+By default, built-in policies start a group's workers on the first submission to that group.
+Eager initialization starts the groups for the selected processors during pool construction.
+Lazy submission does not wait for a started worker to enter the pool or finish initialization.
 
 ## Example
 
@@ -91,10 +92,11 @@ async fn system_wide() -> Result<(), AppError> {
 ```
 
 The regional count is per region, not per processor. The system count is per pool, not per
-region. Shared workers start with the eagerly selected processors in their destination,
-or on the first submitting processor.
-New submitting processors expand the destination's permitted set without adding
-workers; processors neither selected nor submitting remain excluded.
+region. Regional and system policies can route multiple submitting processors to one shared
+group. Its initial affinity is the eager selection for that group, or the first submitting
+processor if the group starts lazily. Submissions from new processors
+expand the group's permitted set without adding workers; processors neither selected nor
+submitting remain excluded.
 Membership is per pool and cumulative.
 Workers refresh affinity at task boundaries, without preempting running tasks. They may
 move within their permitted set even during one task. Regional workers never steal work from
@@ -118,11 +120,19 @@ existing workers can drain the backlog. It has no maximum worker count and never
 Policy selection happens before admission, so `queue_len()` reports existing backlog rather
 than reserving capacity for the current task.
 
+Every group is created with a required `Display` description through
+`WorkerGroups::add(description)`.
+Descriptions render on demand in tracing events but do not route tasks and need not be unique or
+fixed. Use `""` when no text is desired. Configure a worker with
+`Worker::on_update(callback)` to apply policy-owned state on entry and at task boundaries. Change
+the state before calling `WorkerGroup::enqueue_update()`; Vicinal wakes idle workers without
+waiting for them or interrupting a running task.
+
 ## Eager initialization
 
 [`PoolBuilder::eager(processors)`] takes ownership of a nonempty `ProcessorSet` from the pool's
 hardware instance without starting any workers. [`PoolBuilder::build()`] binds the policy with
-that selection. Built-in policies start the configured workers for the selected destinations.
+that selection. Built-in policies start the configured number of workers in each selected group.
 The calling thread's affinity remains unchanged.
 Custom policies create their own threads and may ignore the selection. They must run or drop
 each [`Worker`] reserved during `bind()`, without waiting for `build()` to return. Before
@@ -140,7 +150,7 @@ same-pool work or shut down their pool. Initializers for binding-time workers mu
 on `build()` returning, including to publish the pool's scheduler.
 
 The selection is initial membership, not a permanent limit. Later submissions from other eligible
-processors still create missing destinations or expand shared affinity. Choose a processor set
+processors create missing worker groups or expand a shared group's affinity. Choose a processor set
 once and reuse it for the application and pool rather than independently choosing quota-sized
 subsets. Eager construction prepares workers, not task-specific allocations or application caches.
 
@@ -187,11 +197,14 @@ Await required work before dropping the pool.
 Do not release the last pool owner from one of its worker callbacks; capture a scheduler
 for follow-up submissions and retain the pool owner until required work finishes.
 
-Infrastructure failures, including worker startup and affinity refresh, log the failure
-and stop the entire pool. Queued joined tasks are cancelled recoverably; queued fire-and-forget
-tasks release their captures. Executing tasks may finish.
-The pool remains poisoned and every later submission panics synchronously, including
-after the pool is dropped. Task panics do not poison the pool.
+Infrastructure failures, including worker startup and affinity refresh, log an error at the
+failure site and stop the entire pool. Queued joined tasks are cancelled recoverably; queued
+fire-and-forget tasks release their captures. Executing tasks may finish.
+
+The pool remains poisoned after its owner is dropped. The first submission to claim the
+failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.
+The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool never propagates the
+original panic or cleanup failures. Task panics do not poison the pool.
 
 ## Platform support
 

@@ -26,7 +26,7 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
             BuiltInWorkerPolicy::per_memory_region(nz!(WORKERS)),
         ] {
             let hardware = hardware();
-            let target = policy.destination(&hardware);
+            let target = policy.submission_target(&hardware);
             let initialized = Arc::new(AtomicUsize::new(0));
             let (failed, failure) = channel();
             let pool = Pool::builder()
@@ -49,14 +49,16 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
 
             let inner = Arc::clone(&pool.inner);
             let scheduler = pool.scheduler();
-            let state = inner.groups.get_or_init(target.group);
+            let group = inner.groups.add_synthetic("sibling startup fixture");
+            let state = group.state();
             let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
             let mut spawned = 0_u32;
 
             // Admission may observe the concurrent failure or finish before poisoning is published.
             let submission = catch_unwind(AssertUnwindSafe(|| {
-                inner.enqueue_with(target, state, init_task(slot, NoopTask), false, |handles| {
+                inner.enqueue_with(state, init_task(slot, NoopTask), false, |handles| {
                     inner.start_workers(
+                        &group,
                         target,
                         nz!(WORKERS),
                         handles,
@@ -178,7 +180,7 @@ fn shutdown_waits_for_failure_publication_to_finish() {
         assert_eq!(shutdown_completion.try_recv(), Err(TryRecvError::Empty));
 
         release_failure.send(()).unwrap();
-        assert!(shutdown.join().unwrap().is_err());
+        shutdown.join().unwrap().unwrap();
         worker.join().unwrap();
         assert_eq!(count_before_run, 0);
         assert_eq!(count_during_initialization, 1);

@@ -41,7 +41,7 @@ struct FailingBindingPolicy {
 impl WorkerPolicy for FailingBindingPolicy {
     fn bind(mut self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         if let Some(worker) = self.worker.take() {
-            worker.start(context.groups().add());
+            worker.start(context.groups().add(""));
         }
 
         // Run the fixture's destructor before allocating the error so a panic cannot strand it
@@ -148,7 +148,7 @@ struct PanickingBoundDropPolicy {
 
 impl WorkerPolicy for PanickingBoundDropPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let worker = context.groups().add().add_worker();
+        let worker = context.groups().add("").add_worker();
         _ = spawn(move || worker.run());
         Ok(self)
     }
@@ -176,7 +176,7 @@ struct StartupFailurePolicy {
 
 impl WorkerPolicy for StartupFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         *self.worker_observer.lock().unwrap() = Some(group.clone());
         let (returned, ready) = {
             let mut ready = self.ready.lock().unwrap();
@@ -209,7 +209,7 @@ struct ReturningFailurePolicy;
 
 impl WorkerPolicy for ReturningFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         let (events, failure) = channel();
         assert!(
             group
@@ -243,7 +243,7 @@ struct EagerCustomPolicy;
 
 impl WorkerPolicy for EagerCustomPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         for _ in 0..2 {
             _ = spawn({
                 let worker = group.add_worker();
@@ -275,7 +275,7 @@ struct DroppedWorkerPolicy {
 
 impl WorkerPolicy for DroppedWorkerPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add();
+        let group = context.groups().add("");
         group.observe_binding_wait(self.waiting);
         self.reserved.send(group.add_worker()).unwrap();
         Ok(BoundCustomPolicy { group: group.id() })
@@ -438,10 +438,42 @@ fn eager_rejection_prioritizes_initializer_drop_panic() {
 }
 
 #[test]
-fn worker_failure_prioritizes_bound_policy_drop_panic() {
-    /// Distinguishes the worker initializer failure from policy cleanup.
-    struct InitializationFailure;
+fn binding_error_reports_initializer_cleanup_panic() {
+    struct BindingInitializerDrop {
+        dropped: Sender<()>,
+    }
 
+    impl Drop for BindingInitializerDrop {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+            panic_any("initializer cleanup canary");
+        }
+    }
+
+    let (dropped, initializer_dropped) = channel();
+    let marker = BindingInitializerDrop { dropped };
+    let error = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(FailingBindingPolicy {
+            worker: None,
+            dropped: None,
+        })
+        .thread_init(move || {
+            _ = &marker;
+        })
+        .build()
+        .unwrap_err();
+
+    initializer_dropped.recv().unwrap();
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("initializer cleanup canary"));
+}
+
+#[test]
+fn worker_failure_survives_bound_policy_drop_panic() {
     let (dropped, policy_dropped) = channel();
     let builder = Pool::builder()
         .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
@@ -449,18 +481,16 @@ fn worker_failure_prioritizes_bound_policy_drop_panic() {
             nz!(1),
         )))
         .worker_policy(PanickingBoundDropPolicy { dropped })
-        .thread_init(|| panic_any(InitializationFailure));
+        .thread_init(|| panic_any("worker initializer canary"));
 
-    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
+    let error = builder.build().unwrap_err();
     policy_dropped.recv().unwrap();
-    assert!(payload.is::<PolicyDropFailure>());
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("worker initializer canary"));
 }
 
 #[test]
-fn worker_failure_prioritizes_initializer_drop_panic() {
-    /// Distinguishes the worker initializer failure from destructor cleanup.
-    struct InitializationFailure;
-
+fn worker_failure_survives_initializer_drop_panic() {
     let (dropped, initializer_dropped) = channel();
     let marker = PanickingInitializerDrop { dropped };
     let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
@@ -476,13 +506,14 @@ fn worker_failure_prioritizes_initializer_drop_panic() {
         })
         .thread_init(move || {
             _ = &marker;
-            panic_any(InitializationFailure);
+            panic_any("worker initializer canary");
         });
 
-    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
+    let error = builder.build().unwrap_err();
     initializer_dropped.recv().unwrap();
     drop(observer);
-    assert!(payload.is::<PolicyDropFailure>());
+    let panic = error.find_source::<BuildPanicked>().unwrap();
+    assert!(panic.to_string().contains("worker initializer canary"));
 }
 
 #[test]

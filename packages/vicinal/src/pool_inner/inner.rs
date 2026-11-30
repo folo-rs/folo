@@ -1,6 +1,6 @@
 //! Shared pool ownership, policy binding and terminal cleanup.
 
-use std::any::{Any, type_name};
+use std::any::type_name;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
@@ -10,18 +10,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-use std::thread::Result as ThreadResult;
 #[cfg(test)]
 use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
-use tracing::error;
 
-use crate::worker_policy::{BindContext, BoundPolicy, WorkerGroups, WorkerPolicyBinding};
-use crate::{
-    BuildError, PanicFailures, PoolRuntime, ThreadInit, extract_panic_message,
-    validate_eager_processors,
+#[cfg(test)]
+use crate::worker_policy::WorkerGroup;
+use crate::worker_policy::{
+    BindContext, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicyBinding,
 };
+use crate::{BuildError, PanicFailures, PoolRuntime, ThreadInit, validate_eager_processors};
 #[cfg(test)]
 use crate::{SubmissionTarget, WorkerEntry};
 
@@ -36,7 +35,7 @@ pub(crate) struct PoolInner {
     #[cfg(test)]
     // Test fixtures own these OS-thread handles independently of pool participation.
     pub(crate) worker_handles: Mutex<Vec<JoinHandle<()>>>,
-    pub(crate) policy: Box<dyn BoundPolicy>,
+    policy: Option<Box<dyn BoundPolicy>>,
     // Identifies the bound policy in diagnostics without invoking its formatter.
     policy_type: &'static str,
     pub(crate) runtime: Arc<PoolRuntime>,
@@ -98,7 +97,9 @@ impl PoolInner {
         // an already-poisoned pool.
         if runtime.is_poisoned() {
             runtime.wait_for_workers();
-            drop(policy);
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy))) {
+                runtime.fail(PanicFailures::new(payload));
+            }
             let error = runtime_build_error(&runtime)
                 .expect("poisoned construction retains the selected primary failure");
             return Err(error);
@@ -111,13 +112,13 @@ impl PoolInner {
             hardware: hardware.clone(),
             #[cfg(test)]
             worker_handles: Mutex::new(Vec::new()),
-            policy,
+            policy: Some(policy),
             policy_type,
             runtime,
         })
     }
 
-    #[cfg_attr(test, mutants::skip)]
+    #[cfg(test)]
     pub(crate) fn stop_admission(&self) {
         self.runtime.stop_admission();
     }
@@ -125,38 +126,30 @@ impl PoolInner {
     #[cfg(test)]
     pub(crate) fn start_workers(
         self: &Arc<Self>,
+        group: &WorkerGroup,
         target: SubmissionTarget,
         count: NonZero<u32>,
         handles: &mut Vec<JoinHandle<()>>,
         spawn: impl FnMut(Builder, WorkerEntry) -> io::Result<JoinHandle<()>>,
         pin: impl Fn(&ProcessorSet) + Clone + Send + 'static,
     ) {
-        let destination = target.group;
+        let locality = target.group;
         let affinity = self
             .hardware
             .all_processors()
             .to_builder()
-            .filter(|processor| {
-                processor.id() == target.processor && destination.contains(processor)
-            })
+            .filter(|processor| processor.id() == target.processor && locality.contains(processor))
             .take_all()
-            .unwrap_or_else(|| panic!("no eligible processors for worker group {destination:?}"));
-        let group = self.groups.group(destination);
-        group.start_workers_with(destination, &Arc::new(affinity), count, handles, spawn, pin);
+            .unwrap_or_else(|| panic!("no eligible processors for worker group {locality:?}"));
+        group.start_workers_with(locality, &Arc::new(affinity), count, handles, spawn, pin);
     }
 
-    /// Terminates admission, drains accepted work and propagates the selected primary failure.
-    ///
-    /// Ref: docs/implementation.md, "Task storage" and "Affinity and failure coordination".
-    #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn poison(&self, failure: Box<dyn Any + Send>, cleanup: Option<PanicFailures>) -> ! {
-        let mut failures = self.runtime.fail_for_submission(failure, cleanup);
-        self.runtime.drain_groups(|result| {
-            if let Some(cleanup) = cleanup_failure(result, &self.runtime) {
-                failures.append(cleanup);
-            }
-        });
-        failures.resume();
+    /// Selects a route through the immutable bound policy without exposing its ownership slot.
+    pub(crate) fn select_group(&self) -> WorkerGroupId {
+        self.policy
+            .as_deref()
+            .expect("the bound policy remains owned until the last pool handle is destroyed")
+            .select_group(&self.groups)
     }
 
     /// Publishes shutdown, contains queue cleanup and waits for all participating workers.
@@ -167,25 +160,30 @@ impl PoolInner {
     pub(crate) fn shutdown_and_wait_for_workers(&self) {
         self.runtime.stop_workers();
 
-        let mut failures = self.runtime.take_failure();
-        if let Some(retained) = &mut failures {
-            report_cleanup_failure(retained);
-        }
         self.runtime.drain_groups(|result| {
-            if let Some(cleanup) = cleanup_failure(result, &self.runtime) {
-                PanicFailures::accumulate(&mut failures, cleanup);
+            if let Err(payload) = result {
+                self.runtime.fail(PanicFailures::new(payload));
             }
         });
         self.runtime.wait_for_workers();
 
-        if let Some(mut retained) = self.runtime.take_failure() {
-            report_cleanup_failure(&mut retained);
-            PanicFailures::accumulate(&mut failures, retained);
-        }
+        self.runtime.drain_groups(|result| {
+            if let Err(payload) = result {
+                self.runtime.fail(PanicFailures::new(payload));
+            }
+        });
+        self.runtime.release_thread_init();
+    }
+}
 
-        if let Some(failures) = failures {
-            failures.resume();
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        if let Some(policy) = self.policy.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy)))
+        {
+            self.runtime.fail(PanicFailures::new(payload));
         }
+        self.runtime.release_thread_init();
     }
 }
 
@@ -209,9 +207,9 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
-    let failure = runtime.take_failure();
     runtime.release_thread_init();
-    failure.map(|failures| BuildError::from_panic(failures.into_latest()))
+    let failure = runtime.take_failure();
+    failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -223,24 +221,4 @@ impl Debug for PoolInner {
             .field("policy_type", &self.policy_type)
             .finish_non_exhaustive()
     }
-}
-
-/// Records each cleanup failure and continues the required terminal-state cleanup.
-fn cleanup_failure(result: ThreadResult<()>, runtime: &PoolRuntime) -> Option<PanicFailures> {
-    let payload = result.err()?;
-    runtime.stop_admission();
-    let mut failures = PanicFailures::new(payload);
-    report_cleanup_failure(&mut failures);
-    Some(failures)
-}
-
-/// Reports cleanup failures without letting a tracing panic bypass remaining cleanup.
-// This function changes only emitted diagnostics; the dedicated tracing integration target covers
-// the event that the library-only mutation boundary cannot observe.
-#[cfg_attr(test, mutants::skip)]
-fn report_cleanup_failure(failures: &mut PanicFailures) {
-    let message = extract_panic_message(failures.latest());
-    failures.record_diagnostic(|| {
-        error!(message, "failure during worker pool cleanup");
-    });
 }

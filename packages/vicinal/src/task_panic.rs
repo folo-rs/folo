@@ -1,43 +1,46 @@
 //! Panic payload ownership and bounded disposal during task and pool cleanup.
 
 use std::any::Any;
-use std::mem::replace;
+use std::collections::VecDeque;
+use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use tracing::error;
 
 use crate::TASK_LOG_TARGET;
 
-/// Defers panic-payload destruction until the boundary finishes its recovery work.
+// Ordinary payload chains require at most a few attempts. This finite budget prevents a
+// deliberately recursive destructor from turning terminal cleanup into an unbounded panic loop.
+const PANIC_DISPOSAL_ATTEMPTS: usize = 8;
+
+/// Retains the first infrastructure panic through terminal cleanup and reporting.
 ///
-/// Failure handling can itself panic, for example while dropping task captures or formatting
-/// diagnostics. Those new failures must supersede the earlier failure, but dropping the captured
-/// payloads can also panic. Keeping every payload alive lets the boundary first stop admission,
-/// drain queues and wait for participating workers. Only then does it release superseded payloads
-/// and resume the latest failure. This prevents destructor panics from interrupting terminal-state
-/// cleanup while preserving each caught panic until its destruction is safe.
+/// Later failures remain secondary diagnostics. They never replace the original cause or
+/// interrupt cleanup while their payloads are being destroyed.
 #[derive(Debug)]
 pub(crate) struct PanicFailures {
-    earlier: Vec<Box<dyn Any + Send>>,
-    latest: Box<dyn Any + Send>,
+    primary: Option<Box<dyn Any + Send>>,
+    secondary: Vec<Box<dyn Any + Send>>,
 }
 
 impl PanicFailures {
     pub(crate) fn new(payload: Box<dyn Any + Send>) -> Self {
         Self {
-            earlier: Vec::new(),
-            latest: payload,
+            primary: Some(payload),
+            secondary: Vec::new(),
         }
     }
 
-    pub(crate) fn latest(&self) -> &Box<dyn Any + Send> {
-        &self.latest
+    pub(crate) fn primary(&self) -> &Box<dyn Any + Send> {
+        self.primary
+            .as_ref()
+            .expect("a failure owner keeps its primary payload until extraction")
     }
 
     /// Appends later failures without running any payload destructors.
     pub(crate) fn append(&mut self, mut later: Self) {
-        self.push(later.latest);
-        self.earlier.append(&mut later.earlier);
+        self.secondary.extend(later.primary.take());
+        self.secondary.append(&mut later.secondary);
     }
 
     /// Records failure at a boundary where cleanup may also succeed.
@@ -52,25 +55,36 @@ impl PanicFailures {
     /// Lets diagnostics fail independently of the remaining cleanup work.
     pub(crate) fn record_diagnostic(&mut self, diagnostic: impl FnOnce()) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(diagnostic)) {
-            self.push(payload);
+            self.secondary.push(payload);
         }
     }
 
-    /// Releases superseded payloads once the owning boundary has completed cleanup.
-    pub(crate) fn into_latest(self) -> Box<dyn Any + Send> {
-        for payload in self.earlier {
-            drop(payload);
-        }
-        self.latest
+    /// Releases secondary payloads while transferring the original panic to its observer.
+    pub(crate) fn into_primary(self) -> Box<dyn Any + Send> {
+        let mut this = self;
+        this.primary
+            .take()
+            .expect("the original failure remains owned until extraction")
     }
 
-    /// Propagates after cleanup, allowing a payload destructor panic to take precedence.
+    /// Propagates the original cause after cleanup.
     pub(crate) fn resume(self) -> ! {
-        resume_unwind(self.into_latest());
+        resume_unwind(self.into_primary());
     }
 
-    fn push(&mut self, payload: Box<dyn Any + Send>) {
-        self.earlier.push(replace(&mut self.latest, payload));
+    fn discard_payloads(&mut self) {
+        if let Some(payload) = self.primary.take() {
+            discard_panic_safely(payload);
+        }
+        for payload in self.secondary.drain(..) {
+            discard_panic_safely(payload);
+        }
+    }
+}
+
+impl Drop for PanicFailures {
+    fn drop(&mut self) {
+        self.discard_payloads();
     }
 }
 
@@ -122,10 +136,10 @@ pub(crate) fn extract_panic_message(payload: &Box<dyn Any + Send>) -> String {
     }
 }
 
-/// Drops a captured panic and re-raises a destructor panic after reporting it.
+/// Drops a captured panic without allowing its destructor or diagnostics to unwind.
 // The tracing integration target asserts the diagnostic emitted on this path. A no-op still drops
-// the argument, so library-only mutation tests cannot distinguish reporting from ordinary argument
-// destruction without installing a competing subscriber.
+// the argument, so library-only mutation tests cannot distinguish reporting from ordinary
+// argument destruction without installing a competing subscriber.
 #[cfg_attr(test, mutants::skip)]
 pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
     if let Err(replacement) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
@@ -137,6 +151,43 @@ pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
             );
         });
         failures.resume();
+    }
+}
+
+/// Drops an infrastructure payload without allowing secondary destruction to escape the owner.
+pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
+    let mut current = Some(payload);
+    let mut pending = VecDeque::new();
+
+    for _ in 0..PANIC_DISPOSAL_ATTEMPTS {
+        let Some(payload) = current.take().or_else(|| pending.pop_front()) else {
+            return;
+        };
+        let replacement = catch_unwind(AssertUnwindSafe(|| drop(payload))).err();
+        let Some(replacement) = replacement else {
+            continue;
+        };
+
+        let message = extract_panic_message(&replacement);
+        pending.push_back(replacement);
+        if let Err(diagnostic) = catch_unwind(AssertUnwindSafe(|| {
+            error!(
+                target: TASK_LOG_TARGET,
+                message,
+                "panic payload destruction failed"
+            );
+        })) {
+            pending.push_back(diagnostic);
+        }
+    }
+
+    if let Some(payload) = current {
+        forget(payload);
+    }
+    for payload in pending {
+        // The payload crossed the exceptional-disposal budget. Forgetting this terminal
+        // remainder prevents another destructor from escaping or recursively extending cleanup.
+        forget(payload);
     }
 }
 
@@ -164,7 +215,7 @@ mod tests {
     use std::any::Any;
     use std::panic::panic_any;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -193,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_callback_runs_and_its_panic_becomes_primary() {
+    fn diagnostic_callback_runs_and_its_panic_stays_secondary() {
         let callback_ran = Arc::new(AtomicBool::new(false));
         let mut failures = PanicFailures::new(Box::new("original"));
         failures.record_diagnostic({
@@ -203,12 +254,46 @@ mod tests {
         failures.record_diagnostic(|| panic_any("diagnostic"));
 
         assert!(callback_ran.load(Ordering::Relaxed));
-        let latest = failures.into_latest();
+        let primary = failures.into_primary();
         assert_eq!(
-            latest
+            primary
                 .downcast::<&'static str>()
-                .expect("the diagnostic callback supplies a string payload"),
-            Box::new("diagnostic")
+                .expect("the original failure remains the primary payload"),
+            Box::new("original")
         );
+    }
+
+    #[test]
+    fn recursive_payload_disposal_is_bounded() {
+        /// Produces another panicking payload until its finite depth reaches zero.
+        struct RecursivePayload {
+            remaining: usize,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for RecursivePayload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                if self.remaining != 0 {
+                    panic_any(Box::new(Self {
+                        remaining: self
+                            .remaining
+                            .checked_sub(1)
+                            .expect("a nonzero depth always supports one decrement"),
+                        drops: Arc::clone(&self.drops),
+                    }));
+                }
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        discard_panic_safely(Box::new(RecursivePayload {
+            remaining: PANIC_DISPOSAL_ATTEMPTS
+                .checked_add(4)
+                .expect("the bounded test depth fits in process memory"),
+            drops: Arc::clone(&drops),
+        }));
+
+        assert_eq!(drops.load(Ordering::Relaxed), PANIC_DISPOSAL_ATTEMPTS);
     }
 }
