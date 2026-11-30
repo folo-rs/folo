@@ -43,6 +43,13 @@ directly:
 * **Unit tests stay inside the process.** Real filesystem, network, child-process
   and OS-service interactions belong in integration tests, not elaborate unit-test
   harnesses. Follow [the test boundary](docs/testing.md#unit-tests-stay-inside-the-process).
+* **Use official Rust references when reviewing Rust code.** The
+  [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/about.html),
+  [Unsafe Code Guidelines](https://rust-lang.github.io/unsafe-code-guidelines/),
+  and [Rust Style Guide](https://doc.rust-lang.org/style-guide/) provide useful
+  references for design and review. These large, multi-page sets are not required
+  reading during routine coding; consult relevant sections when reviewing or
+  resolving ambiguity.
 * **Evaluate review feedback, do not implement it reflexively.** Automated review
   comments can be incorrect or have a low signal-to-noise ratio. Establish the
   concrete defect or useful improvement before acting, and weigh that benefit

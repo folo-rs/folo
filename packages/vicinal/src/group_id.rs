@@ -11,6 +11,9 @@ pub(crate) enum GroupId {
 }
 
 impl GroupId {
+    // Incorrect membership prevents routing from finding its sampled processor, so workers never
+    // satisfy the readiness handshakes that depend on this destination.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn contains(self, processor: &Processor) -> bool {
         match self {
             Self::Processor(id) => processor.id() == id,
