@@ -1,14 +1,53 @@
 //! Pool-wide infrastructure failure and user-task panic isolation.
 
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::mem::forget;
-use std::panic;
-use std::sync::mpsc;
+use std::panic::{self, panic_any};
+use std::sync::{Arc, mpsc};
 
 use futures::executor::block_on;
 use testing::{assert_panics, assert_panics_with, with_watchdog};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::with_default;
+use tracing::{Event, Metadata, Subscriber};
 
-use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware};
+use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
 use crate::{PanicFailures, Pool, init_task};
+
+/// Formats recorded values so tests exercise policy-supplied descriptions in diagnostics.
+struct FormattingSubscriber;
+
+impl Subscriber for FormattingSubscriber {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut FormattingVisitor);
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Invokes `Debug` on every event field to model an output subscriber.
+struct FormattingVisitor;
+
+impl Visit for FormattingVisitor {
+    fn record_debug(&mut self, _field: &Field, value: &dyn Debug) {
+        _ = format!("{value:?}");
+    }
+}
 
 /// Submission failures stop admission, whereas caught user-task panics leave it operational.
 #[test]
@@ -30,7 +69,7 @@ fn submission_infrastructure_failure_poisons_pool_but_task_panics_do_not() {
         assert!(!pool.inner.runtime.is_poisoned());
 
         scheduler.spawn_and_forget(|| {
-            panic::panic_any(OnDrop(Some(Box::new(|| {
+            panic_any(OnDrop(Some(Box::new(|| {
                 panic!("destructor failure");
             }))))
         });
@@ -89,6 +128,53 @@ fn poisoned_enqueue_preserves_existing_runtime_failure() {
     assert!(pool.inner.runtime.is_poisoned());
 }
 
+/// A shutdown diagnostic publishes poison before rejected task cleanup can panic.
+#[test]
+fn shutdown_description_failure_poisons_before_task_cleanup() {
+    /// Identifies the policy formatter panic retained as the infrastructure failure.
+    struct DescriptionFailure;
+
+    /// Identifies the independent panic from dropping the rejected task.
+    struct TaskCleanupFailure;
+
+    /// Panics whenever an enabled tracing subscriber renders the description.
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, _f: &mut Formatter<'_>) -> FmtResult {
+            panic_any(DescriptionFailure);
+        }
+    }
+
+    let pool = Pool::builder()
+        .hardware(hardware())
+        .worker_policy(TestPolicy::new(0))
+        .build()
+        .unwrap();
+    let group = pool.inner.groups.add(PanickingDescription);
+    let state = group.state();
+    let runtime = Arc::clone(&pool.inner.runtime);
+    let (poisoned, cleanup_state) = mpsc::channel();
+    pool.inner.runtime.stop_workers();
+
+    let task = probe(state, {
+        move || {
+            poisoned.send(runtime.is_poisoned()).unwrap();
+            panic_any(TaskCleanupFailure);
+        }
+    });
+    let payload = with_default(FormattingSubscriber, || {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            pool.inner.enqueue(state, task, false);
+        }))
+        .unwrap_err()
+    });
+
+    assert!(payload.is::<DescriptionFailure>());
+    assert!(cleanup_state.recv().unwrap());
+    assert!(pool.inner.runtime.is_poisoned());
+}
+
 /// Ordinary disconnected task panics do not poison the pool.
 #[test]
 fn disconnected_joined_panic_does_not_poison_pool() {
@@ -103,7 +189,7 @@ fn disconnected_joined_panic_does_not_poison_pool() {
 
         let abandoned = scheduler.spawn(move || {
             wait.recv().unwrap();
-            panic::panic_any("ordinary task panic");
+            panic_any("ordinary task panic");
         });
 
         drop(abandoned);
@@ -125,7 +211,7 @@ fn unobserved_joined_panic_reports_payload_destructor_panic() {
             .unwrap();
         let scheduler = pool.scheduler();
 
-        let completed = scheduler.spawn(|| panic::panic_any(PanickingPayload));
+        let completed = scheduler.spawn(|| panic_any(PanickingPayload));
         block_on(scheduler.spawn(|| {})).unwrap();
 
         let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(completed))).unwrap_err();

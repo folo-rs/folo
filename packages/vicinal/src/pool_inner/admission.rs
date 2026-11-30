@@ -171,26 +171,36 @@ impl PoolInner {
             }
         };
 
-        match admitted {
+        let diagnostic = match admitted {
             ControlFlow::Continue(()) => {
                 state.record_task_spawned();
                 state.wake_event.notify(1.additional());
-                trace!(
-                    target: POOL_LOG_TARGET,
-                    pool_id = self.pool_id,
-                    description = %state.description,
-                    urgent,
-                    "spawned task"
-                );
+                catch_unwind(AssertUnwindSafe(|| {
+                    trace!(
+                        target: POOL_LOG_TARGET,
+                        pool_id = self.pool_id,
+                        description = %state.description,
+                        urgent,
+                        "spawned task"
+                    );
+                }))
             }
-            ControlFlow::Break(()) => {
+            ControlFlow::Break(()) => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
                     description = %state.description,
                     "abandoned task during shutdown"
                 );
-            }
+            })),
+        };
+
+        if let Err(payload) = diagnostic {
+            // Publish poison before disposing of a rejected task. A policy description can panic
+            // while tracing, and the task's destructor may independently panic during rejection.
+            let failures = self.runtime.fail_for_submission(payload);
+            let cleanup = task.take().and_then(discard_task_after_failure);
+            return Err(SubmissionFailure::new(failures, cleanup));
         }
         Ok(())
     }
