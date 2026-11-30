@@ -8,6 +8,7 @@ mod execute;
 mod flags;
 mod inputs;
 mod native;
+mod package;
 mod plan;
 mod port;
 mod preparation;

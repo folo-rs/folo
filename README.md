@@ -185,7 +185,6 @@ performance change cannot slip by unnoticed between one release and the next.
 Auxiliary packages developed and published by this project:
 
 * [`awaiter_set`][awaiter_set] - zero-allocation awaiter tracking for async synchronization primitives.
-* [`cargo-detect-package`][cargo_detect_package] - cargo subcommand to detect which package is used based on a provided path and to run another subcommand on that package.
 * [`cargo-freeze-deps`][cargo_freeze_deps] - cargo subcommand that freezes floating dependency versions in a `Cargo.toml` to their resolved literal values.
 * [`cargo-release-plan`][cargo_release_plan] - cargo subcommand that detects changes to released package content and prepares version increment plans with their dependency effects.
 * [`cpulist`][cpulist] - utilities for parsing and emitting Linux cpulist strings, used by `many_cpus`.
@@ -202,7 +201,6 @@ depending directly on their implementation crates.
 [awaiter_set]: packages/awaiter_set/README.md
 [cargo_bench_history]: packages/cargo-bench-history/README.md
 [cargo_binstall]: https://github.com/cargo-bins/cargo-binstall
-[cargo_detect_package]: packages/cargo-detect-package/README.md
 [cargo_freeze_deps]: packages/cargo-freeze-deps/README.md
 [cargo_release_plan]: packages/cargo-release-plan/README.md
 [cpulist]: packages/cpulist/README.md

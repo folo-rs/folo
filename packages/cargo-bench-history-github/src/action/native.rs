@@ -4,7 +4,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use cargo_detect_package::query_package;
 use cbh_config::{Config, load_config, resolve_config_path, resolve_project_id};
 use cbh_model::sanitize_segment;
 use ohno::AppError;
@@ -13,6 +12,7 @@ use tick::Clock;
 use tokio::process::Command as NativeCommand;
 
 use crate::action::errors::{ActionIo, InvalidInput, ProcessFailure};
+use crate::action::package::query_package;
 use crate::action::port::{Host, Output, Process, Publisher};
 use crate::cli::Command;
 use crate::github::RestGitHub;
