@@ -38,13 +38,29 @@ jobs:
       - name: Download producer artifact
         id: artifact
         continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: public-api-diff-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
-          path: ${{ runner.temp }}/public-api-diff
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          run-id: ${{ github.event.workflow_run.id }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/workflow/GetPublicApiArtifact.ps1 `
+            -Repository $env:GITHUB_REPOSITORY `
+            -RunId ${{ github.event.workflow_run.id }} `
+            -RunAttempt ${{ github.event.workflow_run.run_attempt }} `
+            -ArtifactName 'public-api-diff-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}' `
+            -OutputPath "${{ runner.temp }}/public-api-diff/public-api-diff.json"
+
+      - name: Discard failed artifact staging
+        if: steps.artifact.outcome != 'success'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item -LiteralPath "${{ runner.temp }}/public-api-diff/public-api-diff.json" `
+            -Force -ErrorAction SilentlyContinue
 
       - name: Reconcile rolling PR comment
         shell: pwsh

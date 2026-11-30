@@ -14,6 +14,9 @@ $script:PublicApiCommentMarker = '<!-- folo-public-api-diff:v1 -->'
 # The smaller per-package cap prevents one package from consuming the complete input budget.
 $script:MaximumArtifactBytes = 8MB
 $script:MaximumPackageOutputBytes = 2MB
+# This internal cap permits one worst-case accepted JSON report plus ZIP metadata and rejects
+# archives padded with unrelated data before the full download reaches disk.
+$script:MaximumArtifactArchiveBytes = 12MB
 # GitHub comment limits apply to the final body. Keep the normal rendered report below that
 # boundary and use the compact count-based fallback for exceptionally large API surfaces.
 # The 60 KiB presentation cutoff leaves about 4 KiB below the 64 KiB writer guard. The writer's
@@ -129,7 +132,8 @@ function Read-PublicApiArtifact {
         $artifact.schema_version -ne 1) {
         throw 'Public API artifact has an unsupported schema_version.'
     }
-    if ((Get-PublicApiJsonProperty $artifact 'repository') -cne $Repository) {
+    $artifactRepository = Get-PublicApiJsonProperty $artifact 'repository'
+    if ($artifactRepository -isnot [string] -or $artifactRepository -cne $Repository) {
         throw 'Public API artifact repository does not match the workflow repository.'
     }
     foreach ($field in @(
@@ -386,7 +390,8 @@ function Get-PublicApiGitHubCollection {
     [OutputType([object[]])]
     param(
         [Parameter(Mandatory)][string] $Endpoint,
-        [hashtable] $Field = @{}
+        [hashtable] $Field = @{},
+        [string] $ItemProperty
     )
 
     $separator = if ($Endpoint.Contains('?')) { '&' } else { '?' }
@@ -416,12 +421,228 @@ function Get-PublicApiGitHubCollection {
     $pages = @($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
     return @(
         foreach ($page in $pages) {
-            if ($page -isnot [array]) {
+            $items = if ([string]::IsNullOrEmpty($ItemProperty)) {
+                $page
+            } else {
+                if ($page -isnot [hashtable] -or -not $page.ContainsKey($ItemProperty) -or
+                    $page[$ItemProperty] -isnot [array]) {
+                    throw "GitHub collection endpoint '$Endpoint' did not return array '$ItemProperty'."
+                }
+                $page[$ItemProperty]
+            }
+            if ($items -isnot [array]) {
                 throw "GitHub collection endpoint '$Endpoint' returned a non-array page."
             }
-            foreach ($item in $page) { $item }
+            foreach ($item in $items) { $item }
         }
     )
+}
+
+function Invoke-PublicApiBoundedGitHubDownload {
+    # Downloads GitHub binary output without a shell redirection layer. The stream copier enforces
+    # the byte cap even when response metadata is absent or inaccurate, and kills a transfer that
+    # crosses the trusted publisher's input budget.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][long] $MaximumBytes
+    )
+
+    $gh = Get-Command gh -CommandType Application -ErrorAction Stop
+    $arguments = @('api', $Endpoint, '--method', 'GET')
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $gh.Source
+    foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $written = 0L
+    $completed = $false
+    $started = $false
+    try {
+        $started = $process.Start()
+        if (-not $started) { throw 'Could not start gh for artifact download.' }
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $inputStream = $process.StandardOutput.BaseStream
+        $outputStream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $buffer = [byte[]]::new(65536)
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $written += $read
+                if ($written -gt $MaximumBytes) {
+                    $process.Kill($true)
+                    throw "GitHub artifact download exceeded the $MaximumBytes byte limit."
+                }
+                $outputStream.Write($buffer, 0, $read)
+            }
+        } finally {
+            $outputStream.Dispose()
+            $inputStream.Dispose()
+        }
+        $process.WaitForExit()
+        $errorText = $stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw "GitHub artifact download failed (exit $($process.ExitCode)): $errorText"
+        }
+        $completed = $true
+    } finally {
+        if ($started -and -not $process.HasExited) {
+            $process.Kill($true)
+            $process.WaitForExit()
+        }
+        $process.Dispose()
+        if (-not $completed) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+    }
+    return $written
+}
+
+function Expand-PublicApiArtifact {
+    # Validates the ZIP central directory and expanded entry size before extraction. The publisher
+    # never extracts arbitrary names and never accepts additional archive contents alongside its
+    # expected JSON report.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ArchivePath,
+        [Parameter(Mandatory)][string] $OutputPath,
+        [long] $MaximumBytes = $script:MaximumArtifactBytes
+    )
+
+    $archiveStream = [IO.File]::OpenRead($ArchivePath)
+    $temporaryOutput = "$OutputPath.$([guid]::NewGuid().ToString('n')).tmp"
+    $completed = $false
+    try {
+        $archive = [IO.Compression.ZipArchive]::new(
+            $archiveStream, [IO.Compression.ZipArchiveMode]::Read, $false)
+        try {
+            $entries = @($archive.Entries)
+            if ($entries.Count -ne 1 -or $entries[0].FullName -cne 'public-api-diff.json') {
+                throw 'Public API artifact archive must contain only public-api-diff.json.'
+            }
+            $entry = $entries[0]
+            if ($entry.Length -lt 0 -or $entry.Length -gt $MaximumBytes) {
+                throw "Public API artifact entry exceeds the $MaximumBytes byte limit."
+            }
+
+            $directory = [IO.Path]::GetDirectoryName($OutputPath)
+            if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+                $null = New-Item -ItemType Directory -Path $directory -Force
+            }
+            if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
+                Remove-Item -LiteralPath $OutputPath -Force
+            }
+
+            $entryStream = $entry.Open()
+            $outputStream = [IO.File]::Open(
+                $temporaryOutput, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                $buffer = [byte[]]::new(65536)
+                $written = 0L
+                while (($read = $entryStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $written += $read
+                    if ($written -gt $MaximumBytes) {
+                        throw "Public API artifact expanded beyond the $MaximumBytes byte limit."
+                    }
+                    $outputStream.Write($buffer, 0, $read)
+                }
+                if ($written -ne $entry.Length) {
+                    throw 'Public API artifact expanded size did not match its ZIP entry.'
+                }
+            } finally {
+                $outputStream.Dispose()
+                $entryStream.Dispose()
+            }
+            Move-Item -LiteralPath $temporaryOutput -Destination $OutputPath
+            $completed = $true
+        } finally {
+            $archive.Dispose()
+        }
+    } finally {
+        $archiveStream.Dispose()
+        if (-not $completed) {
+            Remove-Item -LiteralPath $temporaryOutput -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-PublicApiArtifact {
+    # Resolves one exact run artifact, enforces archive metadata and byte limits, verifies the
+    # publisher-supplied digest when available, and atomically stages only the expected JSON.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt,
+        [Parameter(Mandatory)][string] $ArtifactName,
+        [Parameter(Mandatory)][string] $OutputPath
+    )
+
+    if ($Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        $RunId -le 0 -or $RunAttempt -le 0) {
+        throw 'Public API artifact lookup has invalid workflow identity.'
+    }
+    if ($ArtifactName -cnotmatch '^[A-Za-z0-9_.-]+$') {
+        throw 'Public API artifact name contains unsupported characters.'
+    }
+    $expectedArtifactName = "public-api-diff-$RunId-$RunAttempt"
+    if ($ArtifactName -cne $expectedArtifactName) {
+        throw "Public API artifact name must be '$expectedArtifactName'."
+    }
+    $directory = [IO.Path]::GetDirectoryName($OutputPath)
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $directory -Force
+    }
+    Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue
+
+    $artifacts = @(Get-PublicApiGitHubCollection `
+            -Endpoint "repos/$Repository/actions/runs/$RunId/artifacts" `
+            -ItemProperty artifacts |
+        Where-Object { $_.name -is [string] -and $_.name -ceq $ArtifactName })
+    if ($artifacts.Count -ne 1) {
+        throw "Expected one '$ArtifactName' artifact on run $RunId; found $($artifacts.Count)."
+    }
+    $artifact = $artifacts[0]
+    if ($artifact -isnot [hashtable] -or
+        -not $artifact.ContainsKey('id') -or
+        ($artifact.id -isnot [long] -and $artifact.id -isnot [int]) -or
+        [long]$artifact.id -le 0) {
+        throw 'Public API artifact has an invalid ID.'
+    }
+    if ($artifact.ContainsKey('expired') -and $artifact.expired -is [bool] -and $artifact.expired) {
+        throw 'Public API artifact has expired.'
+    }
+    if (-not $artifact.ContainsKey('size_in_bytes') -or
+        ($artifact.size_in_bytes -isnot [long] -and $artifact.size_in_bytes -isnot [int]) -or
+        [long]$artifact.size_in_bytes -le 0 -or
+        [long]$artifact.size_in_bytes -gt $script:MaximumArtifactArchiveBytes) {
+        throw 'Public API artifact metadata exceeds the trusted archive byte budget.'
+    }
+
+    $archivePath = Join-Path $directory "public-api-artifact-$([guid]::NewGuid().ToString('n')).zip"
+    try {
+        $null = Invoke-PublicApiBoundedGitHubDownload `
+            -Endpoint "repos/$Repository/actions/artifacts/$($artifact.id)/zip" `
+            -Path $archivePath -MaximumBytes $script:MaximumArtifactArchiveBytes
+
+        if ($artifact.ContainsKey('digest') -and $artifact.digest -is [string]) {
+            $expectedDigest = $artifact.digest
+            if ($expectedDigest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+                throw 'Public API artifact has an unsupported digest format.'
+            }
+            $actualDigest = 'sha256:' + (Get-FileHash $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualDigest -cne $expectedDigest) {
+                throw 'Public API artifact digest did not match GitHub metadata.'
+            }
+        }
+        Expand-PublicApiArtifact -ArchivePath $archivePath -OutputPath $OutputPath
+    } finally {
+        Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+    }
+    return $OutputPath
 }
 
 function Resolve-PublicApiPullRequest {
@@ -490,6 +711,31 @@ function Assert-PublicApiLiveHead {
     return $pull
 }
 
+function Assert-PublicApiCurrentRunAttempt {
+    # The run ID remains stable across manual reruns. Before every write, require the producer
+    # attempt that generated this report to still be the live attempt, even when the head SHA
+    # itself has not changed.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][string] $Repository,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt
+    )
+
+    $run = Invoke-PublicApiGitHubJson "repos/$Repository/actions/runs/$RunId"
+    if ($run -isnot [hashtable] -or -not $run.ContainsKey('run_attempt')) {
+        throw "Could not determine the live attempt for producer run $RunId."
+    }
+    $liveAttempt = $run.run_attempt
+    if (
+        ($liveAttempt -isnot [long] -and $liveAttempt -isnot [int]) -or
+        [long]$liveAttempt -ne $RunAttempt) {
+        throw "Producer run $RunId is now at a newer attempt than $RunAttempt."
+    }
+    return $run
+}
+
 function Test-PublicApiOwnedComment {
     # A marker alone can be copied by any PR participant. The trusted publisher owns only
     # comments written by GitHub Actions whose body begins with its versioned marker.
@@ -512,6 +758,8 @@ function Publish-PublicApiPullRequestComment {
         [Parameter(Mandatory)][string] $Repository,
         [Parameter(Mandatory)][long] $PullRequest,
         [Parameter(Mandatory)][string] $HeadSha,
+        [Parameter(Mandatory)][long] $RunId,
+        [Parameter(Mandatory)][long] $RunAttempt,
         [Parameter(Mandatory)][string] $Body
     )
 
@@ -540,6 +788,8 @@ function Publish-PublicApiPullRequestComment {
     # Revalidate immediately before mutation because a newer producer run can advance the PR
     # while this publisher reads the comment collection.
     $null = Assert-PublicApiLiveHead -Repository $Repository -PullRequest $PullRequest -HeadSha $HeadSha
+    $null = Assert-PublicApiCurrentRunAttempt -Repository $Repository `
+        -RunId $RunId -RunAttempt $RunAttempt
     try {
         return Invoke-PublicApiGitHubJson -Endpoint $writeEndpoint -Method $method -Body @{ body = $Body }
     } catch {
@@ -611,7 +861,7 @@ function Publish-PublicApiComment {
     }
 
     $comment = Publish-PublicApiPullRequestComment -Repository $Repository -PullRequest $pullRequest `
-        -HeadSha $HeadSha -Body $body
+        -HeadSha $HeadSha -RunId $RunId -RunAttempt $RunAttempt -Body $body
     if ($null -ne $contractFailure) { throw $contractFailure }
     return $comment
 }
@@ -621,6 +871,7 @@ Export-ModuleMember -Function @(
     'ConvertTo-PublicApiFailureComment'
     'Publish-PublicApiComment'
     'Read-PublicApiArtifact'
+    'Get-PublicApiArtifact'
     'Publish-PublicApiPullRequestComment'
     'Resolve-PublicApiPullRequest'
 )

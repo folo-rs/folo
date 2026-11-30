@@ -142,7 +142,9 @@ trusted default branch, not from the completed run's head. Before writing, its P
 publisher resolves the unique open PR from the completed run's head repository, branch
 and SHA, which also covers fork runs whose `workflow_run.pull_requests` array is empty.
 It validates the artifact schema and workflow identity, verifies the live PR is still
-open at the completed run's head SHA, and renders only validated fields and tool output. A hidden
+open at the completed run's head SHA, and requires the producer run's live attempt to
+match the triggering attempt before any comment write. It renders only validated fields
+and tool output. A hidden
 marker at the start of a `github-actions[bot]` comment identifies publisher ownership;
 user-authored marker copies are ignored, while duplicate publisher ownership fails
 visibly. Older runs cannot replace results for a newer head, and ambiguous writes are

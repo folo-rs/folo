@@ -108,6 +108,9 @@ function Get-ValidationPlan {
                 )) {
                 $domains.Add('build') | Out-Null
                 Write-Verbose "'$path' owns workflow publication behavior; selecting build helper tests."
+            } elseif ($path -ceq 'scripts/workflow/GetPublicApiArtifact.ps1') {
+                $domains.Add('build') | Out-Null
+                Write-Verbose "'$path' owns public API artifact acquisition; selecting build helper tests."
             } elseif ($path -cmatch '^scripts/([^/]+)/' -and $Matches[1] -cin $script:ScriptDomains) {
                 $null = $domains.Add($Matches[1])
                 Write-Verbose "'$path' belongs to script domain '$($Matches[1])'; selecting that domain's tests."
