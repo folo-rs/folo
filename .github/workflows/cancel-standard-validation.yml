@@ -18,7 +18,9 @@ concurrency:
 
 jobs:
   cancel:
-    runs-on: ubuntu-latest
+    # This bounded PowerShell-only concurrency handoff fits the slim runner contract.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     steps:
       # Entering the shared concurrency group above is what cancels the stale Standard validation run; this
       # step only records that it happened. It is intentionally the whole job - there is no package

@@ -235,7 +235,9 @@ jobs:
   validate-workflows:
     needs: prepare
     if: fromJSON(needs.prepare.outputs.plan).workflows
-    runs-on: ubuntu-latest
+    # Workflow lint uses pinned standalone tools and does not compile the workspace.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
 
     steps:
       - name: Checkout repository
@@ -702,10 +704,12 @@ jobs:
       - test-x64
       - test-azurite
       - test-azure
-    runs-on: ubuntu-latest
+    # The dependency fan-in needs only checkout, PowerShell and a repository-local module.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     steps:
       # No setup-environment: this gate must work even when a dependency's setup failed. PowerShell is
-      # preinstalled on ubuntu-latest; the module comes from the checkout.
+      # preinstalled on ubuntu-slim; the module comes from the checkout.
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -752,7 +756,9 @@ jobs:
     # Scheduled callers use their own combined standard/deep failure reporter, not a second issue.
     # Ref: .github/workflows/implementation.md#scheduled-standard-validation.
     if: failure() && github.event_name == 'push' && github.repository == 'folo-rs/folo' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # This gh-only issue publication is already bounded by a shorter job timeout.
+    # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
+    runs-on: ubuntu-slim
     timeout-minutes: 10
 
     permissions:

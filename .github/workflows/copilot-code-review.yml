@@ -26,6 +26,8 @@ concurrency:
 jobs:
   # Copilot requires this job ID even in the review-specific workflow.
   copilot-setup-steps:
+    # The runner hosts the complete review and its context gathering, not only this checkout.
+    # Ref: .github/workflows/design.md#copilot-agent-environments.
     runs-on: ubuntu-latest
 
     permissions:

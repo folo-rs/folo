@@ -399,10 +399,17 @@ standard validation on both Windows and Linux, execute:
 ### Hosted runner images
 
 Use the latest stable GitHub-hosted runner labels (`ubuntu-latest`, `windows-latest`
-and `macos-latest`) wherever they support the required architecture. Following these
-labels avoids depending on older images as GitHub updates and retires them. Pin an
-OS version only when an explicit compatibility or architecture requirement needs it,
-and document the reason beside the selection or in the owning workflow guide.
+and `macos-latest`) for workloads that need a standard runner and wherever they support
+the required architecture. Short workflow coordination and metadata jobs can instead use
+`ubuntu-slim` when they fit its single CPU and 15-minute limit without changing job semantics.
+Keep compilation, tests, benchmarks and workflows requiring larger tooling, artifacts or
+retry headroom on standard runners.
+
+Following latest labels avoids depending on older images as GitHub updates and retires them.
+Pin an OS version only when an explicit compatibility or architecture requirement needs it,
+and document the reason beside the selection or in the owning workflow guide. The workflow
+[slim-runner policy](../.github/workflows/design.md#lightweight-workflow-jobs) defines the
+metadata-job boundary.
 
 Preserve target and architecture coverage when selecting labels. The ARM64 jobs use
 `ubuntu-24.04-arm` and `windows-11-arm` because GitHub provides no corresponding
