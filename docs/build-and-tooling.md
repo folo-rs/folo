@@ -102,7 +102,9 @@ The binstall bootstrap downloads an official archive for the host platform and
 verifies a checked-in SHA-256 before executing it. Update the archive digests in
 `CargoTools.psm1` together with `CARGO_BINSTALL_VERSION`, obtaining them from the
 corresponding GitHub release's asset metadata. Bootstrap uses the executable at
-the chosen installation root rather than another copy on PATH.
+the chosen installation root rather than another copy on PATH. A failed download or
+checksum verification gets one retry; a second failure stops setup. Extraction and
+execution failures are never retried.
 
 Development tools installed by binstall are trusted publisher builds, not locally
 reproduced builds of the crates.io source. Signatures are verified when the publisher

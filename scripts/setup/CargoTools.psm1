@@ -123,9 +123,10 @@ function Install-CargoBinstall {
     )
     try {
         $archive = Join-Path $work.FullName $asset
-        # A short, capped exponential retry budget tolerates transient release-host failures.
-        # Retry only the download/verification, not extraction or execution of a bootstrap.
-        Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDelaySeconds 30 -Action {
+        # Permit only the initial download/verification failure so a transient release-host
+        # failure gets one retry. A retry failure remains terminating, and extraction or
+        # execution is never retried.
+        Invoke-WithRetry -Attempt 2 -DelaySeconds 3 -Action {
             Invoke-WebRequest -Uri $url -OutFile $archive
             $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $build.Sha256) {

@@ -132,6 +132,24 @@ Describe 'Verified binstall bootstrap' -Tag Integration {
         }
     }
 
+    It 'retries one failed download and installs after the retry succeeds' {
+        $script:downloadAttempts = 0
+        Mock Invoke-WebRequest -ModuleName CargoTools {
+            param($OutFile)
+            $script:downloadAttempts++
+            if ($script:downloadAttempts -eq 1) {
+                throw 'Transient download failure.'
+            }
+
+            $script:downloadPath = $OutFile
+            Copy-Item -LiteralPath $script:archive -Destination $OutFile
+        }
+
+        Install-CargoBinstall -Root $script:root | Should -Be $script:installed
+        Get-Content -LiteralPath $script:installed | Should -Be 'verified fixture'
+        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 2 -Exactly
+    }
+
     It 'reconciles an older or newer bootstrap version: <_>' -ForEach @('1.0.0', '99.0.0') {
         $null = New-Item -ItemType Directory -Path (Split-Path $script:installed) -Force
         Set-Content -LiteralPath $script:installed -Value 'old content'
@@ -153,7 +171,7 @@ Describe 'Verified binstall bootstrap' -Tag Integration {
         { Install-CargoBinstall -Root $script:root } | Should -Throw
         Test-Path -LiteralPath $script:installed | Should -BeFalse
         Test-Path -LiteralPath (Split-Path $script:downloadPath) | Should -BeFalse
-        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 4 -Exactly
+        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 2 -Exactly
         Should -Invoke Expand-Archive -ModuleName CargoTools -Times 0 -Exactly
         Should -Invoke Get-BinstallVersion -ModuleName CargoTools -Times 0 -Exactly
     }
@@ -167,11 +185,11 @@ Describe 'Verified binstall bootstrap' -Tag Integration {
         Test-Path -LiteralPath (Split-Path $script:downloadPath) | Should -BeFalse
     }
 
-    It 'surfaces exhausted download failures without installing anything' {
+    It 'surfaces a failed retry without installing anything' {
         Mock Invoke-WebRequest -ModuleName CargoTools { throw 'Download unavailable.' }
         { Install-CargoBinstall -Root $script:root } | Should -Throw
         Test-Path -LiteralPath $script:installed | Should -BeFalse
-        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 4 -Exactly
+        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 2 -Exactly
     }
 }
 
