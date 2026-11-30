@@ -540,19 +540,25 @@ does not replace declared dependencies.
 runs. Its job accepts only pull-request runs, checks out
 `github.event.repository.default_branch` and requests Actions-read plus Pull-requests-write.
 Its head-repository/branch concurrency group uses `queue: max`; completed producer runs
-retain one pending publication while another publisher is running, rather than allowing
-GitHub to replace the pending notification.
+can wait without replacing one another while a publisher is running. GitHub bounds this
+queue, cancels new runs when it is full and orders retained runs by entry into the
+concurrency group rather than producer notification arrival; see
+[GitHub's queue semantics][github-concurrency-queue].
 It downloads the run's `public-api-diff-<run>-<attempt>` artifact into the runner temp
 directory and never checks out or executes the producer head.
 
 `scripts/workflow/PublicApiComment.psm1` owns the version-one artifact contract:
-repository, PR number, base/head SHAs, workflow run/attempt and one package list entry
-with `name`, `status` (`changed`, `unchanged` or `error`) and bounded `output`. The
+repository, PR number, base/head SHAs, workflow run/attempt and a `packages` array.
+That array may be empty. Each entry has a unique `name`, `status` (`changed`,
+`unchanged` or `error`) and bounded `output`. The
 publisher does not depend on `workflow_run.pull_requests`, which may be empty for forks.
 It resolves the one open PR whose live head repository and SHA match the completed run.
-The module compares artifact identity fields with immutable workflow inputs and rejects
-malformed text, duplicate package names, stale heads and duplicate publisher-owned marker
-comments. A marker qualifies as owned only when the body begins with it and
+The producer selects the correct merge base and supplies `merge_base_sha`; the publisher
+checks that field's object-ID format but does not recompute or authenticate the comparison
+base. The publisher separately compares repository, PR, run, attempt and `head_sha` with
+immutable workflow-event or live-PR inputs. It rejects malformed text, duplicate package
+names, stale or closed PRs and duplicate publisher-owned marker comments. A marker
+qualifies as owned only when the body begins with it and
 `github-actions[bot]` authored the comment. Tool output is rendered through a code fence
 longer than any backtick sequence it contains. Runs larger than the comment limit retain
 bounded scope counts and links to the authoritative artifact; unsuccessful producers keep
@@ -561,8 +567,15 @@ any valid evidence but qualify it as non-authoritative.
 `PublishPublicApiComment.ps1` is the thin workflow entry point. GitHub CLI owns the
 paginated API reads and single create/update write; a failed ambiguous write is
 reconciled by reading the marker-owned comment before the publisher reports failure.
+If the publisher cannot obtain a report, its diagnostic directs maintainers to both the
+producer upload and publisher download steps; this becomes a contract failure only for a
+successful producer. If the publisher obtains and rejects a report, it fails the contract
+regardless of producer conclusion.
 This split keeps token authority in the default-branch workflow even when a fork PR
 produces the report.
+
+[github-concurrency-queue]:
+https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#example-queueing-multiple-pending-runs
 
 ### Workflow lint environment
 

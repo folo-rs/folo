@@ -8,8 +8,9 @@ on:
       - completed
 
 concurrency:
-  # Retain every completed-producer notification in arrival order. GitHub replaces an
-  # existing pending run without `queue: max`, which can discard the live head's report.
+  # Keep multiple completed-producer notifications pending for this branch without replacing
+  # the latest one. GitHub bounds the concurrency queue and cancels new runs when it is full.
+  # Ref: implementation.md#public-api-diff-publication.
   group: public-api-diff-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
   queue: max

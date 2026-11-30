@@ -132,31 +132,34 @@ Clippy already guarantees.
 
 ## Public API diff publication
 
-Public API review uses a sticky PR comment generated after every head update. The
-unprivileged `pull_request` producer may compile and inspect PR source but receives no
-write permission. It publishes a bounded, structured JSON artifact and never invokes
-GitHub comment APIs.
+Public API review uses a sticky PR comment after a workflow named `Public API diff`
+runs for a PR head and completes. The unprivileged `pull_request` producer may compile
+and inspect PR source but receives no write permission. It publishes a bounded,
+structured JSON artifact and never invokes GitHub comment APIs.
 
 A separate `workflow_run` workflow is the only comment writer. GitHub runs it from the
 trusted default branch, not from the completed run's head. Before writing, its PowerShell
 publisher resolves the unique open PR from the completed run's head repository, branch
 and SHA, which also covers fork runs whose `workflow_run.pull_requests` array is empty.
-It validates the artifact schema and workflow identity, verifies the live PR still has
-the completed run's head SHA, and renders only validated fields and tool output. A hidden
+It validates the artifact schema and workflow identity, verifies the live PR is still
+open at the completed run's head SHA, and renders only validated fields and tool output. A hidden
 marker at the start of a `github-actions[bot]` comment identifies publisher ownership;
 user-authored marker copies are ignored, while duplicate publisher ownership fails
 visibly. Older runs cannot replace results for a newer head, and ambiguous writes are
 reconciled by reading the owned comment back instead of blindly retrying.
-The publisher uses non-cancelling `queue: max` concurrency so newer runs preserve an
-already-pending publication instead of replacing it. Serialized stale runs can still
-fail their live-head check, but the pending report for the current head remains queued.
+The publisher uses non-cancelling `queue: max` concurrency so multiple notifications can
+wait without replacing one another. GitHub bounds that queue, orders it by entry into the
+concurrency group, and cancels newly arriving work when the queue is full. Serialized
+stale runs can still fail their live-head check.
 
 Producer failure or cancellation leaves a useful failure notice for the affected head.
 A valid artifact from an unsuccessful run retains its available diff but qualifies it as
-non-authoritative. A successful producer that omits or invalidates its artifact fails the
-publisher after posting the contract diagnostic, keeping the trust boundary visible in
-Actions checks. Oversized diffs link to the complete workflow artifact and retain bounded
-changed/incomplete package counts instead of exceeding GitHub's comment-body limit.
+non-authoritative. A report that the publisher cannot obtain fails the publication
+contract only after the producer succeeded; a report that the publisher obtains but
+rejects fails it regardless of producer conclusion. Both cases publish a diagnostic before
+failing, while distinguishing upload/download availability from validation failure.
+Oversized diffs link to the complete workflow artifact and retain bounded changed/incomplete
+package counts instead of exceeding GitHub's comment-body limit.
 
 ## Selective validation
 
