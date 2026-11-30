@@ -1,11 +1,13 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! A Cargo tool to detect the package that a file belongs to, passing the package name
-//! to a subcommand.
+//! **This package is no longer maintained.**
 //!
-//! This crate provides the core logic for package detection, exposed via the [`run`](fn@run) function.
-//! The binary entry point is in `main.rs`.
+//! This crate is obsolete. Consumers should move off `cargo-detect-package` and remove it
+//! from their dependencies and tooling.
+
+// The library wiring remains necessary to build the published binary and the repository's
+// automation consumer. Ref: ../docs/implementation.md.
 
 mod cli;
 mod detection;

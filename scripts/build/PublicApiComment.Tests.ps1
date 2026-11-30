@@ -462,6 +462,27 @@ Describe 'Public API GitHub collection' {
         @($comments.id) | Should -Be @(1, 2, 3)
     }
 
+    It 'extracts an artifact array from each slurped object page' {
+        Mock gh -ModuleName PublicApiComment {
+            $global:LASTEXITCODE = 0
+            return @'
+[
+  {"artifacts":[{"id":1,"name":"first"}]},
+  {"artifacts":[]},
+  {"artifacts":[{"id":2,"name":"second"}]}
+]
+'@
+        }
+
+        $artifacts = InModuleScope PublicApiComment {
+            @(Get-PublicApiGitHubCollection 'repos/example/repository/actions/runs/42/artifacts' `
+                -ItemProperty artifacts)
+        }
+
+        @($artifacts.id) | Should -Be @(1, 2)
+        @($artifacts.name) | Should -Be @('first', 'second')
+    }
+
     It 'resolves a fork pull request from trusted head identity' {
         Mock gh -ModuleName PublicApiComment {
             $script:resolvedApiArguments = @($args)
