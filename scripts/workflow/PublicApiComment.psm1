@@ -736,7 +736,11 @@ function Assert-PublicApiCurrentProducerRun {
     $runs = @(Get-PublicApiGitHubCollection `
             -Endpoint "repos/$Repository/actions/runs" `
             -ItemProperty workflow_runs `
-            -Field @{ event = 'pull_request'; status = 'completed' })
+            -Field @{
+                event = 'pull_request'
+                status = 'completed'
+                head_sha = $HeadSha
+            })
     $eligible = @(
         $runs |
             Where-Object {
