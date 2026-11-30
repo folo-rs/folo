@@ -583,8 +583,9 @@ JSON file. The workflow discards that staged path again when acquisition fails.
 `PublishPublicApiComment.ps1` is the thin workflow entry point. GitHub CLI owns the
 paginated API reads and single create/update write; a failed ambiguous write is
 reconciled by reading the marker-owned comment before the publisher reports failure.
-Immediately before the write, the publisher resolves the latest completed
-`Public API diff` run for the same head repository, branch and SHA and requires that
+Immediately before the write, the publisher resolves the latest matching
+`Public API diff` run for the same head repository, branch and SHA, regardless of
+whether that run is currently active, and requires that
 run ID and attempt to match the triggering producer. This also prevents a delayed older
 run from replacing a newer same-head result.
 If the publisher cannot obtain a report, its diagnostic directs maintainers to both the

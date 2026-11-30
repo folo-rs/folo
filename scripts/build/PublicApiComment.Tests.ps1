@@ -452,8 +452,41 @@ Describe 'Public API GitHub collection' {
             -ParameterFilter {
                 $Field.head_sha -ceq ('a' * 40) -and
                 $Field.event -ceq 'pull_request' -and
-                $Field.status -ceq 'completed'
+                -not $Field.ContainsKey('status')
             }
+    }
+
+    It 'rejects a report while the newest matching run is actively rerunning' {
+        Mock Get-PublicApiGitHubCollection -ModuleName PublicApiComment {
+            @(
+                @{
+                    id = 123
+                    name = 'Public API diff'
+                    head_branch = 'feature'
+                    head_sha = ('a' * 40)
+                    head_repository = @{ full_name = 'contributor/repository' }
+                    run_attempt = 1
+                    status = 'completed'
+                }
+                @{
+                    id = 124
+                    name = 'Public API diff'
+                    head_branch = 'feature'
+                    head_sha = ('a' * 40)
+                    head_repository = @{ full_name = 'contributor/repository' }
+                    run_attempt = 2
+                    status = 'in_progress'
+                }
+            )
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Assert-PublicApiCurrentProducerRun `
+                    -Repository example/repository -HeadRepository contributor/repository `
+                    -HeadBranch feature -HeadSha ('a' * 40) -RunId 123 -RunAttempt 1
+            }
+        } | Should -Throw '*no longer the latest eligible run*'
     }
 }
 
