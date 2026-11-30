@@ -133,11 +133,16 @@ Clippy already guarantees.
 ## Public API diff publication
 
 Public API review uses a sticky PR comment generated for a submitted PR and refreshed by
-pull-request events that select its current head. The unprivileged `pull_request` producer
+`opened`, `synchronize`, `reopened` and `ready_for_review` events. Target-branch updates alone
+do not refresh comments, avoiding a burst of comment updates across every open PR when a
+shared target advances. A PR author can refresh one comparison by merging the latest target
+into the PR branch, which triggers `synchronize`. The unprivileged `pull_request` producer
 may compile and inspect PR source but receives no write permission. It publishes a bounded,
 structured JSON artifact and never invokes GitHub comment APIs. It compares affected
 publishable libraries from the event's merge base to its frozen head and records
-package-level failures rather than hiding them.
+package-level failures rather than hiding them. The producer runs on Linux, so the comment
+labels its output as Linux-target coverage and does not imply that APIs gated to other
+platforms are unchanged.
 
 A separate `workflow_run` workflow is the only comment writer. GitHub runs it from the
 trusted default branch, not from the completed run's head. Before writing, its PowerShell

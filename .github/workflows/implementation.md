@@ -543,11 +543,12 @@ workspace libraries present at either comparison revision. A temporary delta con
 binds its Git change detection to the same commit as the baseline snapshot, independent of the
 default `origin/main` setting.
 The pinned nightly and `cargo-public-api` compare each selected package with simplified output
-and all features. A library target present at only one revision is represented against an empty
-API, preserving additions and removals. Its in-place commit checkouts require temporary output
-files outside the checkout. The producer continues after package errors,
-writes their reports and then fails the job. Setup and selection failures leave no report,
-which the publisher reports as an incomplete run.
+and all features on the Linux runner. The generated comment identifies this target scope;
+platform-gated APIs for other targets are not included. A library target present at only one
+revision is represented against an empty API, preserving additions and removals. Its in-place
+commit checkouts require temporary output files outside the checkout. The producer continues
+after package errors, writes their reports and then fails the job. Setup and selection failures
+leave no report, which the publisher reports as an incomplete run.
 
 The PowerShell producer shares the publisher's failure-reporting boundary: it must record
 individual Rust tool failures without depending on compiling another Rust helper. Its pure

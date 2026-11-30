@@ -129,6 +129,7 @@ Describe 'Public API comment rendering' {
 
         $body | Should -Match 'No public API changes\.'
         $body | Should -Match '<!-- folo-public-api-diff:v1 -->'
+        $body | Should -Match 'Target coverage: Linux only\. APIs gated to other platforms are not included\.'
     }
 
     It 'uses a fence that cannot be terminated by tool output' {

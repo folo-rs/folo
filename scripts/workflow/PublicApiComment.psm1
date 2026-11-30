@@ -251,6 +251,7 @@ function Get-PublicApiCommentHeader {
         ''
         "Generated for commit [``$($HeadSha.Substring(0, 12))``]($commitUrl) " +
             "by [Public API diff]($runUrl)."
+        'Target coverage: Linux only. APIs gated to other platforms are not included.'
     )
 }
 
