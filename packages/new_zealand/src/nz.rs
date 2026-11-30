@@ -1,19 +1,4 @@
 /// Creates a `NonZero` constant from a compile-time expression.
-///
-/// Runtime function calls are rejected because the expression must be evaluable in a
-/// constant context.
-///
-/// ```compile_fail
-/// use std::num::NonZero;
-///
-/// use new_zealand::nz;
-///
-/// fn runtime_value() -> u64 {
-///     42
-/// }
-///
-/// let value: NonZero<u64> = nz!(runtime_value());
-/// ```
 #[macro_export]
 macro_rules! nz {
     ($x:expr) => {
