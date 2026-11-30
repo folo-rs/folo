@@ -374,14 +374,6 @@ single-threaded (neither).
 If generic type parameters are involved, these assertions should use some
 arbitrarily selected typical types that may be encountered in user code.
 
-## UI tests
-
-UI tests all go in a workspace-scoped `ui_tests` package due to technical
-limitations. Follow inline documentation in this package to understand more.
-
-Package dependencies of UI tests must be excluded from `udeps` scanner logic via
-`Cargo.toml` in `ui_tests`. See existing examples in this file.
-
 ## Test coverage
 
 ### Tracing log coverage

@@ -1,10 +1,27 @@
-/// A macro to create a `NonZero` constant from an expression.
+/// Creates a `NonZero` constant from a compile-time expression.
 #[macro_export]
 macro_rules! nz {
     ($x:expr) => {
         const { ::core::num::NonZero::new($x).expect("expression must evaluate to non-zero value") }
     };
 }
+
+/// Preserves the compile-time expression requirement without adding a negative example to
+/// the user-facing API documentation.
+///
+/// ```compile_fail
+/// use std::num::NonZero;
+///
+/// use new_zealand::nz;
+///
+/// fn runtime_value() -> u64 {
+///     42
+/// }
+///
+/// let value: NonZero<u64> = nz!(runtime_value());
+/// ```
+#[cfg(doctest)]
+mod compile_fail_tests {}
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
