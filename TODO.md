@@ -42,9 +42,10 @@ on its own. Do it as part of the next change that breaks the schema anyway.
 
 ## Move stable-only lint settings into the workspace manifest
 
-If the [Clippy recipe](justfiles/just_quality.just) passes `-W raw-borrows-via-references`,
-move it to `[workspace.lints.rust]` in [Cargo.toml](Cargo.toml) once the MSRV reaches 1.99
-and all pinned compilers that read the manifest recognize the lint.
+At MSRV 1.99, enable `rust::raw_borrows_via_references` in
+`[workspace.lints.rust]` in [Cargo.toml](Cargo.toml). The current MSRV 1.95 rejects that
+lint in the shared manifest as an unknown lint, so keeping it in the manifest would break
+MSRV validation.
 
 At MSRV 1.100, once every Cargo version that reads the workspace manifest supports
 `[workspace.lints.cargo]` without warnings, enable `cargo::manual_readme`,

@@ -1,7 +1,7 @@
 [group('quality')]
 clippy PROFILE='dev':
     cargo clippy {{ target_package }} --profile {{ PROFILE }} --all-targets --all-features --locked -- \
-        -W raw-borrows-via-references -D warnings
+        -D warnings
 
 [group('quality')]
 [script]
