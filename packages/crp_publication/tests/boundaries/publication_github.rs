@@ -1,7 +1,9 @@
 //! Real Git snapshots and loopback forge calls for tag failure and operator recovery.
 
-use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::{fs, thread};
 
 use crp_publication::publication::context::WorkflowRun;
 use crp_publication::publication::github::{Github, GithubOutcome, GithubState, reconcile_with};
@@ -608,36 +610,63 @@ fn github_tag_resolution_rejects_cycles_missing_objects_and_invalid_identities()
 #[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
 fn lost_tag_observation_is_retried_without_any_write() {
     let reads = Arc::new(Mutex::new(0));
-    let service = HttpService::new({
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn({
         let reads = Arc::clone(&reads);
-        move |_, request| match request.url() {
-            "/repos/example/releases" => {
-                assert_eq!(request.method(), &Method::Get);
-                request
-                    .respond(Response::from_string(
-                        json!({"full_name":"example/releases"}).to_string(),
-                    ))
+        move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    request.extend_from_slice(buffer.get(..read).unwrap());
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                let request_line = request.lines().next().unwrap();
+                assert!(
+                    request_line.starts_with("GET "),
+                    "an observation retry must not write: {request_line}"
+                );
+                if request_line.starts_with("GET /repos/example/releases/git/ref/tags/") {
+                    let mut reads = reads.lock().unwrap();
+                    *reads += 1;
+                    if *reads == 1 {
+                        stream.shutdown(std::net::Shutdown::Both).unwrap();
+                        continue;
+                    }
+                    let body = json!({
+                        "object":{"type":"commit","sha":"a".repeat(40)}
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                     .unwrap();
-            }
-            "/repos/example/releases/git/ref/tags/tool-v1.0.0" => {
-                assert_eq!(request.method(), &Method::Get);
-                let mut reads = reads.lock().unwrap();
-                *reads += 1;
-                if *reads == 1 {
-                    drop(request);
+                } else if request_line.starts_with("GET /repos/example/releases ") {
+                    let body = json!({"full_name":"example/releases"}).to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
                 } else {
-                    request
-                        .respond(Response::from_string(
-                            json!({"object":{"type":"commit","sha":"a".repeat(40)}}).to_string(),
-                        ))
-                        .unwrap();
+                    panic!("Unexpected forge operation: {request_line}");
                 }
             }
-            path => panic!("Unexpected forge operation: {} {path}", request.method()),
         }
     });
     let github = Github::with_endpoint(
-        service.url(),
+        &endpoint,
         "example/releases",
         Some("fixture".to_owned()),
         &crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
@@ -646,6 +675,7 @@ fn lost_tag_observation_is_retried_without_any_write() {
 
     assert_eq!(github.tag("tool-v1.0.0").unwrap(), Some("a".repeat(40)));
     assert_eq!(*reads.lock().unwrap(), 2);
+    server.join().unwrap();
 }
 
 #[test]

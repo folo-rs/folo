@@ -95,6 +95,7 @@ impl Forge for FakeForge {
 }
 
 #[ohno::error]
+#[display("GitHub POST returned a permanent status and its body was incomplete")]
 struct FakeFailure;
 
 #[ohno::error]
@@ -229,7 +230,7 @@ fn tag_replay_observes_the_server_minimum_before_confirmation() {
 }
 
 #[test]
-fn permanent_tag_creation_failure_is_not_replayed() {
+fn permanent_post_with_truncated_body_is_not_replayed() {
     let publication = publication();
     let forge = FakeForge {
         failures: Cell::new(1),
@@ -246,12 +247,14 @@ fn permanent_tag_creation_failure_is_not_replayed() {
         diagnostics: &PublicationOutput::new("1.2.3", true, std::sync::Arc::new(crp_diag::Discard)),
     };
     let mut result = record(GithubState::Pending);
-    work.package(
-        publication.publication.packages.first().unwrap(),
-        None,
-        &mut result,
-    )
-    .unwrap_err();
+    let error = work
+        .package(
+            publication.publication.packages.first().unwrap(),
+            None,
+            &mut result,
+        )
+        .unwrap_err();
+    assert!(error.find_source::<FakeFailure>().is_some());
     assert_eq!(
         forge.calls.borrow().as_slice(),
         ["create:tool-v1.0.0", "tag:tool-v1.0.0"]

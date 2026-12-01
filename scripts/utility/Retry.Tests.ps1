@@ -176,19 +176,10 @@ Describe 'Test-TransientException' {
     }
 
     Describe 'GitHub Retry-After metadata' {
-        It 'extracts delta seconds and separates the response body' {
-            Get-RetryAfterDelay -Text "HTTP/2.0 429 Too Many Requests`r`nRetry-After: 60`r`n`r`n{}" |
-                Should -Be 60
+        It 'separates one response body from its headers' {
             $response = Split-GitHubHttpText -Text "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"
             $response.Headers | Should -Match 'HTTP/2.0 200 OK'
             $response.Body | Should -BeExactly '{"ok":true}'
-        }
-
-        It 'strips every header block while preserving slurp delimiters' {
-            $text = "[HTTP/2.0 200 OK`nX-Page: 1`n`n[{`"id`":1}]`n" +
-                ",HTTP/2.0 200 OK`nX-Page: 2`n`n[{`"id`":2}]]"
-            (Split-GitHubHttpText -Text $text).Body |
-                Should -BeExactly "[[{`"id`":1}]`n,[{`"id`":2}]]"
         }
 
         It 'marks HTTP dates and unknown secondary limits as unreplayable' {

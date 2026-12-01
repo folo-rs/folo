@@ -135,66 +135,14 @@ function Test-TransientException {
     return $false
 }
 
-function Get-RetryAfterDelay {
-    # Extracts GitHub's delta-seconds Retry-After header from a complete gh text response.
-    [CmdletBinding()]
-    [OutputType([Nullable[int]])]
-    param(
-        [AllowNull()][string] $Text
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $match = [regex]::Match($Text, '(?im)^retry-after:\s*(\d+)\s*$')
-    if (-not $match.Success) { return $null }
-    $seconds = 0
-    if (-not [int]::TryParse($match.Groups[1].Value, [ref]$seconds)) { return $null }
-    return $seconds
-}
-
 function Split-GitHubHttpText {
-    # Separates gh's `--include` headers from the JSON body without interpreting either.
+    # Separates one gh `--include` response into headers and body. Paginated callers read
+    # pages individually, so delimiters from `gh --paginate --slurp` never enter this helper.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string] $Text
     )
-
-    $firstStart = $Text.IndexOf('[HTTP/', [StringComparison]::Ordinal)
-    if ($firstStart -eq 0) {
-        $body = [Text.StringBuilder]::new()
-        [void]$body.Append('[')
-        $headerStart = 1
-        $headers = ''
-        while ($true) {
-            $headerEnd = $Text.IndexOf("`r`n`r`n", $headerStart, [StringComparison]::Ordinal)
-            $separatorLength = 4
-            if ($headerEnd -lt 0) {
-                $headerEnd = $Text.IndexOf("`n`n", $headerStart, [StringComparison]::Ordinal)
-                $separatorLength = 2
-            }
-            if ($headerEnd -lt 0) {
-                throw 'GitHub paginated HTTP output omitted a header/body boundary.'
-            }
-            if ([string]::IsNullOrEmpty($headers)) {
-                $headers = $Text.Substring($headerStart, $headerEnd - $headerStart)
-            }
-            $bodyStart = $headerEnd + $separatorLength
-            $nextCrLf = $Text.IndexOf("`r`n,HTTP/", $bodyStart, [StringComparison]::Ordinal)
-            $nextLf = $Text.IndexOf("`n,HTTP/", $bodyStart, [StringComparison]::Ordinal)
-            $next = if ($nextCrLf -ge 0) { $nextCrLf } elseif ($nextLf -ge 0) { $nextLf } else { -1 }
-            if ($next -lt 0) {
-                [void]$body.Append($Text.Substring($bodyStart))
-                break
-            }
-            $delimiterLength = if ($nextCrLf -eq $next) { 3 } else { 2 }
-            [void]$body.Append($Text.Substring($bodyStart, $next - $bodyStart + $delimiterLength))
-            $headerStart = $next + $delimiterLength
-        }
-        return [pscustomobject]@{
-            Headers = $headers
-            Body = $body.ToString()
-        }
-    }
 
     $parts = $Text -split '\r?\n\r?\n', 2
     if ($parts.Count -ne 2) {
@@ -236,9 +184,50 @@ function Add-RetryAfterRequirement {
     }
 }
 
+function Invoke-GitHubApiRead {
+    # Reads one GitHub API page with complete headers. Callers own semantic pagination and
+    # JSON decoding, while this boundary owns one bounded read/retry and Retry-After metadata.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [hashtable] $Field = @{},
+        [ValidateRange(1, 20)][int] $Attempt = 4,
+        [ValidateRange(0, 300)][int] $DelaySeconds = 3,
+        [ValidateRange(1.0, [double]::MaxValue)][double] $BackoffMultiplier = 2,
+        [ValidateRange(0, 300)][int] $MaxDelaySeconds = 30
+    )
+
+    $arguments = @('api', $Endpoint, '--method', 'GET', '--include')
+    foreach ($name in @($Field.Keys | Sort-Object)) {
+        $arguments += @('-f', "$name=$($Field[$name])")
+    }
+    return Invoke-WithRetry -Attempt $Attempt -DelaySeconds $DelaySeconds `
+        -BackoffMultiplier $BackoffMultiplier -MaxDelaySeconds $MaxDelaySeconds `
+        -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } `
+        -Action {
+            $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+            try {
+                $PSNativeCommandUseErrorActionPreference = $false
+                $output = @(& gh @arguments 2>&1)
+                $exitCode = $LASTEXITCODE
+            } finally {
+                $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+            }
+            $text = $output -join "`n"
+            if ($exitCode -ne 0) {
+                $failure = [InvalidOperationException]::new(
+                    "GitHub API GET failed (exit $exitCode): $Endpoint`: $text")
+                Add-RetryAfterRequirement -Exception $failure -Text $text
+                throw $failure
+            }
+            return Split-GitHubHttpText -Text $text
+        }
+}
+
 Export-ModuleMember -Function `
     Add-RetryAfterRequirement, `
-    Get-RetryAfterDelay, `
+    Invoke-GitHubApiRead, `
     Invoke-WithRetry, `
     Split-GitHubHttpText, `
     Test-TransientFailure, `

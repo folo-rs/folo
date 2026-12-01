@@ -5,6 +5,7 @@ mod candidate;
 mod client;
 mod outcome;
 mod reconciliation;
+pub(crate) mod retry;
 
 pub use batch::*;
 pub use client::*;

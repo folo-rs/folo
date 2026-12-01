@@ -18,33 +18,36 @@ $VerbosePreference = 'Continue'
 
 Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1')
 
-$endpoint = "repos/$Repository/actions/runs/$RunId/attempts/$RunAttempt/jobs?per_page=100"
-$json = Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDelaySeconds 30 `
-    -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } -Action {
-        $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-        try {
-            $PSNativeCommandUseErrorActionPreference = $false
-            $output = @(gh api --paginate --slurp --include `
-                    $endpoint 2>&1)
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
-        }
-        if ($exitCode -ne 0) {
-            $text = $output -join "`n"
-            $failure = [InvalidOperationException]::new(
-                "GitHub job read failed (exit $exitCode): $text")
-            Add-RetryAfterRequirement -Exception $failure -Text $text
-            throw $failure
-        }
-        return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
+$endpoint = "repos/$Repository/actions/runs/$RunId/attempts/$RunAttempt/jobs"
+$jobs = [Collections.Generic.List[object]]::new()
+$expected = $null
+$page = 1
+while ($page -le 100) {
+    $response = Invoke-GitHubApiRead -Endpoint $endpoint -Field @{
+        per_page = 100
+        page = $page
     }
-$json = (Split-GitHubHttpText -Text $json).Body
-$json | Set-Content -LiteralPath $OutputPath -Encoding utf8
-$pages = $json | ConvertFrom-Json
+    $pageValue = $response.Body | ConvertFrom-Json -AsHashtable -NoEnumerate
+    if ($null -eq $expected) { $expected = [int]$pageValue.total_count }
+    elseif ($expected -ne [int]$pageValue.total_count) {
+        throw "GitHub job total changed during pagination for run $RunId attempt $RunAttempt."
+    }
+    $batch = @($pageValue.jobs)
+    foreach ($job in $batch) { $jobs.Add($job) }
+    if ($jobs.Count -ge $expected) { break }
+    if ($batch.Count -eq 0) {
+        throw "GitHub job pagination did not advance for run $RunId attempt $RunAttempt."
+    }
+    $page++
+}
+if ($page -gt 100 -or $jobs.Count -ne $expected) {
+    throw "GitHub job pagination for run $RunId attempt $RunAttempt did not complete."
+}
+$evidence = @($jobs.ToArray())
+$evidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $OutputPath -Encoding utf8
 # Reusable callers prepend their job names, including Standard nested under Deep validation.
 # Only the required caller runs this case. Ignore any skipped descendants of the advisory call.
-$jobs = @($pages.jobs | Where-Object { $_.name -cmatch '(^| / )benchmark-canary / no-eligible-backfill / ' })
+$jobs = @($evidence | Where-Object { $_.name -cmatch '(^| / )benchmark-canary / no-eligible-backfill / ' })
 $preparation = @($jobs | Where-Object { $_.name -cmatch '(^| / )no-eligible-backfill / prepare$' })
 if ($preparation.Count -ne 1 -or $preparation[0].conclusion -cne 'success') {
     throw 'The no-eligible canary must have successful preparation in this run attempt.'
