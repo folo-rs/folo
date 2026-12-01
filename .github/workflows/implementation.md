@@ -39,9 +39,11 @@ target are exactly `required-checks`.
 
 `setup-environment` restores caches before invoking `scripts/setup/install-just.ps1`
 and then the ordinary `just install-tools` recipe. Both use the same verified binstall
-bootstrap and publisher-first policy as local development. Bootstrap constants are loaded
-through `scripts/utility/Constants.psm1`, also used by the pre-setup benchmark canary.
-See [development tool installation](../../docs/build-and-tooling.md#development-tool-installation).
+bootstrap and publisher-first policy as local development. The bootstrap retries a failed
+download or checksum verification once, then fails setup if the retry fails; extraction and
+execution remain single-attempt operations. Bootstrap constants are loaded through
+`scripts/utility/Constants.psm1`, also used by the pre-setup benchmark canary. See
+[development tool installation](../../docs/build-and-tooling.md#development-tool-installation).
 
 The shared development-tool cache owns Cargo-installed executables and their `.crates.toml`,
 `.crates2.json` and `binstall` metadata, which record installed versions and Git revisions

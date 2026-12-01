@@ -1042,9 +1042,10 @@ only genuinely transient faults.
 
 Retry wraps the operations most exposed to that risk: the in-repo Rust toolchain install (the
 `rustup toolchain install` a runner disk blip once failed with no retry, dropping a whole job on
-one bad sector), the actionlint/shellcheck/azcopy tool downloads (which re-fetch *and* re-verify
-the checksum, so a truncated payload re-downloads rather than being trusted). The Rust
-benchmark companion owns the equivalent typed HTTP policy for its GitHub operations.
+one bad sector), the cargo-binstall bootstrap (one retry of the download and checksum
+verification), and the actionlint/shellcheck/azcopy tool downloads (which re-fetch *and*
+re-verify the checksum, so a truncated payload re-downloads rather than being trusted).
+The Rust benchmark companion owns the equivalent typed HTTP policy for its GitHub operations.
 
 Non-idempotent creates never retry blindly: the companion reconciles a failed response
 against the intended marker and body. Reads and complete-body updates are idempotent and
