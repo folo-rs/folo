@@ -6,10 +6,6 @@ functionality takes place in a Windows Subsystem for Linux (WSL) virtual machine
 See `rust-toolchain.toml` for the required stable Rust toolchain version. The `nightly` toolchain
 is also required for some development tooling.
 
-Just requires a working directory whose path can be represented as UTF-8. Choose such a path
-for the checkout shared by Windows and WSL. If your checkout path does not meet this requirement,
-move or re-clone the repository before running the setup commands.
-
 # Development environment setup (Windows)
 
 Prerequisites:
