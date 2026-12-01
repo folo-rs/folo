@@ -69,6 +69,7 @@ impl ActionsIdentity {
         self.token_with_wait(client, thread::sleep)
     }
 
+    #[cfg_attr(test, mutants::skip)] // The real HTTP boundary is exercised by publication_identity.
     fn token_with_wait(
         &self,
         client: &Client,

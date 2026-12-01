@@ -92,7 +92,9 @@ Describe 'No-work backfill caller verification' {
         @{ Case = 'pending backfill' }
     ) {
         switch ($Case) {
-            'missing preparation' { $script:Evidence.pages[0].jobs = @() }
+            'missing preparation' {
+                $script:Evidence.pages = @($script:Evidence.pages[1])
+            }
             'failed preparation' { $script:Evidence.pages[0].jobs[0].conclusion = 'failure' }
             'duplicate preparation' { $script:Evidence.pages[0].jobs += $script:Evidence.pages[0].jobs[0] }
             'executed backfill' { $script:Evidence.pages[1].jobs[0].conclusion = 'success' }

@@ -178,6 +178,13 @@ Describe 'Test-TransientException' {
         Test-TransientException -Exception $outer | Should -BeTrue
     }
 
+    It 'recognizes a typed truncated HTTP body' {
+        $inner = [Net.Http.HttpIOException]::new(
+            [Net.Http.HttpRequestError]::ResponseEnded, 'body ended early')
+        $outer = [InvalidOperationException]::new('request failed', $inner)
+        Test-TransientException -Exception $outer | Should -BeTrue
+    }
+
     Describe 'GitHub Retry-After metadata' {
         It 'separates one response body from its headers' {
             $response = Split-GitHubHttpText -Text "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"

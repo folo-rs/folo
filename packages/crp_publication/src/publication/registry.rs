@@ -254,9 +254,13 @@ fn fold_index<T>(
     let mut line = String::new();
     loop {
         line.clear();
-        let read = input
-            .read_line(&mut line)
-            .map_err(RegistryTransportError::caused_by)?;
+        let read = input.read_line(&mut line).map_err(|error| -> AppError {
+            if error.kind() == io::ErrorKind::InvalidData {
+                RegistryQueryError::caused_by(error).into()
+            } else {
+                RegistryTransportError::caused_by(error).into()
+            }
+        })?;
         if read == 0 {
             return Ok(result);
         }
@@ -858,6 +862,14 @@ mod tests {
             .find_source::<RegistryQueryError>()
             .is_some()
         );
+    }
+
+    #[test]
+    fn invalid_utf8_is_not_a_transient_registry_transport_failure() {
+        let input = [0xff, b'\n'];
+        let error = fold_index(&input[..], "tool", false, |_, _| Ok(true)).unwrap_err();
+        assert!(error.find_source::<RegistryQueryError>().is_some());
+        assert!(error.find_source::<RegistryTransportError>().is_none());
     }
 
     #[test]

@@ -20,6 +20,10 @@ use crate::http_fixture::HttpService;
 enum ReleaseCreation {
     Success,
     LostResponse,
+    AbsentTransient,
+    ExhaustedTransient,
+    ExcessiveRetryAfter,
+    FailedConfirmation,
     Rejected,
 }
 
@@ -203,6 +207,10 @@ fn existing_binary_tag_emits_only_incomplete_native_pairs_and_dry_run_never_crea
     for creation in [
         ReleaseCreation::Success,
         ReleaseCreation::LostResponse,
+        ReleaseCreation::AbsentTransient,
+        ReleaseCreation::ExhaustedTransient,
+        ReleaseCreation::ExcessiveRetryAfter,
+        ReleaseCreation::FailedConfirmation,
         ReleaseCreation::Rejected,
     ] {
         let repository = Repository::new();
@@ -240,12 +248,15 @@ pkg-fmt="zip"
             "binary":{"name":"tool-command","targets":["x86_64-pc-windows-msvc","x86_64-unknown-linux-gnu"]}}]
     })).unwrap()).unwrap();
         let created = Arc::new(Mutex::new(false));
+        let release_posts = Arc::new(Mutex::new(0));
         let tag_reads = Arc::new(Mutex::new(0));
         let service = HttpService::new({
             let created = Arc::clone(&created);
+            let release_posts = Arc::clone(&release_posts);
             let tag_reads = Arc::clone(&tag_reads);
             let source = source.clone();
             move |_, mut request| {
+                let mut retry_after = None;
                 let (status, body) = match request.url() {
                     "/index/to/ol/tool" => (200, json!({"name":"tool","vers":"1.0.0"})),
                     "/repos/example/releases" => (200, json!({"full_name":"example/releases"})),
@@ -263,7 +274,14 @@ pkg-fmt="zip"
                     "/repos/example/releases/releases/tags/tool-v1.0.0"
                         if !*created.lock().unwrap() =>
                     {
-                        (404, json!({}))
+                        let status = if creation == ReleaseCreation::FailedConfirmation
+                            && *release_posts.lock().unwrap() > 0
+                        {
+                            401
+                        } else {
+                            404
+                        };
+                        (status, json!({}))
                     }
                     "/repos/example/releases/releases/tags/tool-v1.0.0" => (
                         200,
@@ -271,16 +289,35 @@ pkg-fmt="zip"
                     ),
                     "/repos/example/releases/releases" => {
                         assert_eq!(request.method(), &Method::Post);
-                        assert!(!*created.lock().unwrap());
+                        let mut posts = release_posts.lock().unwrap();
+                        *posts += 1;
                         let mut body = String::new();
                         request.as_reader().read_to_string(&mut body).unwrap();
                         let body: Value = serde_json::from_str(&body).unwrap();
                         assert_eq!(body.get("tag_name").unwrap(), "tool-v1.0.0");
                         assert_eq!(body.get("target_commitish").unwrap(), &source);
-                        *created.lock().unwrap() = creation != ReleaseCreation::Rejected;
                         let status = match creation {
-                            ReleaseCreation::Success => 201,
-                            ReleaseCreation::LostResponse => 502,
+                            ReleaseCreation::AbsentTransient if *posts == 1 => {
+                                retry_after = Some("0");
+                                503
+                            }
+                            ReleaseCreation::Success | ReleaseCreation::AbsentTransient => {
+                                *created.lock().unwrap() = true;
+                                201
+                            }
+                            ReleaseCreation::LostResponse => {
+                                *created.lock().unwrap() = true;
+                                502
+                            }
+                            ReleaseCreation::ExhaustedTransient
+                            | ReleaseCreation::FailedConfirmation => {
+                                retry_after = Some("0");
+                                503
+                            }
+                            ReleaseCreation::ExcessiveRetryAfter => {
+                                retry_after = Some("61");
+                                503
+                            }
                             ReleaseCreation::Rejected => 403,
                         };
                         (
@@ -311,12 +348,12 @@ pkg-fmt="zip"
                     ),
                     path => panic!("Unexpected forge request: {path}"),
                 };
-                request
-                    .respond(
-                        Response::from_string(body.to_string())
-                            .with_status_code(StatusCode(status)),
-                    )
-                    .unwrap();
+                let mut response =
+                    Response::from_string(body.to_string()).with_status_code(StatusCode(status));
+                if let Some(retry_after) = retry_after {
+                    response.add_header(Header::from_bytes("Retry-After", retry_after).unwrap());
+                }
+                request.respond(response).unwrap();
             }
         });
         let registry = RegistryClient::with_endpoint(
@@ -374,7 +411,19 @@ pkg-fmt="zip"
             &github,
         )
         .unwrap();
-        if creation == ReleaseCreation::Rejected {
+        let expected_posts = match creation {
+            ReleaseCreation::AbsentTransient => 2,
+            ReleaseCreation::ExhaustedTransient => 3,
+            _ => 1,
+        };
+        assert_eq!(*release_posts.lock().unwrap(), expected_posts);
+        if matches!(
+            creation,
+            ReleaseCreation::ExhaustedTransient
+                | ReleaseCreation::ExcessiveRetryAfter
+                | ReleaseCreation::FailedConfirmation
+                | ReleaseCreation::Rejected
+        ) {
             assert_ne!(result.errors, Vec::<String>::new());
             assert!(result.batches.is_empty());
             assert_eq!(result.packages.first().unwrap().state, GithubState::Failed);

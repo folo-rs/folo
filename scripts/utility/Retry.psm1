@@ -130,6 +130,10 @@ function Test-TransientException {
 
     $current = $Exception
     while ($null -ne $current) {
+        if ($current -is [Net.Http.HttpIOException] -and
+            $current.HttpRequestError -eq [Net.Http.HttpRequestError]::ResponseEnded) {
+            return $true
+        }
         if (Test-TransientFailure -Message $current.Message) { return $true }
         $current = $current.InnerException
     }
