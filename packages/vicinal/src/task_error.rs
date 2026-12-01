@@ -332,10 +332,10 @@ mod tests {
         struct Output;
 
         let error = TaskError::cancelled(|| Output);
-        assert!(!format!("{error:?}").is_empty());
+        assert_ne!(format!("{error:?}"), "");
         let _: Output = error.into_body().unwrap()();
 
         let error = TaskError::<Output>::panicked(Box::new(()));
-        assert!(!format!("{error:?}").is_empty());
+        assert_ne!(format!("{error:?}"), "");
     }
 }

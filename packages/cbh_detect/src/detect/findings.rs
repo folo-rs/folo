@@ -2313,7 +2313,8 @@ mod tests {
         );
         let (p, alpha) = gate_value(&log, Gate::Significance).expect("the significance gate ran");
         assert_eq!(
-            alpha, MAX_CHANGE_CHANCE_LEVEL,
+            alpha.to_bits(),
+            MAX_CHANGE_CHANCE_LEVEL.to_bits(),
             "the gate compares against the fixed alpha"
         );
         assert!(
@@ -2750,7 +2751,10 @@ mod tests {
                 .unwrap();
         assert_eq!(candidate.finding.baseline, 100.0);
         assert_eq!(candidate.finding.latest, 103.0);
-        assert_eq!(candidate.finding.relative_delta, PRACTICAL_RELATIVE);
+        assert_eq!(
+            candidate.finding.relative_delta.to_bits(),
+            PRACTICAL_RELATIVE.to_bits()
+        );
     }
 
     #[test]
@@ -3062,7 +3066,10 @@ mod tests {
         let candidate =
             evaluate_drift(&series, &values_of(&series), &mut GateLog::disabled()).unwrap();
         assert_eq!(candidate.finding.method, FindingMethod::Drift);
-        assert_eq!(candidate.finding.relative_delta, PRACTICAL_RELATIVE);
+        assert_eq!(
+            candidate.finding.relative_delta.to_bits(),
+            PRACTICAL_RELATIVE.to_bits()
+        );
         assert!(candidate.bh_p > 0.0);
     }
 
@@ -3079,7 +3086,7 @@ mod tests {
         );
         let (p, threshold) =
             gate_value(&log, Gate::Significance).expect("the significance gate ran");
-        assert_eq!(threshold, MAX_DRIFT_CHANCE_LEVEL);
+        assert_eq!(threshold.to_bits(), MAX_DRIFT_CHANCE_LEVEL.to_bits());
         assert!(p < MAX_DRIFT_CHANCE_LEVEL, "{p}");
     }
 

@@ -130,10 +130,9 @@ fn title_search_encodes_literal_phrase_and_uses_complete_metadata_pagination() {
 fn alert_search_includes_closed_and_empty_results_are_complete() {
     let github = github([response(StatusCode::OK, search(&[], 0))]);
     let identity = IssueIdentity::Alert(context().instance, NonZero::new(42).unwrap());
-    assert!(
-        block_on(github.search_issues(&repository(), &identity.phrase(), true))
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        block_on(github.search_issues(&repository(), &identity.phrase(), true)).unwrap(),
+        Vec::new()
     );
     assert_eq!(
         github
@@ -348,7 +347,7 @@ fn comment_reads_and_writes_stay_within_the_selected_pr() {
     let comments = block_on(github.comments(&repository(), 7)).unwrap();
     assert_eq!(comments.len(), 3);
     assert_eq!(comments.first().unwrap().body, "first");
-    assert!(comments.get(1).unwrap().body.is_empty());
+    assert_eq!(comments.get(1).unwrap().body, "");
     block_on(github.create_comment(&repository(), 7, "created")).unwrap();
     block_on(github.update_comment(&repository(), 4, "updated")).unwrap();
     let requests = github.http.requests.borrow();

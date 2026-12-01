@@ -41,7 +41,7 @@ fn standalone_versions_reach_the_merged_tree_without_publishing_setup() {
         let history = fixture.sha("HEAD");
         fixture.git(&["switch", "-c", "one-off"]);
         fixture.write("packages/support/src/lib.rs", "pub fn changed() {}\n");
-        assert!(fixture.git(&["remote"]).trim().is_empty());
+        assert_eq!(fixture.git(&["remote"]).trim(), "");
         assert!(!fixture.path().join(".cargo/release_plan.toml").exists());
         assert!(!fixture.path().join(".github").exists());
         let before = command(&fixture)
@@ -157,10 +157,10 @@ fn standalone_versions_reach_the_merged_tree_without_publishing_setup() {
         fixture.git(&["merge", "--squash", "one-off"]);
         fixture.commit("merge version-increment PR");
         success(command(&fixture).args(["check", "--release-history", "HEAD"]));
-        assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
+        assert_eq!(fixture.git(&["status", "--porcelain"]).trim(), "");
         assert!(!fixture.path().join(".cargo/release_plan.toml").exists());
         assert!(!fixture.path().join(".github").exists());
-        assert!(fixture.git(&["remote"]).trim().is_empty());
+        assert_eq!(fixture.git(&["remote"]).trim(), "");
     });
 }
 
@@ -189,12 +189,8 @@ fn complete_comparison(directory: &Path) {
     assert_eq!(result.get("completed").unwrap(), true);
     assert_eq!(result.get("findings").unwrap(), false);
     // These packages have no public Rust library contract; this run needs no registry baseline.
-    assert!(
-        result
-            .get("packages")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        result.get("packages").unwrap().as_array().unwrap(),
+        &Vec::<Value>::new()
     );
 }

@@ -402,7 +402,7 @@ fn established_versions_and_dry_runs_never_acquire_upload_credentials() {
         assert_eq!(runtime.uploads.get(), 0);
         assert!(runtime.context.borrow().is_none());
         assert!(runtime.target.borrow().is_none());
-        assert!(identity.operations().is_empty());
+        assert_eq!(identity.operations(), Vec::<&str>::new());
     }
 }
 
@@ -480,7 +480,7 @@ fn mismatched_source_configuration_and_requests_fail_before_registry_or_credenti
     .unwrap_err();
     assert_eq!(runtime.uploads.get(), 0);
     assert!(runtime.target.borrow().is_none());
-    assert!(identity.operations().is_empty());
+    assert_eq!(identity.operations(), Vec::<&str>::new());
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn acquisition_time_source_drift_fails_before_registry_work() {
     }
     with_io_test(|| {
         let (repository, publication) = publication_source();
-        assert!(repository.command(&["status", "--porcelain"]).is_empty());
+        assert_eq!(repository.command(&["status", "--porcelain"]), "");
         let artifacts = tempfile::tempdir().unwrap();
         let publication_path = artifacts.path().join("publication.json");
         publication.write(&publication_path).unwrap();

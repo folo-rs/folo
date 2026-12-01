@@ -302,14 +302,14 @@ mod tests {
     #[test]
     fn build_correctly_configures_histogram() {
         let no_histogram = Event::builder().name("no_histogram").build();
-        assert!(no_histogram.snapshot().bucket_magnitudes.is_empty());
+        assert_eq!(no_histogram.snapshot().bucket_magnitudes, []);
         assert!(no_histogram.snapshot().bucket_counts.is_empty());
 
         let empty_buckets = Event::builder()
             .name("empty_buckets")
             .histogram(&[])
             .build();
-        assert!(empty_buckets.snapshot().bucket_magnitudes.is_empty());
+        assert_eq!(empty_buckets.snapshot().bucket_magnitudes, []);
         assert!(empty_buckets.snapshot().bucket_counts.is_empty());
 
         let buckets = &[1, 10, 100, 1000];

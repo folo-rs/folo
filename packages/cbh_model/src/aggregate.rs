@@ -316,8 +316,8 @@ mod tests {
     #[test]
     fn empty_input_yields_empty_output() {
         let combined = min_per_metric(&[]).unwrap();
-        assert!(combined.results.is_empty());
-        assert!(combined.selections.is_empty());
+        assert_eq!(combined.results, []);
+        assert_eq!(combined.selections, []);
     }
 
     #[test]

@@ -286,10 +286,7 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact comparison is appropriate for this test"
-    )]
+
     fn max_processor_time_equals_processor_count() {
         let platform = BuildTargetPlatform;
         #[expect(

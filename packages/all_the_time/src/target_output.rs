@@ -388,9 +388,9 @@ mod tests {
         let platform = PlatformFacade::fake(fake_platform);
         let session = Session::with_platform(platform);
 
-        assert!(session.to_report().output_files().is_empty());
+        assert_eq!(session.to_report().output_files(), Vec::new());
         _ = session.operation("unmeasured");
-        assert!(session.to_report().output_files().is_empty());
+        assert_eq!(session.to_report().output_files(), Vec::new());
     }
 
     #[test]

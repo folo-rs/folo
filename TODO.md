@@ -40,11 +40,16 @@ pre-check — needs one listing per engine instead of one listing overall.
 Reordering rewrites every stored key, so it is not worth a storage-schema break
 on its own. Do it as part of the next change that breaks the schema anyway.
 
-## Enable newer Clippy module-root and bit-width lints
+## Move stable-only lint settings into the workspace manifest
 
-When the pinned Rust toolchain provides `clippy::definition_in_module_root` and
-`clippy::manual_bit_width`, enable both as warnings in the root `Cargo.toml` and
-adjust every reported violation. Rust 1.98.1 does not recognize either lint.
+At MSRV 1.99, enable `rust::raw_borrows_via_references` in
+`[workspace.lints.rust]` in [Cargo.toml](Cargo.toml). The current MSRV 1.95 rejects that
+lint in the shared manifest as an unknown lint, so keeping it in the manifest would break
+MSRV validation.
+
+At MSRV 1.100, once every Cargo version that reads the workspace manifest supports
+`[workspace.lints.cargo]` without warnings, enable `cargo::manual_readme`,
+`cargo::non_kebab_case_bins` and `cargo::non_kebab_case_features` there.
 
 ## Isolate remaining workflow concurrency groups by pull request
 

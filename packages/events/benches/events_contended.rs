@@ -56,10 +56,7 @@ fn contended_auto_reset(c: &mut Criterion) {
         {
             let event = events::AutoResetEvent::boxed();
             Run::new()
-                .prepare_thread({
-                    let event = event.clone();
-                    move |_| event.clone()
-                })
+                .prepare_thread(move |_| event.clone())
                 .iter(|args| {
                     let event = args.thread_state();
                     event.set();
@@ -97,10 +94,7 @@ fn contended_manual_reset(c: &mut Criterion) {
         {
             let event = events::ManualResetEvent::boxed();
             Run::new()
-                .prepare_thread({
-                    let event = event.clone();
-                    move |_| event.clone()
-                })
+                .prepare_thread(move |_| event.clone())
                 .iter(|args| {
                     let event = args.thread_state();
                     event.set();

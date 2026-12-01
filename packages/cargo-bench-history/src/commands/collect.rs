@@ -883,7 +883,7 @@ fn build_bench_argv(
         )
         .into());
     };
-    debug_assert!(!program.is_empty());
+    debug_assert_ne!(program, "");
 
     let mut argv = bench_command.to_vec();
     if options.packages.is_empty() {
@@ -2155,7 +2155,7 @@ mod tests {
             "expected an empty-harvest note, got {:?}",
             reporter.notes()
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2357,7 +2357,7 @@ mod tests {
             )
             .err()
             .unwrap();
-            assert!(storage.keys().is_empty());
+            assert_eq!(storage.keys(), Vec::<String>::new());
         }
     }
 
@@ -2382,7 +2382,7 @@ mod tests {
             .err()
             .unwrap();
             assert!(error.find_source::<CollectionOutputError>().is_some());
-            assert!(storage.keys().is_empty());
+            assert_eq!(storage.keys(), Vec::<String>::new());
         }
     }
 
@@ -2408,7 +2408,7 @@ mod tests {
             .unwrap();
             assert_eq!(summary.harvested, 1);
             assert_eq!(storage.keys().len(), 1);
-            assert!(summary.runs.is_empty());
+            assert_eq!(summary.runs, Vec::<(Engine, Run)>::new());
             assert!(summary.snapshot.is_none());
         }
     }
@@ -2643,7 +2643,7 @@ mod tests {
             panic!("expected completion");
         };
         assert!(message.contains("nothing stored"), "{message}");
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2714,7 +2714,7 @@ mod tests {
         let failure = error.find_source::<EngineFailedError>().unwrap();
         assert_eq!(failure.engine(), "cargo bench");
         assert_eq!(failure.code(), 101);
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2734,7 +2734,7 @@ mod tests {
         let terminated = error.find_source::<EngineTerminatedError>().unwrap();
         assert_eq!(terminated.engine(), "cargo bench");
         assert!(error.find_source::<EngineFailedError>().is_none());
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2754,7 +2754,7 @@ mod tests {
             error.find_source::<io::Error>().unwrap().kind(),
             io::ErrorKind::Other
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2775,7 +2775,7 @@ mod tests {
             error.find_source::<io::Error>().unwrap().kind(),
             io::ErrorKind::Other
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2796,7 +2796,7 @@ mod tests {
             error.find_source::<io::Error>().unwrap().kind(),
             io::ErrorKind::Other
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2816,7 +2816,7 @@ mod tests {
             error.find_source::<io::Error>().unwrap().kind(),
             io::ErrorKind::Other
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2895,7 +2895,7 @@ mod tests {
 
         let parse = error.find_source::<ParseOutputError>().unwrap();
         assert_eq!(parse.path(), Path::new("criterion/grp/std/now/new"));
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2912,7 +2912,7 @@ mod tests {
 
         let parse = error.find_source::<ParseOutputError>().unwrap();
         assert_eq!(parse.path(), Path::new("alloc_tracker/allocate_vec.json"));
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -2929,7 +2929,7 @@ mod tests {
 
         let parse = error.find_source::<ParseOutputError>().unwrap();
         assert_eq!(parse.path(), Path::new("all_the_time/read_cell.json"));
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -3178,7 +3178,7 @@ mod tests {
 
         let parse = error.find_source::<ParseOutputError>().unwrap();
         assert_eq!(parse.path(), Path::new("a/summary.json"));
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -3648,7 +3648,7 @@ mod tests {
             2,
             "the run after the failure must not start"
         );
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -3671,7 +3671,7 @@ mod tests {
         let inconsistent = error.find_source::<InconsistentRunsError>().unwrap();
         assert_eq!(inconsistent.engine(), Engine::AllTheTime.to_string());
         assert!(error.find_source::<AggregateError>().is_some());
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
     }
 
     #[test]
@@ -3692,7 +3692,7 @@ mod tests {
             drive_best_of(&options, &runner, &probe, &output, &storage, &reporter).unwrap();
 
         assert_eq!(runner.calls.lock().unwrap().len(), 2);
-        assert!(storage.keys().is_empty());
+        assert_eq!(storage.keys(), Vec::<String>::new());
         let RunOutcome::Completed { message } = outcome else {
             panic!("expected completion");
         };

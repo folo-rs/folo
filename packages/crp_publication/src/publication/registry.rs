@@ -908,10 +908,9 @@ mod tests {
                     RegistryState::Missing
                 }
             );
-            assert!(
-                select_uploads(&mut outcome, |_, _| Ok(true), output.notes())
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                select_uploads(&mut outcome, |_, _| Ok(true), output.notes()).unwrap(),
+                Vec::<String>::new()
             );
             let error = select_uploads(
                 &mut outcome,
@@ -927,7 +926,7 @@ mod tests {
     fn confirmed_upload_status_retains_only_unsuccessful_cargo_exits_as_notes() {
         let mut outcome = pending_outcome(false);
         record_upload_status(&mut outcome, true, "success");
-        assert!(outcome.notes.is_empty());
+        assert_eq!(outcome.notes, Vec::<String>::new());
         record_upload_status(&mut outcome, false, "exit-canary");
         assert_eq!(outcome.notes.len(), 1);
         assert!(outcome.notes.first().unwrap().contains("exit-canary"));

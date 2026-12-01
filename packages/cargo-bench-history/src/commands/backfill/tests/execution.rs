@@ -149,7 +149,7 @@ fn run_commits_reruns_a_recorded_commit_when_overwriting() {
     // With --overwrite the pre-check is bypassed: every commit, including the
     // already-recorded c1, is reset and run.
     assert!(runner.ran.borrow().iter().eq(["c0", "c1", "f1"].iter()));
-    assert!(report.skipped_existing.is_empty());
+    assert_eq!(report.skipped_existing, Vec::<String>::new());
     assert!(
         report.stored.iter().eq([
             ("c0".to_owned(), 1),

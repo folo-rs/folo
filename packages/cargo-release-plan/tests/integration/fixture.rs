@@ -263,7 +263,7 @@ fn hermetic_fixtures_preserve_isolation_and_git_semantics() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, Vec::<u8>::new());
 
     let command = hermetic_git();
     let global_config = command
@@ -273,7 +273,7 @@ fn hermetic_fixtures_preserve_isolation_and_git_semantics() {
         .1
         .unwrap();
     assert!(Path::new(global_config).is_file());
-    assert!(fs::read(global_config).unwrap().is_empty());
+    assert_eq!(fs::read(global_config).unwrap(), Vec::<u8>::new());
     assert_eq!(
         hermetic_git()
             .get_envs()
@@ -315,7 +315,7 @@ fn hermetic_fixtures_preserve_isolation_and_git_semantics() {
     assert_ne!(first.path(), second.path());
     let seed = second.sha("HEAD");
     assert_eq!(first.sha("HEAD"), seed);
-    assert!(second.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(second.git(&["status", "--porcelain"]), "");
 
     // An actual clean filter must still run when the ordinary commit helper
     // stages content. Git itself is available on every supported test host.
@@ -343,10 +343,10 @@ fn hermetic_fixtures_preserve_isolation_and_git_semantics() {
     assert_eq!(second.sha("HEAD"), seed);
     assert_eq!(second.read("packages/demo/src/lib.rs"), "pub fn f() {}\n");
     assert!(!second.path().join("filtered.txt").exists());
-    assert!(second.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(second.git(&["status", "--porcelain"]), "");
     let third = seeded_package();
     assert_eq!(third.sha("HEAD"), seed);
-    assert!(third.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(third.git(&["status", "--porcelain"]), "");
 }
 
 /// Writes a package whose only target is an executable.

@@ -96,7 +96,7 @@ fn historical_manifest_batches_decode_only_selected_members() {
     let changed = classify(&manifest, Some("HEAD"), Verbose::new(false, &Discard)).unwrap();
     let changed = changed.packages.first().unwrap();
     assert_eq!(changed.status(), PackageStatus::NeedsIncrement);
-    assert!(!changed.patch().is_empty());
+    assert_ne!(changed.patch(), "");
 }
 
 #[test]
@@ -358,8 +358,8 @@ fn definitively_excluded_broken_and_cyclic_links_are_not_resolved() {
     let (changed, patch, stat, _) =
         diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(changed.is_empty());
-    assert!(patch.is_empty());
+    assert_eq!(changed, Vec::new());
+    assert_eq!(patch, "");
     assert_eq!((stat.files, stat.insertions, stat.deletions), (0, 0, 0));
 }
 
@@ -394,8 +394,8 @@ fn excluded_recursive_broken_and_cyclic_links_are_pruned_before_resolution() {
     let (changed, patch, stat, _) =
         diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(changed.is_empty());
-    assert!(patch.is_empty());
+    assert_eq!(changed, Vec::new());
+    assert_eq!(patch, "");
     assert_eq!((stat.files, stat.insertions, stat.deletions), (0, 0, 0));
 }
 
@@ -515,8 +515,8 @@ fn outside_directory_targets_acquire_child_modes_and_links() {
     let (changed, patch, stat, _) =
         diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(changed.is_empty());
-    assert!(patch.is_empty());
+    assert_eq!(changed, Vec::new());
+    assert_eq!(patch, "");
     assert_eq!((stat.files, stat.insertions, stat.deletions), (0, 0, 0));
 }
 
@@ -655,8 +655,8 @@ fn changing_a_link_pointer_without_changing_its_payload_is_unchanged() {
     };
     let (changed, patch, stat, _) =
         diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
-    assert!(changed.is_empty());
-    assert!(patch.is_empty());
+    assert_eq!(changed, Vec::new());
+    assert_eq!(patch, "");
     assert_eq!((stat.files, stat.insertions, stat.deletions), (0, 0, 0));
 }
 
@@ -875,7 +875,7 @@ fn package_diff_preserves_presence_modes_content_and_external_resources() {
         ]
     );
     assert_eq!((stat.files, stat.insertions, stat.deletions), (5, 2, 2));
-    assert!(untracked.is_empty());
+    assert_eq!(untracked, Vec::<String>::new());
     assert!(patch.contains("+added\n"));
     assert!(patch.contains("-deleted\n"));
     assert!(patch.contains("-before\n+after\n"));

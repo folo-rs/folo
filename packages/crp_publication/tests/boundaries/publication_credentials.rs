@@ -210,7 +210,7 @@ fn provider_issues_only_requested_credentials_and_parent_revokes_the_lease() {
                 ),
             )
             .unwrap_err();
-            assert!(service.operations().is_empty());
+            assert_eq!(service.operations(), Vec::<&str>::new());
             assert_eq!(
                 serde_json::from_slice::<Value>(&rejected).unwrap(),
                 json!({"v":[1]})
@@ -306,7 +306,7 @@ fn assert_rejected_protocol_requests(context: &Path, service: &IdentityService) 
         assert_eq!(messages.first().unwrap(), &json!({"v":[1]}));
         assert_eq!(messages.last().unwrap().pointer("/Err/kind").unwrap(), kind);
         assert!(messages.last().unwrap().get("Ok").is_none());
-        assert!(service.operations().is_empty());
+        assert_eq!(service.operations(), Vec::<&str>::new());
         assert_eq!(fs::read_dir(context.parent().unwrap()).unwrap().count(), 1);
     }
 }

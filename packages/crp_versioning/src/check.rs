@@ -628,7 +628,7 @@ mod tests {
                 let (passed, message, warnings) =
                     check_workspace(|| Ok(data), format, false, |_| panic!("no probe")).unwrap();
                 assert_eq!(passed, status == PackageStatus::Unchanged);
-                assert!(warnings.is_empty());
+                assert_eq!(warnings, "");
                 if passed {
                     assert_eq!(message, "Every release and workspace-version check passed.");
                 } else {
@@ -670,7 +670,7 @@ mod tests {
                     assert_eq!(probed.get(), verify);
                     assert_eq!(warnings, if verify { "packaging observation" } else { "" });
                     if passed {
-                        assert!(!message.is_empty());
+                        assert_ne!(message, "");
                     } else {
                         assert_eq!(message, expected);
                     }
@@ -696,8 +696,8 @@ mod tests {
         let (passed, message, warnings) =
             check_workspace(|| Ok(data), CheckFormat::Text, false, |_| panic!()).unwrap();
         assert!(!passed);
-        assert!(!message.is_empty());
-        assert!(warnings.is_empty());
+        assert_ne!(message, "");
+        assert_eq!(warnings, "");
     }
 
     #[test]

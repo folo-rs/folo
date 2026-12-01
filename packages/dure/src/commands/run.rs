@@ -701,8 +701,8 @@ mod tests {
             launcher_warning(LauncherTie::Unknown),
             launcher_warning(LauncherTie::Confirmed)
         );
-        assert!(!launcher_warning(LauncherTie::Unknown).is_empty());
-        assert!(!launcher_warning(LauncherTie::Confirmed).is_empty());
+        assert_ne!(launcher_warning(LauncherTie::Unknown), "");
+        assert_ne!(launcher_warning(LauncherTie::Confirmed), "");
     }
 
     #[test]
@@ -715,7 +715,7 @@ mod tests {
         ];
         let mut unique = HashSet::new();
         for note in notes {
-            assert!(!note.is_empty());
+            assert_ne!(note, "");
             assert!(unique.insert(note));
         }
     }

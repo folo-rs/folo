@@ -396,7 +396,7 @@ fn native_commands_use_owned_empty_configuration_and_disable_ambient_git_behavio
         .1
         .unwrap();
     assert_eq!(Path::new(path), GLOBAL_CONFIG.path().join("config"));
-    assert!(fs::read(path).unwrap().is_empty());
+    assert_eq!(fs::read(path).unwrap(), Vec::<u8>::new());
     run(root.path(), "git", &["init", "--quiet", "--template="]);
     for (key, value) in [
         ("user.name", "Release fixture"),

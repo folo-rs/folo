@@ -33,7 +33,6 @@ const ANCHOR_UNIX: i64 = 1_750_000_000;
 // and exit mapping stay in library-tested functions; see docs/implementation.md.
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg_attr(test, mutants::skip)]
-#[must_use]
 #[tokio::main]
 pub async fn run() -> ExitCode {
     exit_code(run_harness(Cli::parse()).await)

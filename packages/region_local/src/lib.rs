@@ -38,7 +38,7 @@
 //! There are two ways to create region-local values:
 //!
 //! 1. Define a static variable in a [`region_local!`][2] block.
-//! 2. Use the [`RegionLocal`][4] type inside a [`linked::InstancePerThread<T>`][6]
+//! 2. Use the [`RegionLocal`] type inside a [`linked::InstancePerThread<T>`][6]
 //!    or [`linked::InstancePerThreadSync<T>`][7] wrapper.
 //!
 //! The difference is only a question of convenience - static variables are easier to use but come
@@ -75,7 +75,7 @@
 //! different region-local objects may be determined at runtime (e.g. a separate value
 //! for each log source loaded from configuration).
 //!
-//! In this case, you can directly use the [`RegionLocal`][4] type which underpins the mechanisms
+//! In this case, you can directly use the [`RegionLocal`] type which underpins the mechanisms
 //! exposed by the macro. This type is implemented using the [linked object pattern][3] and
 //! can be manually used via the [`InstancePerThread<T>`][6] or
 //! [`InstancePerThreadSync<T>`][7] wrapper type, as `InstancePerThreadSync<RegionLocal<T>>`.
@@ -97,7 +97,7 @@
 //! favorite_color.set_local("red".to_string());
 //! ```
 //!
-//! See the documentation of the [`linked`][linked] crate for more details on the mechanisms
+//! See the documentation of the [`linked`] crate for more details on the mechanisms
 //! offered by the linked object pattern. Additional capabilities exist beyond those described here.
 //!
 //! # Consistency guarantees
@@ -170,7 +170,6 @@
 //! [1]: crate::RegionLocalExt
 //! [2]: https://doc.rust-lang.org/std/macro.thread_local.html
 //! [3]: crate::region_local
-//! [4]: crate::RegionLocal
 //! [5]: https://docs.rs/region_cached/latest/region_cached/
 //! [6]: linked::InstancePerThread
 //! [7]: linked::InstancePerThreadSync

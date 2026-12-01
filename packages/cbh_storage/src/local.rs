@@ -592,7 +592,7 @@ mod tests {
 
         let keys = storage.list("v1/").await.unwrap();
 
-        assert!(keys.is_empty());
+        assert_eq!(keys, Vec::<String>::new());
     }
 
     #[tokio::test]

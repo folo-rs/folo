@@ -38,7 +38,7 @@ fn anchorless_dependents_and_helpers_do_not_invent_decisions() {
         vec![helper("helper", "1.0.0")],
         &[],
     );
-    assert!(generate(&report, &[]).unwrap().increments.is_empty());
+    assert_eq!(generate(&report, &[]).unwrap().increments, Vec::new());
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn empty_and_consistent_reports_generate_empty_proposals() {
             &[&["a", "b"]],
         ),
     ] {
-        assert!(generate(&report, &[]).unwrap().increments.is_empty());
+        assert_eq!(generate(&report, &[]).unwrap().increments, Vec::new());
     }
 }
 

@@ -1,6 +1,7 @@
 [group('quality')]
 clippy PROFILE='dev':
-    cargo clippy {{ target_package }} --profile {{ PROFILE }} --all-targets --all-features --locked -- -D warnings
+    cargo clippy {{ target_package }} --profile {{ PROFILE }} --all-targets --all-features --locked -- \
+        -D warnings
 
 [group('quality')]
 [script]

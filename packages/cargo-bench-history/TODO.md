@@ -13,3 +13,9 @@ static client secret, storage key or other long-lived credential fallback.
 
 References: [GitHub OIDC claims](https://docs.github.com/en/actions/reference/security/oidc)
 and [Microsoft Entra workload identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation).
+
+## MSRV 1.99: consume the Azure setup driver's output buffers
+
+In [`TokioSetupProcess::run`](src/commands/setup_azure/ports.rs), pass the owned stdout and
+stderr buffers to `String::from_utf8_lossy_owned` when constructing `ProcessOutput`. This
+keeps lossy decoding without borrowing each buffer and then copying the text.

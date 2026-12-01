@@ -284,7 +284,7 @@ fn native_core_commands_preserve_environment_checkout_streams_and_reports() {
         reports.first().unwrap().parent(),
         reports.last().unwrap().parent()
     );
-    assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
     let log = fs::read_to_string(fixture.path("tool.log")).unwrap();
     assert!(log.contains("--workspace"));
     assert!(log.contains("--ignore-errors"));
@@ -442,7 +442,7 @@ fn native_artifact_paths_require_literal_glob_handoff() {
             assert_eq!(report.get("outcome").unwrap(), "findings");
         }
     }
-    assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
 }
 
 #[test]

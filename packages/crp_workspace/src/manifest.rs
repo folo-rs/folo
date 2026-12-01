@@ -2247,8 +2247,8 @@ license-file.workspace = true
         )
         .unwrap()
         .unwrap();
-        assert!(parsed.resource_paths.is_empty());
-        assert!(parsed.inherited_resource_paths.is_empty());
+        assert_eq!(parsed.resource_paths, Vec::<String>::new());
+        assert_eq!(parsed.inherited_resource_paths, Vec::<String>::new());
         assert!(!parsed.auto_readme);
     }
 
@@ -2266,7 +2266,7 @@ license-file.workspace = true
         .unwrap()
         .unwrap();
         assert!(detected.auto_readme);
-        assert!(detected.resource_paths.is_empty());
+        assert_eq!(detected.resource_paths, Vec::<String>::new());
 
         let enabled = parse_package_manifest(
             "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nreadme = true\n",
@@ -2328,7 +2328,7 @@ b.workspace = true
         )
         .unwrap()
         .unwrap();
-        assert!(parsed.inherited_path_dependencies.is_empty());
+        assert_eq!(parsed.inherited_path_dependencies, Vec::<String>::new());
     }
 
     /// Cargo's conventional installable binary layouts are reconstructed.

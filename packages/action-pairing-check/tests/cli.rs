@@ -33,7 +33,7 @@ fn unrelated_release_returns_only_false() {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"false\n");
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, b"");
     });
 }
 
@@ -53,7 +53,7 @@ fn empty_release_does_not_require_a_manifest() {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"false\n");
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, b"");
     });
 }
 
@@ -91,12 +91,12 @@ fn a_pinned_release_returns_true_and_malformed_input_is_an_error() {
         let output = invoke(true);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"true\n");
-        assert!(!output.stderr.is_empty());
+        assert_ne!(output.stderr, b"");
         fs::write(&manifest, "{}").unwrap();
         let output = invoke(false);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert_eq!(output.stdout, b"");
+        assert_ne!(output.stderr, b"");
     });
 }
 
@@ -135,7 +135,7 @@ fn release_plan_pins_require_pairing_even_when_benchmark_pins_do_not() {
                 .unwrap();
             assert!(output.status.success());
             assert_eq!(output.stdout, expected);
-            assert!(output.stderr.is_empty());
+            assert_eq!(output.stderr, b"");
         }
 
         for action in [None, Some("unknown-action")] {
@@ -146,8 +146,8 @@ fn release_plan_pins_require_pairing_even_when_benchmark_pins_do_not() {
             }
             let output = command.output().unwrap();
             assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            assert!(!output.stderr.is_empty());
+            assert_eq!(output.stdout, b"");
+            assert_ne!(output.stderr, b"");
         }
     });
 }
@@ -160,8 +160,8 @@ fn missing_required_argument_is_an_error() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert_eq!(output.stdout, b"");
+        assert_ne!(output.stderr, b"");
     });
 }
 

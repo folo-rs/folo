@@ -83,8 +83,8 @@ fn historical_paths_distinguish_local_inherited_and_outside_members() {
             .map(str::to_string)
             .into()
     );
-    assert!(source.path_edges("").unwrap().is_empty());
-    assert!(source.path_edges("absent").unwrap().is_empty());
+    assert_eq!(source.path_edges("").unwrap(), Vec::<String>::new());
+    assert_eq!(source.path_edges("absent").unwrap(), Vec::<String>::new());
 
     let members = parse_workspace_members(
         &root.to_string(),

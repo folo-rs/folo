@@ -59,7 +59,7 @@ fn preparation_preserves_a_recorded_lockfile_that_the_locked_build_rejects() {
             fs::read(repository.path().join("Cargo.lock")).unwrap(),
             lock
         );
-        assert!(repository.command(&["status", "--porcelain"]).is_empty());
+        assert_eq!(repository.command(&["status", "--porcelain"]), "");
     });
 }
 

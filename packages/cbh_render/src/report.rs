@@ -3871,8 +3871,14 @@ mod tests {
 
     #[test]
     fn topology_columns_empty_series_yields_no_columns() {
-        assert!(topology_columns(&[], None, CHART_WIDTH as usize).is_empty());
-        assert!(topology_columns(&[], Some(9), CHART_WIDTH as usize).is_empty());
+        assert_eq!(
+            topology_columns(&[], None, CHART_WIDTH as usize),
+            Vec::<f64>::new()
+        );
+        assert_eq!(
+            topology_columns(&[], Some(9), CHART_WIDTH as usize),
+            Vec::<f64>::new()
+        );
     }
 
     #[test]

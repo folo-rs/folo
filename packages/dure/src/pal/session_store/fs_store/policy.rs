@@ -195,8 +195,8 @@ mod tests {
         ];
         assert_eq!(published_records(stored.clone()), vec![record]);
         assert_eq!(reservations(stored), vec![(claim_id, owner)]);
-        assert!(published_records(Vec::new()).is_empty());
-        assert!(reservations(Vec::new()).is_empty());
+        assert_eq!(published_records(Vec::new()), Vec::new());
+        assert_eq!(reservations(Vec::new()), Vec::new());
     }
 
     #[test]

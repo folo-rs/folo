@@ -382,7 +382,7 @@ mod tests {
         reporter.if_enabled(|_| panic!("quiet diagnostics must not be evaluated"));
         reporter.timing("stage", Duration::ZERO);
         reporter.announce("selected base");
-        assert!(reporter.notes().is_empty());
+        assert_eq!(reporter.notes(), Vec::<String>::new());
         assert!(!reporter.timed("stage"));
         assert_eq!(reporter.announcements(), ["selected base"]);
     }

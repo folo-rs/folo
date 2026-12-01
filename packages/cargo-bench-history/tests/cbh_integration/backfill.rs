@@ -31,10 +31,10 @@ fn backfill_rejects_unavailable_git() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    assert_ne!(output.stderr, Vec::<u8>::new());
     assert!(!completion.exists());
-    assert!(workspace.stored_objects().is_empty());
+    assert_eq!(workspace.stored_objects(), Vec::<(String, Run)>::new());
     assert_eq!(workspace.head(), head_before);
     assert_eq!(
         workspace.git(&["worktree", "list", "--porcelain"]).stdout,
@@ -65,9 +65,9 @@ fn backfill_rejects_non_git_directory() {
         let output = command.output().unwrap();
 
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
-        assert!(workspace.stored_objects().is_empty());
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_ne!(output.stderr, Vec::<u8>::new());
+        assert_eq!(workspace.stored_objects(), Vec::<(String, Run)>::new());
         assert!(!workspace.root().join(".git").exists());
         assert!(!workspace.root().join("target").exists());
     }
@@ -177,7 +177,7 @@ async fn bounded_backfill_completes_each_commit_and_resumes_in_the_same_partitio
         assert_eq!(run.context.git.commit.as_ref(), Some(&newer));
         assert!(!run.context.git.dirty);
         assert_eq!(run.context.best_of.unwrap().get(), 2);
-        assert!(!run.results.is_empty());
+        assert_ne!(run.results, Vec::<BenchmarkResult>::new());
     }
     assert_eq!(
         workspace.git(&["worktree", "list", "--porcelain"]).stdout,

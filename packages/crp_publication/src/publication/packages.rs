@@ -488,11 +488,11 @@ mod tests {
                     .unwrap(),
                 expected
             );
-            assert!(
+            assert_eq!(
                 workspace
                     .registry_targets(Some(&["another".to_owned()]))
-                    .unwrap()
-                    .is_empty()
+                    .unwrap(),
+                Vec::<String>::new()
             );
         }
     }

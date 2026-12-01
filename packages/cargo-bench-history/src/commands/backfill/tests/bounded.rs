@@ -172,7 +172,7 @@ fn bounded_overwrite_starts_at_the_newest_commit_on_every_invocation() {
     for _ in 0..2 {
         let report = drive_commits(&opts, &git, &runner, &commits).unwrap();
         assert_eq!(report.stored, [("c2".to_owned(), 1)]);
-        assert!(report.skipped_existing.is_empty());
+        assert_eq!(report.skipped_existing, Vec::<String>::new());
         assert_eq!(report.deferred, 2);
     }
     assert_eq!(*runner.ran.borrow(), ["c2", "c2"]);

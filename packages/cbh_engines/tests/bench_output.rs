@@ -190,7 +190,7 @@ async fn missing_output_tree_yields_no_summaries() {
         .await
         .unwrap();
 
-    assert!(callgrind_summaries(harvest).is_empty());
+    assert_eq!(callgrind_summaries(harvest), Vec::new());
 }
 
 #[tokio::test]
@@ -277,7 +277,7 @@ async fn criterion_missing_tree_yields_no_cases() {
         .await
         .unwrap();
 
-    assert!(criterion_cases(harvest).is_empty());
+    assert_eq!(criterion_cases(harvest), Vec::new());
 }
 
 #[tokio::test]
@@ -375,7 +375,7 @@ async fn flat_engine_missing_tree_yields_no_files() {
         .await
         .unwrap();
 
-    assert!(operation_files(harvest).is_empty());
+    assert_eq!(operation_files(harvest), Vec::new());
 }
 
 #[tokio::test]
@@ -459,7 +459,7 @@ async fn verbose_notes_report_an_incomplete_criterion_case() {
     .await
     .unwrap();
 
-    assert!(criterion_cases(harvest).is_empty());
+    assert_eq!(criterion_cases(harvest), Vec::new());
     assert!(
         reporter
             .notes()

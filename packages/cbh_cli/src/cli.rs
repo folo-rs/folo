@@ -1429,7 +1429,7 @@ pub(crate) mod tests {
             panic!("expected collect command");
         };
         assert!(options.all_features);
-        assert!(options.features.is_empty());
+        assert_eq!(options.features, Vec::<String>::new());
     }
 
     #[test]
@@ -1849,9 +1849,9 @@ pub(crate) mod tests {
         let Command::Analyze(options) = parse(&["analyze"]) else {
             panic!("expected analyze command");
         };
-        assert!(options.engine.is_empty());
-        assert!(options.target_triple.is_empty());
-        assert!(options.machine_key.is_empty());
+        assert_eq!(options.engine, Vec::<String>::new());
+        assert_eq!(options.target_triple, Vec::<String>::new());
+        assert_eq!(options.machine_key, Vec::<String>::new());
         assert!(options.since.is_none());
     }
 
@@ -2132,8 +2132,8 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(options.engine, vec!["callgrind".to_owned()]);
-        assert!(options.target_triple.is_empty());
-        assert!(options.machine_key.is_empty());
+        assert_eq!(options.target_triple, Vec::<String>::new());
+        assert_eq!(options.machine_key, Vec::<String>::new());
         assert_eq!(options.context.as_deref(), Some("abc123"));
         assert!(!options.all);
     }
@@ -2167,7 +2167,7 @@ pub(crate) mod tests {
             panic!("expected bless command");
         };
         assert!(options.all);
-        assert!(options.prefixes.is_empty());
+        assert_eq!(options.prefixes, Vec::new());
     }
 
     #[test]
@@ -2293,7 +2293,7 @@ pub(crate) mod tests {
             options.target_triple,
             vec!["x86_64-unknown-linux-gnu".to_owned()]
         );
-        assert!(options.commit.is_empty());
+        assert_eq!(options.commit, Vec::<String>::new());
         assert!(options.clean, "--all enables clean removal");
         assert!(options.dirty, "--all enables dirty removal");
         assert!(!options.dry_run);

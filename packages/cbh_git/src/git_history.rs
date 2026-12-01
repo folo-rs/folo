@@ -615,8 +615,8 @@ mod tests {
                 },
             ]
         );
-        assert!(parse_first_parent_log("").is_empty());
-        assert!(parse_first_parent_log("\x00").is_empty());
+        assert_eq!(parse_first_parent_log(""), Vec::new());
+        assert_eq!(parse_first_parent_log("\x00"), Vec::new());
     }
 
     #[test]
@@ -736,7 +736,7 @@ mod tests {
         };
         assert_eq!(commit_ids("master"), vec!["c0", "c1", "c2", "c3"]);
         assert_eq!(commit_ids("feature"), vec!["c0", "c1", "f1", "f2"]);
-        assert!(block_on(git.first_parent("absent")).unwrap().is_empty());
+        assert_eq!(block_on(git.first_parent("absent")).unwrap(), Vec::new());
     }
 
     #[test]

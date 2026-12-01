@@ -161,7 +161,7 @@ fn dedicated_target_directories_reconstruct_and_verify_ignored_modules() {
         "helper/build-sources/build_helper.rs",
     ] {
         assert!(prepared.inputs.paths.contains(Path::new(path)));
-        assert!(fixture.git(&["ls-files", "--", path]).is_empty());
+        assert_eq!(fixture.git(&["ls-files", "--", path]), "");
         let before = fixture.read(path);
         fixture.write(path, &format!("{before}\n// changed captured module\n"));
         prepared
@@ -197,10 +197,9 @@ fn targets_outside_dedicated_directories_use_git_added_support_files() {
             format!("{source}/build_helper.rs"),
         ];
         for path in &modules {
-            assert!(
-                fixture
-                    .git(&["ls-tree", "-r", "--name-only", "HEAD", "--", path])
-                    .is_empty()
+            assert_eq!(
+                fixture.git(&["ls-tree", "-r", "--name-only", "HEAD", "--", path]),
+                ""
             );
             fixture.git(&["add", "--force", "--", path]);
         }

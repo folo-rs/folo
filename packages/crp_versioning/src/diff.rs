@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn identical_text_renders_nothing() {
         let diff = render(Some("a\n"), Some("a\n"));
-        assert!(diff.text.is_empty());
+        assert_eq!(diff.text, "");
         assert_eq!((diff.insertions, diff.deletions), (0, 0));
     }
 
@@ -892,6 +892,6 @@ mod tests {
         assert_eq!(inserts, 3);
         // Deletions come first, so the trailing insertions are all that remain.
         assert_eq!(script.len(), deletes + inserts);
-        assert!(whole_file_script(0, 0).is_empty());
+        assert_eq!(whole_file_script(0, 0), Vec::new());
     }
 }

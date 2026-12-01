@@ -351,9 +351,12 @@ mod tests {
         // The statistic that used to produce an exactly zero p-value, which
         // would clear any false-discovery-rate threshold unconditionally.
         assert!(two_sided_p_from_z(9.0) > 0.0);
-        assert_eq!(two_sided_p_from_z(50.0), MIN_P_VALUE);
-        assert_eq!(two_sided_p_from_z(-50.0), MIN_P_VALUE);
-        assert_eq!(two_sided_p_from_z(f64::INFINITY), MIN_P_VALUE);
+        assert_eq!(two_sided_p_from_z(50.0).to_bits(), MIN_P_VALUE.to_bits());
+        assert_eq!(two_sided_p_from_z(-50.0).to_bits(), MIN_P_VALUE.to_bits());
+        assert_eq!(
+            two_sided_p_from_z(f64::INFINITY).to_bits(),
+            MIN_P_VALUE.to_bits()
+        );
     }
 
     #[test]
@@ -365,6 +368,6 @@ mod tests {
             assert!(p <= previous, "p({z}) = {p} rose above {previous}");
             previous = p;
         }
-        assert_eq!(previous, MIN_P_VALUE);
+        assert_eq!(previous.to_bits(), MIN_P_VALUE.to_bits());
     }
 }

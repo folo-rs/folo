@@ -94,6 +94,6 @@ mod tests {
             .expect_probe()
             .returning(|_| ProcessLiveness::Dead);
         execute(&store, &processes, SOME_NOW_MS, Trace::default()).unwrap();
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap(), Vec::new());
     }
 }

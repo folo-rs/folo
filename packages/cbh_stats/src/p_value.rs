@@ -54,29 +54,32 @@ mod tests {
     fn clamp_p_value_passes_ordinary_probabilities_through() {
         assert_eq!(clamp_p_value(0.5), 0.5);
         assert_eq!(clamp_p_value(0.05), 0.05);
-        assert_eq!(clamp_p_value(NO_EVIDENCE), NO_EVIDENCE);
-        assert_eq!(clamp_p_value(MIN_P_VALUE), MIN_P_VALUE);
+        assert_eq!(clamp_p_value(NO_EVIDENCE).to_bits(), NO_EVIDENCE.to_bits());
+        assert_eq!(clamp_p_value(MIN_P_VALUE).to_bits(), MIN_P_VALUE.to_bits());
     }
 
     #[test]
     fn clamp_p_value_floors_vanishing_probabilities() {
         // The whole point of the floor: a probability that underflowed to zero
         // must not come back out as zero.
-        assert_eq!(clamp_p_value(0.0), MIN_P_VALUE);
-        assert_eq!(clamp_p_value(1e-300), MIN_P_VALUE);
+        assert_eq!(clamp_p_value(0.0).to_bits(), MIN_P_VALUE.to_bits());
+        assert_eq!(clamp_p_value(1e-300).to_bits(), MIN_P_VALUE.to_bits());
         assert!(clamp_p_value(0.0) > 0.0);
     }
 
     #[test]
     fn clamp_p_value_caps_probabilities_above_one() {
         // Continuity corrections can push an approximation a hair above one.
-        assert_eq!(clamp_p_value(1.000_000_1), NO_EVIDENCE);
-        assert_eq!(clamp_p_value(f64::INFINITY), NO_EVIDENCE);
+        assert_eq!(clamp_p_value(1.000_000_1).to_bits(), NO_EVIDENCE.to_bits());
+        assert_eq!(
+            clamp_p_value(f64::INFINITY).to_bits(),
+            NO_EVIDENCE.to_bits()
+        );
     }
 
     #[test]
     fn clamp_p_value_reports_no_evidence_for_a_degenerate_statistic() {
-        assert_eq!(clamp_p_value(f64::NAN), NO_EVIDENCE);
+        assert_eq!(clamp_p_value(f64::NAN).to_bits(), NO_EVIDENCE.to_bits());
     }
 
     #[test]
@@ -85,14 +88,17 @@ mod tests {
         // computation behind it broke down. Flooring it would read as the most
         // significant result this crate can express, manufacturing a finding out of
         // a defect; the answer is that there is nothing to conclude.
-        assert_eq!(clamp_p_value(f64::NEG_INFINITY), NO_EVIDENCE);
+        assert_eq!(
+            clamp_p_value(f64::NEG_INFINITY).to_bits(),
+            NO_EVIDENCE.to_bits()
+        );
     }
 
     #[test]
     fn clamp_p_value_floors_a_finite_probability_rounded_past_zero() {
         // Unlike an infinity, a small negative is how a vanishing probability
         // arrives when rounding carries it just past zero, so it stays evidence.
-        assert_eq!(clamp_p_value(-1e-300), MIN_P_VALUE);
-        assert_eq!(clamp_p_value(-0.0), MIN_P_VALUE);
+        assert_eq!(clamp_p_value(-1e-300).to_bits(), MIN_P_VALUE.to_bits());
+        assert_eq!(clamp_p_value(-0.0).to_bits(), MIN_P_VALUE.to_bits());
     }
 }

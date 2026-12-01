@@ -86,7 +86,7 @@ fn pending_reports_require_version_increases_but_not_extra_decisions() {
             let plan: Value = serde_json::from_slice(&fs::read(output_path).unwrap()).unwrap();
             assert_eq!(plan.get("increments").unwrap(), &json!([]));
         } else {
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, Vec::<u8>::new());
             assert!(!output_path.exists());
         }
     }
@@ -109,7 +109,7 @@ fn dangling_workspace_dependencies_fail_every_report_consumer() {
     for subcommand in ["analysis-order", "semver-targets"] {
         let output = command(directory.path(), &[subcommand, "--report", "report.json"]);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, Vec::<u8>::new());
     }
     fs::write(
         directory.path().join("decisions.json"),
@@ -131,7 +131,7 @@ fn dangling_workspace_dependencies_fail_every_report_consumer() {
         ],
     );
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, Vec::<u8>::new());
     assert!(!output_path.exists());
 }
 
@@ -194,7 +194,7 @@ fn queries_emit_only_json_to_stdout_without_workspace_discovery() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
-        assert!(!output.stderr.is_empty());
+        assert_ne!(output.stderr, Vec::<u8>::new());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         assert_eq!(
             fs::read(directory.path().join("report.json")).unwrap(),
@@ -243,8 +243,8 @@ fn proposal_writes_a_usable_plan_without_workspace_discovery() {
     assert_eq!(plan.get("increments").unwrap().as_array().unwrap().len(), 1);
     assert_eq!(plan.pointer("/increments/0/name").unwrap(), "api");
     assert!(plan.get("resolved").is_none());
-    assert!(!output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
+    assert_ne!(output.stdout, Vec::<u8>::new());
+    assert_ne!(output.stderr, Vec::<u8>::new());
 }
 
 #[test]
@@ -262,8 +262,8 @@ fn incompatible_artifacts_fail_without_success_output() {
     for subcommand in ["analysis-order", "semver-targets"] {
         let output = command(directory.path(), &[subcommand, "--report", "report.json"]);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_ne!(output.stderr, Vec::<u8>::new());
     }
 }
 

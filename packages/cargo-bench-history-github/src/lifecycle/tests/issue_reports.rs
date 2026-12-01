@@ -50,7 +50,7 @@ fn only_findings_create_issues_and_explicit_states_cannot_misrepresent_evidence(
         &failure(owner(1, 1, 'a'), Conclusion::Failure),
     ))
     .unwrap();
-    assert!(github.issues().is_empty());
+    assert_eq!(github.issues(), Vec::new());
     for (outcome, complete, state) in [
         (Outcome::Clean, true, PublicationState::Findings),
         (Outcome::Findings, true, PublicationState::Clean),
@@ -70,7 +70,7 @@ fn only_findings_create_issues_and_explicit_states_cannot_misrepresent_evidence(
     ))
     .unwrap_err();
     assert!(error.find_source::<WrongPublicationState>().is_some());
-    assert!(github.issues().is_empty());
+    assert_eq!(github.issues(), Vec::new());
 }
 
 #[test]
@@ -138,5 +138,5 @@ fn empty_summary_cannot_publish_issue_findings() {
         PublicationState::Findings,
     ))
     .unwrap_err();
-    assert!(github.issues().is_empty());
+    assert_eq!(github.issues(), Vec::new());
 }

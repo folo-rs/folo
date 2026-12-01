@@ -54,11 +54,11 @@ fn a_claim_names_its_owner_until_it_is_published() {
 
     // A claimed id is not yet a session, so it lists as a reservation only.
     assert_eq!(store.list_reservations().unwrap(), vec![(id, owner)]);
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
     assert!(store.read(id).unwrap().is_none());
 
     store.publish(&record(id, dir.path())).unwrap();
-    assert!(store.list_reservations().unwrap().is_empty());
+    assert_eq!(store.list_reservations().unwrap(), Vec::new());
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
@@ -74,7 +74,7 @@ fn a_claim_is_deleted_only_by_its_owner() {
     assert_eq!(store.list_reservations().unwrap().len(), 1);
 
     store.delete_owned_by(id, &owner).unwrap();
-    assert!(store.list_reservations().unwrap().is_empty());
+    assert_eq!(store.list_reservations().unwrap(), Vec::new());
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn publish_read_list_delete() {
     assert_eq!(store.list().unwrap(), vec![rec.clone()]);
     store.delete_owned_by(id, &rec.supervisor()).unwrap();
     assert!(store.read(id).unwrap().is_none());
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn a_store_that_does_not_exist_yet_holds_no_sessions() {
     // `list` before that is an empty list rather than a failure.
     let dir = TempDir::new().unwrap();
     let store = FsSessionStore::new(dir.path().join("never-created"));
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn list_skips_files_that_are_not_usable_records() {
     let rec = record(id, dir.path());
     store.publish(&rec).unwrap();
     assert_eq!(store.list().unwrap(), vec![rec]);
-    assert!(store.list_reservations().unwrap().is_empty());
+    assert_eq!(store.list_reservations().unwrap(), Vec::new());
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn a_record_too_large_to_read_in_one_go_is_still_its_owner_s_to_delete() {
 
     // A record read short would parse as nobody's and be declined, stranding the id.
     store.delete_owned_by(id, &record.supervisor()).unwrap();
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn a_record_that_replaced_the_one_inspected_survives_the_delete() {
     assert_eq!(store.list().unwrap().len(), 1);
     // And the successor can still be found and removed by the owner it names.
     store.delete_owned_by(id, &successor.supervisor()).unwrap();
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn missing_root_lists_and_reads_empty() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("no-such-store");
     let store = FsSessionStore::new(missing);
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), Vec::new());
     assert!(store.read(SessionId::MIN).unwrap().is_none());
 }
 

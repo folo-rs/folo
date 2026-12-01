@@ -243,7 +243,7 @@ fn library_endpoints_need_no_lockfiles_but_binary_endpoints_do() {
         if anchor_binary || work_binary {
             result.unwrap_err();
         } else {
-            assert!(result.unwrap().is_empty());
+            assert_eq!(result.unwrap(), Vec::new());
         }
     }
 }

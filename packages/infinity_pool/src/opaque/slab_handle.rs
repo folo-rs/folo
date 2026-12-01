@@ -244,6 +244,10 @@ mod tests {
     fn clone_copy_are_equal() {
         let mut x = 42_u32;
         let handle = SlabHandle::new(5, NonNull::from_mut(&mut x));
+        #[expect(
+            clippy::clone_on_copy,
+            reason = "this test explicitly exercises the Clone implementation"
+        )]
         let cloned = Clone::clone(&handle);
         let copied = handle;
         assert_eq!(handle, cloned);

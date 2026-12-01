@@ -195,7 +195,7 @@ fn a_client_that_does_not_attach_first_is_dropped() {
 
     assert!(client_conn(&shared).is_none());
     assert!(flags.lock().unwrap().is_empty());
-    assert!(pty_host.take_input(shared.pty).is_empty());
+    assert_eq!(pty_host.take_input(shared.pty), Vec::<u8>::new());
     transport.recv(client).unwrap_err();
 }
 
@@ -341,7 +341,7 @@ fn a_displaced_relay_leaves_the_new_client_installed() {
 
     client_loop(&shared, supervisor, &steal);
 
-    assert!(pty_host.take_input(shared.pty).is_empty());
+    assert_eq!(pty_host.take_input(shared.pty), Vec::<u8>::new());
     assert_eq!(client_conn(&shared), Some(successor));
 
     displaced

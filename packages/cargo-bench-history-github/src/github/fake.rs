@@ -329,7 +329,7 @@ mod tests {
         let repository = "folo-rs/folo".parse().unwrap();
         block_on(github.update_issue(&repository, 1, "title", "body")).unwrap_err();
         block_on(github.update_comment(&repository, 1, "body")).unwrap_err();
-        assert!(github.issues().is_empty());
-        assert!(github.comments_for(1).is_empty());
+        assert_eq!(github.issues(), Vec::new());
+        assert_eq!(github.comments_for(1), Vec::new());
     }
 }

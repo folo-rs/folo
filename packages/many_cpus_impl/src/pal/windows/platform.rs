@@ -2330,10 +2330,7 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
+
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2362,10 +2359,7 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
+
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2401,10 +2395,7 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
+
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 2.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2444,10 +2435,7 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
+
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 3.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2495,10 +2483,7 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
+
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 2.0, PROCESSOR_TIME_CLOSE_ENOUGH),

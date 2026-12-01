@@ -316,7 +316,7 @@ fn check_acquired_diff(old_present: bool, new_present: bool) {
                         matches!(changes.first().unwrap(), ChangedItem::Package { path, change } if path == "file" && change == kind)
                     );
                 } else {
-                    assert!(patch.is_empty());
+                    assert_eq!(patch, "");
                 }
                 assert_eq!(stat.insertions, usize::from(content_changed && new_present));
                 assert_eq!(stat.deletions, usize::from(content_changed && old_present));
@@ -563,8 +563,8 @@ fn captured_manifests_cache_recorded_paths_and_bound_implicit_members_to_the_wor
     );
     assert_eq!(source.manifest("MEMBER").unwrap().unwrap().name, "member");
     assert!(source.manifest("absent").unwrap().is_none());
-    assert!(source.path_edges("").unwrap().is_empty());
-    assert!(source.path_edges("absent").unwrap().is_empty());
+    assert_eq!(source.path_edges("").unwrap(), Vec::<String>::new());
+    assert_eq!(source.path_edges("absent").unwrap(), Vec::<String>::new());
     assert_eq!(reads, ["nested/Member/Cargo.toml", "nested/Cargo.toml"]);
 }
 

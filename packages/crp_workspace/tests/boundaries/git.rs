@@ -50,7 +50,7 @@ fn blob_batches_preserve_bytes_and_drain_output_while_sending_large_requests() {
                 .iter()
                 .all(Vec::is_empty)
         );
-        assert!(git.show_blob_batch(&[]).unwrap().is_empty());
+        assert_eq!(git.show_blob_batch(&[]).unwrap(), Vec::<Vec<u8>>::new());
         let missing = "0".repeat(id.len());
         git.show_blob_batch(&[&missing]).unwrap_err();
         git.blob_sizes(&[&missing]).unwrap_err();
@@ -423,15 +423,14 @@ fn tracked_resource_queries_keep_recorded_paths_and_exclude_untracked_files() {
         .unwrap(),
         ["shared/Guide.md"]
     );
-    assert!(
-        repo.tracked_paths(&[], PathCase::Sensitive)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        repo.tracked_paths(&[], PathCase::Sensitive).unwrap(),
+        Vec::<String>::new()
     );
-    assert!(
+    assert_eq!(
         repo.tracked_paths(&["shared/guide.md"], PathCase::Sensitive)
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::<String>::new()
     );
     assert_eq!(
         repo.tracked_paths(&["shared/guide.md"], PathCase::Insensitive)

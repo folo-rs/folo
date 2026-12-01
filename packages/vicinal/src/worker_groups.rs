@@ -31,7 +31,7 @@ impl WorkerGroups {
         // Checked transition preserves the unique-owner premise at the raw-pointer boundary:
         // exhaustion panics before a retained ID can alias a newly created registry.
         let owner = NEXT_REGISTRY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |owner| {
                 owner.checked_add(1)
             })
             .expect(

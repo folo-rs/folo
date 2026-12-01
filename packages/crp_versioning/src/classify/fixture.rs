@@ -73,7 +73,7 @@ pub(crate) fn package(name: &str, status: PackageStatus, patch: &str) -> Package
     };
     let verdict = match status {
         PackageStatus::Unchanged => {
-            assert!(patch.is_empty());
+            assert_eq!(patch, "");
             Verdict::Unchanged { anchor }
         }
         PackageStatus::NeedsIncrement => Verdict::NeedsIncrement {

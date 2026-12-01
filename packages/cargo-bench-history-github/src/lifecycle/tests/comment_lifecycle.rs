@@ -30,7 +30,7 @@ fn whitespace_summary_cannot_publish_comment_findings() {
         PublicationState::Findings,
     ))
     .unwrap_err();
-    assert!(github.comments_for(7).is_empty());
+    assert_eq!(github.comments_for(7), Vec::new());
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn comment_failure_only_retires_its_exact_placeholder_and_can_be_restarted() {
         &failure(pending.clone(), Conclusion::Failure),
     ))
     .unwrap();
-    assert!(github.comments_for(7).is_empty());
+    assert_eq!(github.comments_for(7), Vec::new());
     block_on(comment_preflight(&github, &context(), 7, "foo", &pending)).unwrap();
     let before = only_comment(&github);
     for obsolete in [owner(1, 2, 'a'), owner(2, 1, 'a'), owner(2, 2, 'b')] {
@@ -213,7 +213,7 @@ fn comment_state_mismatch_and_empty_scope_misuse_fail_before_lookup() {
         &owner(1, 1, 'a'),
     ))
     .unwrap_err();
-    assert!(github.comments_for(7).is_empty());
+    assert_eq!(github.comments_for(7), Vec::new());
 }
 
 #[test]

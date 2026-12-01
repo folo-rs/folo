@@ -129,7 +129,7 @@ fn final_parent_anchors_new_and_incremented_packages_without_hiding_history_catc
     let catchup = classified(&initial, "catchup");
     assert_eq!(catchup.status(), PackageStatus::NeedsIncrement);
     assert_eq!(catchup.anchor().unwrap().commit, fixture.original_release);
-    assert!(!catchup.changed().is_empty());
+    assert_ne!(catchup.changed(), []);
     let consumer = classified(&initial, "consumer");
     assert_eq!(consumer.dependencies.len(), 1);
     let edge = consumer.dependencies.first().unwrap();

@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn every_metric_kind_has_a_unit() {
         for kind in MetricKind::ALL {
-            assert!(!unit_of(kind).is_empty());
+            assert_ne!(unit_of(kind), "");
         }
     }
 

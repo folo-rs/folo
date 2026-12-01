@@ -1268,10 +1268,10 @@ mod tests {
 
     #[test]
     fn acquired_git_queries_do_not_turn_empty_selection_into_all_repository_paths() {
-        assert!(
+        assert_eq!(
             GitRepo::tracked_paths_with(&[], PathCase::Sensitive, |_| panic!("empty query"))
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::<String>::new()
         );
         assert_eq!(
             GitRepo::work_tree_modes_with(&[], PathCase::Sensitive, |_| panic!("empty query"))
@@ -1403,7 +1403,10 @@ mod tests {
             ["newest", "changed", "oldest"]
         );
         assert_eq!(retain_manifest_commits(vec!["only".into()], ""), ["only"]);
-        assert!(retain_manifest_commits(vec![], "outside").is_empty());
+        assert_eq!(
+            retain_manifest_commits(vec![], "outside"),
+            Vec::<String>::new()
+        );
         assert!(!commit_parent_header(
             "tree object\n\nparent only-in-message\n"
         ));
@@ -1725,10 +1728,9 @@ mod tests {
 
     #[test]
     fn an_empty_request_produces_no_batches() {
-        assert!(
-            command_line_batches(&[], PATH_ARG_BUDGET)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            command_line_batches(&[], PATH_ARG_BUDGET).unwrap(),
+            Vec::<Vec<&str>>::new()
         );
     }
 
@@ -1766,7 +1768,7 @@ mod tests {
     #[test]
     fn split_z_drops_empty_trailing_field() {
         assert_eq!(split_z(b"a\0b\0").unwrap(), vec!["a", "b"]);
-        assert!(split_z(b"").unwrap().is_empty());
+        assert_eq!(split_z(b"").unwrap(), Vec::<String>::new());
     }
 
     #[test]

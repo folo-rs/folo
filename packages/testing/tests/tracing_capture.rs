@@ -21,7 +21,7 @@ assert_impl_all!(TracingCapture: Send, Sync, UnwindSafe, RefUnwindSafe);
 fn captures_every_level_and_formats_fields_across_threads() {
     let capture = TracingCapture::start();
     with_watchdog(move || {
-        assert!(capture.snapshot().is_empty());
+        assert_eq!(capture.snapshot(), Vec::<String>::new());
 
         trace!("trace canary");
         debug!("debug canary");

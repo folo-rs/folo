@@ -1763,7 +1763,7 @@ bogomips        : 50.00
             .map(|position| processor_index[position])
             .collect_vec();
 
-        assert!(!allowed_processors.is_empty());
+        assert_ne!(allowed_processors, Vec::<u32>::new());
 
         let allowed_cpus = cpulist::emit(allowed_processors);
 
@@ -2370,10 +2370,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2407,10 +2403,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 2.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2444,10 +2436,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 2.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2481,10 +2469,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2518,10 +2502,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2555,10 +2535,6 @@ bogomips        : 50.00
 
         let max_processor_time = platform.max_processor_time();
 
-        #[expect(
-            clippy::float_cmp,
-            reason = "we use absolute error, which is the right way to compare"
-        )]
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),

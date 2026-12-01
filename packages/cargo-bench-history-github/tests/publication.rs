@@ -362,15 +362,15 @@ fn preparation_dispatch_reads_injected_jobs_and_materializes_selected_receipts()
         "status": "completed", "conclusion": "success"
     }]);
     let snapshots = Fixture::run(vec![command], &jobs.to_string()).unwrap();
-    assert!(
+    assert_eq!(
         snapshots
             .get(0)
             .unwrap()
             .get("issues")
             .unwrap()
             .as_array()
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        &Vec::<Value>::new()
     );
     assert_eq!(
         CollectionSnapshot::from_slice(

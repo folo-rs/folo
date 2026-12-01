@@ -13,7 +13,7 @@ fn captures_successful_output() {
     with_io_test(|| {
         let directory = TempDir::new().unwrap();
         let output = capture("git", ["--version"], directory.path()).unwrap();
-        assert!(!output.is_empty());
+        assert_ne!(output, Vec::<u8>::new());
         assert!(
             String::from_utf8(output)
                 .unwrap()

@@ -211,7 +211,7 @@ pub fn assert_full_report(input: &ReportInput<'_>, format: ReportFormat) {
         assert_eq!(points.len(), CHART_POINTS);
         let chart = chart_series(&points, finding.chart_base_ref)
             .expect("the fixture has nonempty before and after chart regimes");
-        assert!(!chart.is_empty());
+        assert_ne!(chart, "");
         assert!(output.contains(&chart));
     }
     if format == ReportFormat::Markdown {
@@ -299,10 +299,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "Deterministic fixture arithmetic must match the exact expected floating-point values"
-    )]
     fn findings_rank_regressions_with_exact_before_and_after_regimes() {
         let fixture = ReportFixture::new(HIGH_FINDINGS);
         assert!(

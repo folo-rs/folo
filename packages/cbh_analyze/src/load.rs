@@ -626,7 +626,7 @@ mod tests {
         .unwrap();
 
         assert!(fold.run_index.is_empty());
-        assert!(fold.admitted.is_empty());
+        assert_eq!(fold.admitted, Vec::<(String, bool)>::new());
         assert!(fold.builder.finish().is_empty());
     }
 
@@ -926,6 +926,6 @@ mod tests {
             &cbh_diag::RecordingReporter::new(),
         ))
         .unwrap();
-        assert!(listing.siblings.is_empty());
+        assert_eq!(listing.siblings, Vec::<(String, StorageKey)>::new());
     }
 }

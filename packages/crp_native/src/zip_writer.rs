@@ -162,7 +162,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(!read.get());
-        assert!(output.get_ref().is_empty());
+        assert_eq!(output.get_ref().as_slice(), b"");
 
         write_archive(&mut input, &mut output, "program", 1, None, || {
             if read.get() {
@@ -173,7 +173,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(read.get());
-        assert!(!output.get_ref().is_empty());
+        assert_ne!(output.get_ref().as_slice(), b"");
     }
 
     #[test]

@@ -2,8 +2,13 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use crate::pal::AbstractProcessor;
-use crate::pal::windows::{ProcessorGroupIndex, ProcessorIndexInGroup};
 use crate::{EfficiencyClass, MemoryRegionId, ProcessorId, RelativeSpeed};
+
+/// Index of a processor group in the Windows processor topology.
+pub(crate) type ProcessorGroupIndex = u16;
+
+/// Processor-local index inside a Windows processor group.
+pub(crate) type ProcessorIndexInGroup = u8;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProcessorImpl {

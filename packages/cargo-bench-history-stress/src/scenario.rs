@@ -733,10 +733,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "base_value reduces to BASE_MIN + h % BASE_SPAN, an exact integer-valued f64"
-    )]
     fn base_value_matches_reference_outputs() {
         // Exact base values pin the seed/index mixing (the XOR fan-in) and the
         // BASE_MIN + h % BASE_SPAN reduction, so a different bit-mix is detected.

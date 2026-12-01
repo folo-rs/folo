@@ -645,7 +645,7 @@ mod tests {
         .unwrap();
         assert!(passes.next().is_none());
         assert_eq!(resolved, initial);
-        assert!(files.is_empty());
+        assert_eq!(files, Vec::new());
     }
 
     #[test]

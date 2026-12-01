@@ -12,14 +12,9 @@ fn accepts_later_library_snapshot_without_generating_a_lockfile() {
         fixture.git(&["rm", "Cargo.lock"]);
         let commit = fixture.commit("workflow maintenance without a library lockfile");
         fixture.write("target/ordinary-build-output", "ignored");
-        assert!(
-            !fixture
-                .verify(&commit, &commit, "1.0.0")
-                .unwrap()
-                .is_empty()
-        );
+        assert_ne!(fixture.verify(&commit, &commit, "1.0.0").unwrap(), "");
         assert_eq!(fixture.head(), commit);
-        assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
         assert!(!fixture.root().join("Cargo.lock").exists());
     });
 }
@@ -48,7 +43,7 @@ fn accepts_older_candidate_before_release_line_version_advances() {
         fixture.git(&["checkout", "--detach", &old]);
         fixture.verify(&old, &main, "1.0.0").unwrap();
         assert_eq!(fixture.head(), old);
-        assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
         assert_eq!(
             fs::read(fixture.root().join("Cargo.lock")).unwrap(),
             lockfile
@@ -91,7 +86,7 @@ fn missing_lockfile_is_not_generated_as_a_repair() {
         let commit = fixture.commit("missing lockfile");
         fixture.verify(&commit, &commit, "1.1.0").unwrap_err();
         assert!(!fixture.root().join("Cargo.lock").exists());
-        assert!(fixture.git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "");
     });
 }
 
