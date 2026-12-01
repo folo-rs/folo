@@ -3,7 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::env::consts::EXE_SUFFIX;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read, Write};
+use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 #[cfg(windows)]
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use std::{env, fs, iter};
+use std::{env, fs, iter, thread};
 
 use crp_diag::Verbose;
 use crp_publication::publication::credentials::{CredentialSession, serve_credential};
@@ -196,8 +197,75 @@ fn absence_is_distinct_from_query_failure_or_mismatched_identity() {
             pauses = pauses.checked_add(1).unwrap();
         })
         .unwrap_err();
-    // An exhausted transport-query budget pauses only between its observations.
-    assert_eq!(pauses, 2);
+    // Invalid request construction is semantic configuration, not a transport retry.
+    assert_eq!(pauses, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
+fn registry_retries_a_body_failure_but_not_invalid_index_data() {
+    let requests = Arc::new(Mutex::new(0_u32));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn({
+        let requests = Arc::clone(&requests);
+        move || {
+            let body = br#"{"name":"truncated","vers":"1.0.0"}"#;
+            for attempt in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 8192];
+                _ = stream.read(&mut request).unwrap();
+                *requests.lock().unwrap() = attempt;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                if attempt == 1 {
+                    stream
+                        .write_all(body.get(..body.len() - 5).unwrap())
+                        .unwrap();
+                } else {
+                    stream.write_all(body).unwrap();
+                }
+                stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        }
+    });
+    let client = RegistryClient::with_endpoint(
+        &endpoint,
+        crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+    let mut waits = 0;
+    assert!(
+        client
+            .contains_with_wait("truncated", "1.0.0", |_| waits += 1)
+            .unwrap()
+    );
+    assert_eq!(waits, 1);
+    assert_eq!(*requests.lock().unwrap(), 2);
+    server.join().unwrap();
+
+    let invalid_requests = Arc::new(Mutex::new(0_u32));
+    let invalid = HttpService::new({
+        let invalid_requests = Arc::clone(&invalid_requests);
+        move |_, request| {
+            *invalid_requests.lock().unwrap() += 1;
+            request.respond(Response::from_string("not-json")).unwrap();
+        }
+    });
+    let invalid = RegistryClient::with_endpoint(
+        invalid.url(),
+        crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+    invalid
+        .contains_with_wait("invalid", "1.0.0", |_| {
+            panic!("invalid index data must not retry")
+        })
+        .unwrap_err();
+    assert_eq!(*invalid_requests.lock().unwrap(), 1);
 }
 
 #[test]

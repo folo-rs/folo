@@ -323,9 +323,7 @@ mod tests {
             "unexpected EOF",
             "Input/output error (os error 5)",
         ] {
-            assert!(transient_process_error(
-                &io::Error::other(message).into()
-            ));
+            assert!(transient_process_error(&io::Error::other(message).into()));
         }
         for message in [
             "HTTP 401 Bad credentials",
@@ -333,9 +331,7 @@ mod tests {
             "HTTP 422 Validation Failed",
             "release already exists",
         ] {
-            assert!(!transient_process_error(
-                &io::Error::other(message).into()
-            ));
+            assert!(!transient_process_error(&io::Error::other(message).into()));
         }
     }
 }

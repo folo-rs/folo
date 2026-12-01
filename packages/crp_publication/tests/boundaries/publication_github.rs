@@ -8,7 +8,7 @@ use crp_publication::publication::github::{Github, GithubOutcome, GithubState, r
 use crp_publication::publication::manifest::PublicationManifest;
 use crp_publication::publication::registry::RegistryClient;
 use serde_json::{Value, json};
-use tiny_http::{Method, Response, StatusCode};
+use tiny_http::{Header, Method, Response, StatusCode};
 
 use crate::git_fixture::Repository;
 use crate::http_fixture::HttpService;
@@ -602,6 +602,85 @@ fn github_tag_resolution_rejects_cycles_missing_objects_and_invalid_identities()
     assert!(!format!("{privileged:?}").contains("credential-canary"));
     let context = serde_json::from_value(json!({"run_id":123,"run_attempt":1})).unwrap();
     github.report_failure(context, "failure").unwrap_err();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
+fn lost_tag_observation_is_retried_without_any_write() {
+    let reads = Arc::new(Mutex::new(0));
+    let service = HttpService::new({
+        let reads = Arc::clone(&reads);
+        move |_, request| match request.url() {
+            "/repos/example/releases" => {
+                assert_eq!(request.method(), &Method::Get);
+                request
+                    .respond(Response::from_string(
+                        json!({"full_name":"example/releases"}).to_string(),
+                    ))
+                    .unwrap();
+            }
+            "/repos/example/releases/git/ref/tags/tool-v1.0.0" => {
+                assert_eq!(request.method(), &Method::Get);
+                let mut reads = reads.lock().unwrap();
+                *reads += 1;
+                if *reads == 1 {
+                    drop(request);
+                } else {
+                    request
+                        .respond(Response::from_string(
+                            json!({"object":{"type":"commit","sha":"a".repeat(40)}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+            }
+            path => panic!("Unexpected forge operation: {} {path}", request.method()),
+        }
+    });
+    let github = Github::with_endpoint(
+        service.url(),
+        "example/releases",
+        Some("fixture".to_owned()),
+        &crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+
+    assert_eq!(github.tag("tool-v1.0.0").unwrap(), Some("a".repeat(40)));
+    assert_eq!(*reads.lock().unwrap(), 2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
+fn exhausted_user_rate_limit_is_not_an_installation_token() {
+    let user_reads = Arc::new(Mutex::new(0));
+    let service = HttpService::new({
+        let user_reads = Arc::clone(&user_reads);
+        move |_, request| {
+            let response = match request.url() {
+                "/repos/example/releases" => {
+                    Response::from_string(json!({"full_name":"example/releases"}).to_string())
+                }
+                "/user" => {
+                    *user_reads.lock().unwrap() += 1;
+                    Response::from_string(json!({"message":"API rate limit exceeded"}).to_string())
+                        .with_status_code(StatusCode(403))
+                        .with_header(Header::from_bytes("x-ratelimit-remaining", "0").unwrap())
+                }
+                path => panic!("Rate limit failure must stop before {path}"),
+            };
+            request.respond(response).unwrap();
+        }
+    });
+    let github = Github::with_endpoint(
+        service.url(),
+        "example/releases",
+        Some("fixture".to_owned()),
+        &crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+    let context = serde_json::from_value(json!({"run_id":123,"run_attempt":1})).unwrap();
+
+    github.report_failure(context, "failure").unwrap_err();
+    assert_eq!(*user_reads.lock().unwrap(), 1);
 }
 
 #[test]

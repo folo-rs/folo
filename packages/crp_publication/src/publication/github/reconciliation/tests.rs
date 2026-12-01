@@ -2,13 +2,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::slice;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use super::*;
 use crate::publication::binaries::model::Asset;
 use crate::publication::github::candidate::tests::candidate;
-use crate::publication::github::client::Release;
+use crate::publication::github::client::{Release, WriteRetry};
 use crate::publication::github::outcome::tests::record;
 
 /// Records forge calls and injects transient creation failures without network access.
@@ -22,12 +23,16 @@ struct FakeForge {
     created_source: Option<String>,
     hide_created_tag: bool,
     fail_tag_read: bool,
-    retry_writes: bool,
+    retry_writes: Option<Duration>,
+    minimum_before_tag: Option<Duration>,
     assets: Vec<Value>,
 }
 
 impl Forge for FakeForge {
     fn tag(&self, tag: &str) -> Result<Option<String>, AppError> {
+        if let Some(minimum) = self.minimum_before_tag {
+            assert_eq!(*RECORDED_PAUSES.lock().unwrap(), [minimum]);
+        }
         self.calls.borrow_mut().push(format!("tag:{tag}"));
         if self.fail_tag_read {
             return Err(FakeTagReadFailure::new().into());
@@ -52,8 +57,12 @@ impl Forge for FakeForge {
         Ok(())
     }
 
-    fn retryable_write(&self, error: &AppError) -> bool {
-        self.retry_writes && error.find_source::<FakeFailure>().is_some()
+    fn write_retry(&self, error: &AppError) -> WriteRetry {
+        if error.find_source::<FakeFailure>().is_some() {
+            self.retry_writes.map_or(WriteRetry::None, WriteRetry::Wait)
+        } else {
+            WriteRetry::None
+        }
     }
 
     fn ensure_release(
@@ -90,6 +99,12 @@ struct FakeFailure;
 
 #[ohno::error]
 struct FakeTagReadFailure;
+
+static RECORDED_PAUSES: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
+
+fn record_pause(delay: Duration) {
+    RECORDED_PAUSES.lock().unwrap().push(delay);
+}
 
 #[test]
 fn competing_tag_creation_does_not_authorize_release_or_binary_publication() {
@@ -169,6 +184,47 @@ fn failed_tag_creation_and_failed_confirmation_keep_both_causes() {
             .confirmation
             .find_source::<FakeTagReadFailure>()
             .is_some()
+    );
+}
+
+#[test]
+fn tag_replay_observes_the_server_minimum_before_confirmation() {
+    RECORDED_PAUSES.lock().unwrap().clear();
+    let publication = publication();
+    let forge = FakeForge {
+        failures: Cell::new(1),
+        retry_writes: Some(Duration::from_secs(30)),
+        minimum_before_tag: Some(Duration::from_secs(30)),
+        ..FakeForge::default()
+    };
+    let mut work = Reconciliation {
+        github: &forge,
+        publication: &publication,
+        load_candidate: || Ok(candidate("1.0.0", true)),
+        retry_pause: record_pause,
+        candidate: None,
+        batches: BTreeMap::new(),
+        dry_run: false,
+        diagnostics: &PublicationOutput::new("1.2.3", true, std::sync::Arc::new(crp_diag::Discard)),
+    };
+    let mut result = record(GithubState::Pending);
+    work.package(
+        publication.publication.packages.first().unwrap(),
+        None,
+        &mut result,
+    )
+    .unwrap();
+    assert_eq!(*RECORDED_PAUSES.lock().unwrap(), [Duration::from_secs(30)]);
+    assert_eq!(
+        forge.calls.borrow().as_slice(),
+        [
+            "create:tool-v1.0.0",
+            "tag:tool-v1.0.0",
+            "create:tool-v1.0.0",
+            "tag:tool-v1.0.0",
+            "release:tool-v1.0.0",
+            "assets",
+        ]
     );
 }
 
@@ -396,7 +452,7 @@ fn tag_retries_refresh_source_and_stop_at_the_bounded_attempt_count() {
     for failures in [1, 3] {
         let forge = FakeForge {
             failures: Cell::new(failures),
-            retry_writes: true,
+            retry_writes: Some(Duration::from_secs(5)),
             ..FakeForge::default()
         };
         let loads = Cell::new(0);

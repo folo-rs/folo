@@ -100,7 +100,7 @@ impl Github {
         let response = self.exchange(&Method::GET, &url, "/user", Some(token), None)?;
         // Installation tokens have no user endpoint. Only the provider-owned Actions bot is
         // eligible in that case; arbitrary issue text or another bot cannot claim ownership.
-        if response.status == StatusCode::FORBIDDEN {
+        if response.status == StatusCode::FORBIDDEN && !github_rate_limited(&response) {
             return Ok("github-actions[bot]".to_owned());
         }
         if !response.status.is_success() {
@@ -108,7 +108,7 @@ impl Github {
                 Method::GET.to_string(),
                 "/user".to_owned(),
                 response.status,
-                retry_delay(&response, RETRY_DELAYS[0], None).is_some(),
+                write_retry(&response),
             )
             .into());
         }
@@ -191,7 +191,7 @@ impl Github {
                 method.to_string(),
                 suffix.to_owned(),
                 response.status,
-                retry_delay(&response, RETRY_DELAYS[0], None).is_some(),
+                write_retry(&response),
             )
             .into());
         }
@@ -308,7 +308,17 @@ impl Github {
                     "prerelease": !Version::parse(version)?.pre.is_empty()
                 })),
             );
-            let retryable = result.as_ref().is_err_and(retryable_write_error);
+            let retry = result
+                .as_ref()
+                .err()
+                .map_or(WriteRetry::None, write_retry_error);
+            let result = match (result, retry) {
+                (Err(error), WriteRetry::Blocked) => return Err(error),
+                (result, _) => result,
+            };
+            if let WriteRetry::Wait(delay) = retry {
+                (self.retry_pause)(delay);
+            }
             // Creation can succeed despite a lost response, or another writer can create the
             // release. Only a validated observation recovers success; failed confirmation must
             // retain the original write failure as well as its own cause.
@@ -317,12 +327,9 @@ impl Github {
             }) {
                 Ok(release) => return Ok(Some(release)),
                 Err(error)
-                    if retryable
+                    if matches!(retry, WriteRetry::Wait(_))
                         && attempt < ATTEMPTS
-                        && error.find_source::<ReleaseConfirmationFailed>().is_none() =>
-                {
-                    (self.retry_pause)(Duration::from_secs(5));
-                }
+                        && error.find_source::<ReleaseConfirmationFailed>().is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -384,8 +391,8 @@ impl Forge for Github {
     }
 
     #[cfg_attr(test, mutants::skip)]
-    fn retryable_write(&self, error: &AppError) -> bool {
-        retryable_write_error(error)
+    fn write_retry(&self, error: &AppError) -> WriteRetry {
+        write_retry_error(error)
     }
 
     #[cfg_attr(test, mutants::skip)]
@@ -409,7 +416,7 @@ impl Forge for Github {
 pub(crate) trait Forge {
     fn tag(&self, tag: &str) -> Result<Option<String>, AppError>;
     fn create_tag(&self, tag: &str, source: &str) -> Result<(), AppError>;
-    fn retryable_write(&self, error: &AppError) -> bool;
+    fn write_retry(&self, error: &AppError) -> WriteRetry;
     fn ensure_release(
         &self,
         tag: &str,
@@ -488,6 +495,10 @@ const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_
 
 /// GitHub's documented maximum for a bounded secondary-limit retry wait.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+// A write response with no server minimum receives a short bounded delay before its
+// confirming read. GitHub's explicit Retry-After minimum replaces this fallback.
+const WRITE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 // GitHub limits issue bodies by character count. A UTF-8 byte limit is conservative for
 // non-ASCII diagnostics and leaves the exact full report in the workflow artifact.
@@ -578,17 +589,10 @@ fn retry_delay(
     fallback: Duration,
     previous_delay: Option<Duration>,
 ) -> Option<Duration> {
-    if response
-        .headers
-        .get("x-ratelimit-remaining")
-        .is_some_and(|value| value == "0")
-    {
+    if github_primary_limit_exhausted(response) {
         return None;
     }
-    let rate_limited = response.status == StatusCode::TOO_MANY_REQUESTS
-        || (response.status == StatusCode::FORBIDDEN
-            && (response.headers.contains_key(RETRY_AFTER)
-                || secondary_rate_limit(&response.body)));
+    let rate_limited = github_rate_limited(response);
     let transient = rate_limited
         || response.status == StatusCode::REQUEST_TIMEOUT
         || response.status.is_server_error();
@@ -621,18 +625,47 @@ fn secondary_rate_limit(body: &[u8]) -> bool {
         .is_some_and(|message| message.contains("secondary rate limit"))
 }
 
+fn github_primary_limit_exhausted(response: &HttpResponse) -> bool {
+    response
+        .headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0")
+}
+
+fn github_rate_limited(response: &HttpResponse) -> bool {
+    github_primary_limit_exhausted(response)
+        || response.status == StatusCode::TOO_MANY_REQUESTS
+        || (response.status == StatusCode::FORBIDDEN
+            && (response.headers.contains_key(RETRY_AFTER) || secondary_rate_limit(&response.body)))
+}
+
+fn write_retry(response: &HttpResponse) -> WriteRetry {
+    let transient = github_rate_limited(response)
+        || response.status == StatusCode::REQUEST_TIMEOUT
+        || response.status.is_server_error();
+    if !transient {
+        return WriteRetry::None;
+    }
+    retry_delay(response, WRITE_RETRY_DELAY, None).map_or(WriteRetry::Blocked, WriteRetry::Wait)
+}
+
 fn retryable_transport_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
-/// Reports whether a write failure is safe for confirmation/retry orchestration.
-pub(crate) fn retryable_write_error(error: &AppError) -> bool {
+/// Selects the minimum delay before confirming or replaying an uncertain write.
+pub(crate) fn write_retry_error(error: &AppError) -> WriteRetry {
     error
         .find_source::<reqwest::Error>()
-        .is_some_and(retryable_transport_error)
-        || error
-            .find_source::<GithubHttpStatus>()
-            .is_some_and(|failure| failure.retryable)
+        .filter(|error| retryable_transport_error(error))
+        .map_or_else(
+            || {
+                error
+                    .find_source::<GithubHttpStatus>()
+                    .map_or(WriteRetry::None, |failure| failure.write_retry)
+            },
+            |_| WriteRetry::Wait(WRITE_RETRY_DELAY),
+        )
 }
 
 fn report_issue(
@@ -692,7 +725,15 @@ struct GithubHttpStatus {
     method: String,
     resource: String,
     status: StatusCode,
-    retryable: bool,
+    write_retry: WriteRetry,
+}
+
+/// Governs whether an uncertain write may reach confirmation or replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriteRetry {
+    None,
+    Wait(Duration),
+    Blocked,
 }
 
 /// Remote ref evidence is not a valid peeled release commit.
@@ -799,10 +840,14 @@ mod tests {
                 retry_delay(&response(status), Duration::from_millis(200), None),
                 None
             );
-            let error: AppError =
-                GithubHttpStatus::new(Method::POST.to_string(), "/write".to_owned(), status, false)
-                    .into();
-            assert!(!retryable_write_error(&error));
+            let error: AppError = GithubHttpStatus::new(
+                Method::POST.to_string(),
+                "/write".to_owned(),
+                status,
+                WriteRetry::None,
+            )
+            .into();
+            assert_eq!(write_retry_error(&error), WriteRetry::None);
         }
     }
 
@@ -828,6 +873,30 @@ mod tests {
             retry_delay(&response, Duration::from_millis(200), None),
             None
         );
+    }
+
+    #[test]
+    fn write_replay_preserves_server_minimum_and_blocks_excessive_waits() {
+        let mut throttled = response(StatusCode::TOO_MANY_REQUESTS);
+        throttled
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        assert_eq!(
+            write_retry(&throttled),
+            WriteRetry::Wait(Duration::from_secs(30))
+        );
+        throttled
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("61"));
+        assert_eq!(write_retry(&throttled), WriteRetry::Blocked);
+
+        let mut exhausted = response(StatusCode::FORBIDDEN);
+        exhausted.headers.insert(
+            HeaderName::from_static("x-ratelimit-remaining"),
+            HeaderValue::from_static("0"),
+        );
+        assert!(github_rate_limited(&exhausted));
+        assert_eq!(write_retry(&exhausted), WriteRetry::Blocked);
     }
 
     #[test]

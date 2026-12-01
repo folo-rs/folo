@@ -68,11 +68,15 @@ they never renew the budget. Initial asset discovery has its separate query budg
 The GitHub REST adapter retries bounded timeouts, throttling and server failures only for
 reads and complete-body updates. Creates remain single attempts; exact read-back resolves
 their result, and only failures that an absent observation can classify as transient enter
-the bounded tag/release reconciliation loop. The OIDC identity read follows the same
-transient-only policy, while credential exchange, revocation and registry upload remain
-uncertain writes. The native GitHub CLI adapter retries only recognized transient process
-failures; uploads are replayable through `--clobber` and still require a fresh complete-asset
-observation.
+the bounded tag/release reconciliation loop. A transient create response retains GitHub's
+bounded `Retry-After` minimum before confirmation or replay; an unsupported or excessive
+minimum blocks replay. An exhausted quota cannot identify an installation token, and the
+OIDC identity read follows the same transient-only policy. Credential exchange, revocation
+and registry upload remain uncertain writes. The native GitHub CLI adapter retries only
+recognized transient process failures; uploads are replayable through `--clobber` and still
+require a fresh complete-asset observation. Sparse-index reads stream each complete response
+and retry body transport failures from the start without treating malformed index data as
+a transient fault.
 Cancellation and process-group ownership remain with native.
 
 Candidate policy consumes workspace facts and the typed versioning check result,

@@ -14,7 +14,7 @@ use crate::publication::artifact::{require_separate_outputs, write_outcome};
 use crate::publication::binaries::Binary;
 use crate::publication::context::WorkflowRun;
 use crate::publication::github::candidate::{Candidate, tag_workspace};
-use crate::publication::github::client::{Forge, GithubResourceMissing};
+use crate::publication::github::client::{Forge, GithubResourceMissing, WriteRetry};
 use crate::publication::github::outcome::GITHUB_OUTCOME_SCHEMA_VERSION;
 use crate::publication::github::{
     BatchArtifact, Github, GithubOutcome, GithubPackage, GithubState,
@@ -362,10 +362,17 @@ impl<F: Forge, C: FnMut() -> Result<Candidate, AppError>> Reconciliation<'_, F, 
                     "Tag creation attempt {attempt} failed: {error}"
                 ));
             }
-            let retryable_write = created.is_ok()
-                || created
-                    .as_ref()
-                    .is_err_and(|error| self.github.retryable_write(error));
+            let write_retry = created
+                .as_ref()
+                .err()
+                .map_or(WriteRetry::None, |error| self.github.write_retry(error));
+            let created = match (created, write_retry) {
+                (Err(error), WriteRetry::Blocked) => return Err(error),
+                (created, _) => created,
+            };
+            if let WriteRetry::Wait(delay) = write_retry {
+                (self.retry_pause)(delay);
+            }
             let observed = match self.github.tag(tag) {
                 Ok(observed) => observed,
                 Err(confirmation) => {
@@ -392,14 +399,16 @@ impl<F: Forge, C: FnMut() -> Result<Candidate, AppError>> Reconciliation<'_, F, 
                 created?;
                 return Err(GithubResourceMissing::new(tag.to_owned()).into());
             }
-            if !retryable_write {
+            if created.is_err() && write_retry == WriteRetry::None {
                 created?;
-                unreachable!("a successful write is retryable by policy")
+                unreachable!("the observed error above is still an error")
             }
             self.candidate = None;
-            // A short operational pause avoids immediately repeating a rejected ref write.
-            // This candidate-refresh policy is independent of native asset-upload retries.
-            (self.retry_pause)(Duration::from_secs(5));
+            if created.is_ok() {
+                // A successful response can precede ref propagation. Its fixed pause precedes
+                // another write; failed responses already waited before the confirming read.
+                (self.retry_pause)(Duration::from_secs(5));
+            }
         }
         unreachable!("the last tag-creation attempt returns")
     }
