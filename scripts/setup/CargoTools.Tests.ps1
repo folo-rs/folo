@@ -46,8 +46,8 @@ Describe 'Bootstrap selection' {
     It 'selects native archives for <Platform>/<Architecture>' -ForEach @(
         @{ Platform = 'windows'; Architecture = 'X64'; Target = 'x86_64-pc-windows-msvc'; Format = 'zip' }
         @{ Platform = 'windows'; Architecture = 'Arm64'; Target = 'aarch64-pc-windows-msvc'; Format = 'zip' }
-        @{ Platform = 'linux'; Architecture = 'X64'; Target = 'x86_64-unknown-linux-musl'; Format = 'tgz' }
-        @{ Platform = 'linux'; Architecture = 'Arm64'; Target = 'aarch64-unknown-linux-musl'; Format = 'tgz' }
+        @{ Platform = 'linux'; Architecture = 'X64'; Target = 'x86_64-unknown-linux-gnu'; Format = 'tgz' }
+        @{ Platform = 'linux'; Architecture = 'Arm64'; Target = 'aarch64-unknown-linux-gnu'; Format = 'tgz' }
         @{ Platform = 'mac'; Architecture = 'X64'; Target = 'x86_64-apple-darwin'; Format = 'zip' }
         @{ Platform = 'mac'; Architecture = 'Arm64'; Target = 'aarch64-apple-darwin'; Format = 'zip' }
     ) {

@@ -95,8 +95,6 @@ exclusions and the Gungraun runner/library and mdBook/preprocessor version pairi
 apply equally to binary and source installs.
 The cargo-audit invocation supplies its publisher's nested release-tag URL explicitly,
 because automatic discovery does not find those archives.
-Cargo-sort uses crates.io source because the publisher's archive at the pinned release
-reports a different version; see [the upstream report](https://github.com/DevinR528/cargo-sort/issues/138).
 
 The binstall bootstrap downloads an official archive for the host platform and
 verifies a checked-in SHA-256 before executing it. Update the archive digests in

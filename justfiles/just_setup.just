@@ -43,16 +43,15 @@ install-tools:
         "cargo-nextest@$env:CARGO_NEXTEST_VERSION"
         "cargo-public-api@$env:CARGO_PUBLIC_API_VERSION"
         "cargo-semver-checks@$env:CARGO_SEMVER_CHECKS_VERSION"
+        "cargo-sort@$env:CARGO_SORT_VERSION"
         "cargo-udeps@$env:CARGO_UDEPS_VERSION"
     )
 
     # These pins lack publisher archives or a verified discovery layout (cargo-careful's raw
-    # executables). cargo-sort's v2.1.4 archives report 2.1.3, so use the crates.io source to
-    # preserve the pin: https://github.com/DevinR528/cargo-sort/issues/138.
+    # executables).
     cargo install `
         cargo-careful@$env:CARGO_CAREFUL_VERSION `
         cargo-ensure-no-default-features@$env:CARGO_ENSURE_NO_DEFAULT_FEATURES_VERSION `
-        cargo-sort@$env:CARGO_SORT_VERSION `
         cargo-sort-derives@$env:CARGO_SORT_DERIVES_VERSION `
         --root (Get-CargoInstallRoot) --locked
 
