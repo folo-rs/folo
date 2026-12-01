@@ -378,6 +378,7 @@ function Invoke-PublicApiGitHubJson {
     )
 
     $arguments = @('api', $Endpoint, '--method', $Method)
+    if ($Method -ceq 'GET') { $arguments += '--include' }
     $inputJson = if ($null -ne $Body) {
         $Body | ConvertTo-Json -Depth 20 -Compress
     } else {
@@ -397,7 +398,14 @@ function Invoke-PublicApiGitHubJson {
             $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
         }
         if ($exitCode -ne 0) {
-            throw "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $($output -join "`n")"
+            $text = $output -join "`n"
+            $failure = [InvalidOperationException]::new(
+                "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $text")
+            $retryAfter = Get-RetryAfterDelay -Text $text
+            if ($null -ne $retryAfter) {
+                $failure.Data['RetryAfterSeconds'] = $retryAfter
+            }
+            throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
@@ -408,8 +416,14 @@ function Invoke-PublicApiGitHubJson {
     } else {
         & $invoke
     }
-    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-    return ,($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
+    $responseBody = [string]$text
+    if ($Method -ceq 'GET') {
+        $parts = $responseBody -split '\r?\n\r?\n', 2
+        if ($parts.Count -eq 2) { $responseBody = $parts[1] }
+    }
+    if ([string]::IsNullOrWhiteSpace($responseBody)) { return $null }
+    $decoded = ConvertFrom-Json -InputObject $responseBody -AsHashtable -NoEnumerate
+    return ,$decoded
 }
 
 function Get-PublicApiGitHubCollection {
@@ -431,6 +445,7 @@ function Get-PublicApiGitHubCollection {
         'GET'
         '--paginate'
         '--slurp'
+        '--include'
     )
     foreach ($name in @($Field.Keys | Sort-Object)) {
         $arguments += @('-f', "$name=$($Field[$name])")
@@ -445,7 +460,14 @@ function Get-PublicApiGitHubCollection {
             $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
         }
         if ($exitCode -ne 0) {
-            throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
+            $text = $output -join "`n"
+            $failure = [InvalidOperationException]::new(
+                "GitHub collection read failed (exit $exitCode): $text")
+            $retryAfter = Get-RetryAfterDelay -Text $text
+            if ($null -ne $retryAfter) {
+                $failure.Data['RetryAfterSeconds'] = $retryAfter
+            }
+            throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
@@ -455,7 +477,10 @@ function Get-PublicApiGitHubCollection {
         -Action $invoke
     # -NoEnumerate preserves gh's outer --slurp array. Wrapping the result in @() here would
     # add another array layer and make an object page look like an array page.
-    $pages = $text | ConvertFrom-Json -AsHashtable -NoEnumerate
+    $body = [string]$text
+    $parts = $body -split '\r?\n\r?\n', 2
+    if ($parts.Count -eq 2) { $body = $parts[1] }
+    $pages = $body | ConvertFrom-Json -AsHashtable -NoEnumerate
     return @(
         foreach ($page in $pages) {
             if ([string]::IsNullOrEmpty($ItemProperty)) {
@@ -524,7 +549,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
     }
 
     $arguments = if ($null -eq $ArgumentList) {
-        @('api', $Endpoint, '--method', 'GET')
+        @('api', $Endpoint, '--method', 'GET', '--include')
     } else {
         $ArgumentList
     }
@@ -540,6 +565,8 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
     $written = 0L
     $completed = $false
     $started = $false
+    $headerText = ''
+    $headerBuffer = [IO.MemoryStream]::new()
     try {
         $started = $process.Start()
         if (-not $started) { throw 'Could not start gh for artifact download.' }
@@ -548,6 +575,45 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
         $outputStream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         try {
             $buffer = [byte[]]::new(65536)
+            $prefix = [byte[]]::new(5)
+            $prefixLength = 0
+            while ($prefixLength -lt $prefix.Length) {
+                $read = $inputStream.Read($prefix, $prefixLength, $prefix.Length - $prefixLength)
+                if ($read -eq 0) { break }
+                $prefixLength += $read
+            }
+            $prefixText = [Text.Encoding]::ASCII.GetString($prefix, 0, $prefixLength)
+            if ($prefixText -ceq 'HTTP/') {
+                $headerBuffer.Write($prefix, 0, $prefixLength)
+                while ($true) {
+                    $next = $inputStream.ReadByte()
+                    if ($next -lt 0) { break }
+                    $headerBuffer.WriteByte([byte]$next)
+                    $headerBytes = $headerBuffer.ToArray()
+                    if ($headerBytes.Length -gt 65536) {
+                        throw 'GitHub artifact response headers exceeded the bounded prefix.'
+                    }
+                    if ($headerBytes.Length -ge 4) {
+                        $tailStart = $headerBytes.Length - 4
+                        if ($headerBytes[$tailStart] -eq 13 -and
+                            $headerBytes[$tailStart + 1] -eq 10 -and
+                            $headerBytes[$tailStart + 2] -eq 13 -and
+                            $headerBytes[$tailStart + 3] -eq 10) {
+                            $headerText = [Text.Encoding]::ASCII.GetString(
+                                $headerBytes, 0, $headerBytes.Length - 4)
+                            break
+                        }
+                    }
+                }
+            }
+            elseif ($prefixLength -gt 0) {
+                $written += $prefixLength
+                if ($written -gt $MaximumBytes) {
+                    $process.Kill($true)
+                    throw "GitHub artifact download exceeded the $MaximumBytes byte limit."
+                }
+                $outputStream.Write($prefix, 0, $prefixLength)
+            }
             while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $written += $read
                 if ($written -gt $MaximumBytes) {
@@ -563,7 +629,14 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
         $process.WaitForExit()
         $errorText = $stderr.GetAwaiter().GetResult()
         if ($process.ExitCode -ne 0) {
-            throw "GitHub artifact download failed (exit $($process.ExitCode)): $errorText"
+            $failure = [InvalidOperationException]::new(
+                "GitHub artifact download failed (exit $($process.ExitCode)): " +
+                    "$headerText $errorText")
+            $retryAfter = Get-RetryAfterDelay -Text $headerText
+            if ($null -ne $retryAfter) {
+                $failure.Data['RetryAfterSeconds'] = $retryAfter
+            }
+            throw $failure
         }
         $completed = $true
     } finally {
@@ -572,6 +645,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
             $process.WaitForExit()
         }
         $process.Dispose()
+        $headerBuffer.Dispose()
         if (-not $completed) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
     }
     return $written

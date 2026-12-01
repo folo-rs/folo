@@ -381,6 +381,22 @@ Describe 'GitHub artifact HTTP boundaries' {
         Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 2 -Exactly
     }
 
+    It 'retains the persistent transport failure after exhausting retries' {
+        Mock Invoke-RestMethod -ModuleName ArtifactVisibility {
+            $inner = [IO.IOException]::new('connection reset by peer')
+            throw [InvalidOperationException]::new(
+                'An error occurred while sending the request', $inner)
+        }
+
+        $failure = {
+            Wait-GitHubRunArtifact -ApiUrl 'https://api.github.test' `
+                -Repository owner/repo -RunId 100 -GitHubToken token `
+                -ArtifactId 42 -Attempt 2 -DelaySeconds 0
+        } | Should -Throw -PassThru
+        $failure.Exception.Message | Should -Match 'connection reset by peer|before returning a response'
+        $failure.Exception.InnerException | Should -Not -BeNullOrEmpty
+    }
+
     It 'does not retry permanent metadata status <StatusCode>' -ForEach @(
         @{ StatusCode = 401 }
         @{ StatusCode = 403 }

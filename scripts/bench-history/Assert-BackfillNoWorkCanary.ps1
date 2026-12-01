@@ -24,17 +24,26 @@ $json = Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDel
         $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
         try {
             $PSNativeCommandUseErrorActionPreference = $false
-            $output = @(gh api --paginate --slurp `
+            $output = @(gh api --paginate --slurp --include `
                     $endpoint 2>&1)
             $exitCode = $LASTEXITCODE
         } finally {
             $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
         }
         if ($exitCode -ne 0) {
-            throw "GitHub job read failed (exit $exitCode): $($output -join "`n")"
+            $text = $output -join "`n"
+            $failure = [InvalidOperationException]::new(
+                "GitHub job read failed (exit $exitCode): $text")
+            $retryAfter = Get-RetryAfterDelay -Text $text
+            if ($null -ne $retryAfter) {
+                $failure.Data['RetryAfterSeconds'] = $retryAfter
+            }
+            throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
+$parts = ([string]$json) -split '\r?\n\r?\n', 2
+if ($parts.Count -eq 2) { $json = $parts[1] }
 $json | Set-Content -LiteralPath $OutputPath -Encoding utf8
 $pages = $json | ConvertFrom-Json
 # Reusable callers prepend their job names, including Standard nested under Deep validation.

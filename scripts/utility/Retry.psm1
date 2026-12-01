@@ -44,10 +44,18 @@ function Invoke-WithRetry {
             return (& $Action)
         } catch {
             $retryable = if ($RetryOn) { [bool] (& $RetryOn $_) } else { $true }
+            $attemptDelay = $delay
+            $retryAfter = $_.Exception.Data['RetryAfterSeconds']
+            if ($null -ne $retryAfter) {
+                $attemptDelay = [int] [Math]::Max($attemptDelay, [int]$retryAfter)
+                if ($MaxDelaySeconds -gt 0 -and $attemptDelay -gt $MaxDelaySeconds) {
+                    $retryable = $false
+                }
+            }
             if ($n -eq $Attempt -or -not $retryable) { throw }
 
-            Write-Warning "Attempt $n of $Attempt failed: $($_.Exception.Message). Retrying in $delay seconds..."
-            if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+            Write-Warning "Attempt $n of $Attempt failed: $($_.Exception.Message). Retrying in $attemptDelay seconds..."
+            if ($attemptDelay -gt 0) { Start-Sleep -Seconds $attemptDelay }
 
             $delay = [int][math]::Ceiling($delay * $BackoffMultiplier)
             if ($MaxDelaySeconds -gt 0 -and $delay -gt $MaxDelaySeconds) { $delay = $MaxDelaySeconds }
@@ -114,7 +122,46 @@ function Test-TransientException {
     return $false
 }
 
+function Get-RetryAfterDelay {
+    # Extracts GitHub's delta-seconds Retry-After header from a complete gh text response.
+    [CmdletBinding()]
+    [OutputType([Nullable[int]])]
+    param(
+        [AllowNull()][string] $Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $match = [regex]::Match($Text, '(?im)^retry-after:\s*(\d+)\s*$')
+    if (-not $match.Success) { return $null }
+    $seconds = 0
+    if (-not [int]::TryParse($match.Groups[1].Value, [ref]$seconds)) { return $null }
+    return $seconds
+}
+
+function Split-GitHubHttpText {
+    # Separates gh's `--include` headers from the JSON body without interpreting either.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Text
+    )
+
+    $parts = $Text -split '\r?\n\r?\n', 2
+    if ($parts.Count -ne 2) {
+        return [pscustomobject]@{
+            Headers = ''
+            Body = $Text
+        }
+    }
+    return [pscustomobject]@{
+        Headers = $parts[0]
+        Body = $parts[1]
+    }
+}
+
 Export-ModuleMember -Function `
+    Get-RetryAfterDelay, `
     Invoke-WithRetry, `
+    Split-GitHubHttpText, `
     Test-TransientFailure, `
     Test-TransientException

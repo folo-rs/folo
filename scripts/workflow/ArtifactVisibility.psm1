@@ -464,7 +464,9 @@ function Wait-GitHubRunArtifact {
                 'ArtifactRequestTransient'
             )) {
             throw [System.InvalidOperationException]::new(
-                "$selector did not become visible after $Attempt attempts in workflow run $RunId."
+                "$selector did not become visible after $Attempt attempts in workflow run ${RunId}: " +
+                    "$($_.Exception.Message)",
+                $_.Exception
             )
         }
         throw

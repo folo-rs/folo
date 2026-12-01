@@ -86,6 +86,35 @@ Describe 'Invoke-WithRetry' {
             Should -Throw
         Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
     }
+
+    It 'honors a bounded retry-after minimum carried by the failure' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 2 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterSeconds'] = 17
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 2
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly `
+            -ParameterFilter { $Seconds -eq 17 }
+    }
+
+    It 'does not replay when retry-after exceeds the retry budget' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 3 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterSeconds'] = 60
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 1
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
 }
 
 Describe 'Test-TransientFailure' {
@@ -130,6 +159,16 @@ Describe 'Test-TransientException' {
             'An error occurred while sending the request',
             $inner)
         Test-TransientException -Exception $outer | Should -BeTrue
+    }
+
+    Describe 'GitHub Retry-After metadata' {
+        It 'extracts delta seconds and separates the response body' {
+            Get-RetryAfterDelay -Text "HTTP/2.0 429 Too Many Requests`r`nRetry-After: 60`r`n`r`n{}" |
+                Should -Be 60
+            $response = Split-GitHubHttpText -Text "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"
+            $response.Headers | Should -Match 'HTTP/2.0 200 OK'
+            $response.Body | Should -BeExactly '{"ok":true}'
+        }
     }
 
     It 'does not classify a permanent nested exception as transient' {

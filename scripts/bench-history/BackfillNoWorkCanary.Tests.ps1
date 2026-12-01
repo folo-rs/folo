@@ -108,4 +108,17 @@ Describe 'No-work backfill caller verification' {
         Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
         $state.Attempts | Should -Be 2
     }
+
+    It 'does not replay a throttled read whose retry-after exceeds the budget' {
+        $script:retryAfterCalls = 0
+        Mock gh {
+            $script:retryAfterCalls++
+            $global:LASTEXITCODE = 1
+            return "HTTP/2.0 429 Too Many Requests`r`nRetry-After: 60`r`n`r`n{}"
+        }
+
+        { & $script:Verify @script:Invocation } | Should -Throw
+        Should -Invoke gh -Times 1 -Exactly
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
 }

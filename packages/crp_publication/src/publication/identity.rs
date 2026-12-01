@@ -84,7 +84,9 @@ impl ActionsIdentity {
                     .bearer_auth(&self.request_token)
                     .send();
                 match response {
-                    Ok(response) if transient_identity_status(response.status()) => {
+                    Ok(response)
+                        if transient_identity_status(response.status(), response.headers()) =>
+                    {
                         let status = response.status();
                         let headers = response.headers().clone();
                         if attempt < ATTEMPTS
@@ -256,9 +258,10 @@ const TOKEN_ENDPOINT: &str = "https://crates.io/api/v1/trusted_publishing/tokens
 const IDENTITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDENTITY_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn transient_identity_status(status: StatusCode) -> bool {
+fn transient_identity_status(status: StatusCode, headers: &HeaderMap) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && headers.contains_key(RETRY_AFTER))
         || status.is_server_error()
 }
 
@@ -462,7 +465,7 @@ mod tests {
             StatusCode::BAD_GATEWAY,
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
-            assert!(transient_identity_status(status));
+            assert!(transient_identity_status(status, &HeaderMap::new()));
         }
         for status in [
             StatusCode::BAD_REQUEST,
@@ -470,8 +473,11 @@ mod tests {
             StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
         ] {
-            assert!(!transient_identity_status(status));
+            assert!(!transient_identity_status(status, &HeaderMap::new()));
         }
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert!(transient_identity_status(StatusCode::FORBIDDEN, &headers));
     }
 
     #[test]

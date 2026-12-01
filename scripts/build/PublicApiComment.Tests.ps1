@@ -534,6 +534,23 @@ Describe 'Public API GitHub collection' {
         }
     }
 
+    It 'does not replay a collection read whose Retry-After exceeds the budget' {
+        Mock gh -ModuleName PublicApiComment {
+            $global:LASTEXITCODE = 1
+            return "HTTP/2.0 429 Too Many Requests`r`nRetry-After: 60`r`n`r`n[]"
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Get-PublicApiGitHubCollection `
+                    'repos/example/repository/actions/runs/42/artifacts' `
+                    -ItemProperty artifacts
+            }
+        } | Should -Throw
+        Should -Invoke gh -ModuleName PublicApiComment -Times 1 -Exactly
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
+
     It 'flattens paginated comment arrays without inventing another page boundary' {
         Mock gh -ModuleName PublicApiComment {
             $global:LASTEXITCODE = 0
@@ -685,6 +702,35 @@ Describe 'Public API artifact archive staging' {
                 -Path (Join-Path $TestDrive result.bin) -MaximumBytes 100 | Should -Be 42
             Should -Invoke Invoke-PublicApiBoundedGitHubDownloadOnce -Times 2 -Exactly
         }
+    }
+
+    It 'does not replay a binary GET whose Retry-After exceeds the budget' {
+        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
+            Select-Object -First 1).Path
+        $output = Join-Path $TestDrive 'throttled-output.bin'
+        $marker = Join-Path $TestDrive 'download-attempts.txt'
+        $markerLiteral = $marker | ConvertTo-Json -Compress
+        $headerLiteral = "'HTTP/2.0 429 Too Many Requests' + [char]13 + [char]10 + " +
+            "'Retry-After: 60' + [char]13 + [char]10 + [char]13 + [char]10 + '{}'"
+        $expression = "[IO.File]::AppendAllText($markerLiteral, '1'); " +
+            '$s=[Console]::OpenStandardOutput(); ' +
+            "`$b=[Text.Encoding]::ASCII.GetBytes($headerLiteral); " +
+            '$s.Write($b,0,$b.Length); $s.Flush(); exit 1'
+
+        {
+            InModuleScope PublicApiComment -Parameters @{
+                Executable = $executable
+                Expression = $expression
+                Output = $output
+            } {
+                Invoke-PublicApiBoundedGitHubDownload `
+                    -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                    -Path $Output -MaximumBytes 1024 -Executable $Executable `
+                    -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $Expression)
+            }
+        } | Should -Throw
+        (Get-Content -LiteralPath $marker -Raw) | Should -BeExactly '1'
+        Test-Path -LiteralPath $output | Should -BeFalse
     }
 
     It 'streams a bounded binary download using the first discovered gh application' {
