@@ -621,6 +621,7 @@ fn lost_tag_observation_is_retried_without_any_write() {
                 let mut buffer = [0_u8; 1024];
                 loop {
                     let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "tag request closed before CRLF CRLF");
                     request.extend_from_slice(buffer.get(..read).unwrap());
                     if request.ends_with(b"\r\n\r\n") {
                         break;

@@ -706,6 +706,64 @@ Describe 'Public API artifact archive staging' {
         }
     }
 
+    It 'retries an HTTP 500 through the real download wrapper' {
+        $output = Join-Path $TestDrive 'server-error-output.bin'
+        $bytes = [byte[]] @(1, 2, 3)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    [Net.Http.HttpResponseMessage]::new(500)
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $content = if ($script:openAttempts -eq 1) {
+                    [byte[]] @(0)
+                } else {
+                    [byte[]] @(1, 2, 3)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new($content)
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'honors an in-budget HTTP 429 through the real download wrapper' {
+        $output = Join-Path $TestDrive 'throttle-success-output.bin'
+        $bytes = [byte[]] @(4, 5)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    $response = [Net.Http.HttpResponseMessage]::new(429)
+                    $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                    $response
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $content = if ($script:openAttempts -eq 1) {
+                    [byte[]] @(0)
+                } else {
+                    [byte[]] @(4, 5)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new($content)
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
     It 'does not replay a binary GET whose Retry-After exceeds the budget' {
         $output = Join-Path $TestDrive 'throttled-output.bin'
         InModuleScope PublicApiComment -Parameters @{ Output = $output } {

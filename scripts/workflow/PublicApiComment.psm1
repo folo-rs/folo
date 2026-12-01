@@ -474,7 +474,15 @@ function Invoke-PublicApiBoundedGitHubDownload {
     }
     return Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 `
         -MaxDelaySeconds 30 `
-        -RetryOn { param($failure) Test-TransientException $failure.Exception } `
+        -RetryOn {
+            param($failure)
+            $status = $failure.Exception.Data['HttpStatusCode']
+            if ($null -ne $status -and
+                ($status -eq 408 -or $status -eq 429 -or $status -ge 500)) {
+                return $true
+            }
+            return Test-TransientException $failure.Exception
+        } `
         -Action { Invoke-PublicApiBoundedGitHubDownloadOnce @request }
 }
 
@@ -573,6 +581,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
             }
             $failure = [InvalidOperationException]::new(
                 "GitHub artifact download failed: $detail")
+            $failure.Data['HttpStatusCode'] = $status
             Add-RetryAfterRequirement -Exception $failure -Text $detail
             throw $failure
         }
