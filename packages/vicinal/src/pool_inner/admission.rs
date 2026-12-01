@@ -163,6 +163,12 @@ impl PoolInner {
             // finish an admitted task before introspection can record the admission.
             #[cfg(any(test, feature = "introspection"))]
             state.record_task_admitted();
+            state.wake_event.notify(1.additional());
+            drop(queue);
+            #[cfg(test)]
+            if let Some(after_admission) = state.after_admission.get() {
+                after_admission();
+            }
             ControlFlow::Continue(())
         }));
 
@@ -176,18 +182,15 @@ impl PoolInner {
         };
 
         let diagnostic = match admitted {
-            ControlFlow::Continue(()) => {
-                state.wake_event.notify(1.additional());
-                catch_unwind(AssertUnwindSafe(|| {
-                    trace!(
-                        target: POOL_LOG_TARGET,
-                        pool_id = self.pool_id,
-                        description = %state.description,
-                        urgent,
-                        "spawned task"
-                    );
-                }))
-            }
+            ControlFlow::Continue(()) => catch_unwind(AssertUnwindSafe(|| {
+                trace!(
+                    target: POOL_LOG_TARGET,
+                    pool_id = self.pool_id,
+                    description = %state.description,
+                    urgent,
+                    "spawned task"
+                );
+            })),
             ControlFlow::Break(()) => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,

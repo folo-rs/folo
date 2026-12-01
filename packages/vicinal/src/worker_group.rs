@@ -638,6 +638,9 @@ pub(crate) struct WorkerGroupState {
     pub(crate) before_failure_exit:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
+    /// Pauses the submitting thread after a successful queue release for admission-order tests.
+    pub(crate) after_admission: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     initialization: Mutex<()>,
     #[cfg(test)]
     initialization_changed: Condvar,
@@ -668,6 +671,8 @@ impl WorkerGroupState {
             before_wait: OnceLock::new(),
             #[cfg(test)]
             before_failure_exit: OnceLock::new(),
+            #[cfg(test)]
+            after_admission: OnceLock::new(),
             #[cfg(test)]
             initialization: Mutex::new(()),
             #[cfg(test)]
