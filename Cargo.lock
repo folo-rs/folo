@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "alloc_tracker"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "all_the_time",
  "criterion",
@@ -230,7 +230,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awaiter_set"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "criterion",
  "futures",
@@ -480,7 +480,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cargo-bench-history"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-figures"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_analyze",
  "cbh_detect",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-github"
-version = "0.2.50"
+version = "0.2.51"
 dependencies = [
  "cbh_config",
  "cbh_model",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-bench-history-stress"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "all_the_time",
  "cargo-bench-history",
@@ -637,7 +637,7 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cbh_analyze"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "anyspawn",
  "cbh_command",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_cli"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_command",
  "cbh_model",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_codec"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "alloc_tracker",
  "cbh_model",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_command"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_model",
  "mutants",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_config"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_command",
  "cbh_model",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_detect"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "anyspawn",
  "cbh_model",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_diag"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "mutants",
  "testing",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_engines"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_git"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_model",
  "futures",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_model"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "criterion",
  "jiff",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_probe"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_git",
  "cbh_model",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_render"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "cbh_detect",
  "cbh_model",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_stats"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "criterion",
  "mutants",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "cbh_storage"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "events"
-version = "0.7.21"
+version = "0.7.22"
 dependencies = [
  "alloc_tracker",
  "awaiter_set",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "events_once"
-version = "0.5.44"
+version = "0.5.45"
 dependencies = [
  "criterion",
  "futures",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "fast_time"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "criterion",
  "gungraun",
@@ -1655,7 +1655,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "future_deque"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "infinity_pool"
-version = "0.8.35"
+version = "0.8.36"
 dependencies = [
  "alloc_tracker",
  "criterion",
@@ -2337,7 +2337,7 @@ checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linked"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "criterion",
  "gungraun",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "linked_macros"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "linked_macros_impl",
  "proc-macro2",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "linked_macros_impl"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2420,7 +2420,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "many_cpus"
-version = "2.4.30"
+version = "2.4.31"
 dependencies = [
  "many_cpus_impl",
  "new_zealand",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "many_cpus_benchmarking"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "cpulist",
  "criterion",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "many_cpus_impl"
-version = "2.4.30"
+version = "2.4.31"
 dependencies = [
  "cpulist",
  "criterion",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "nm"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "nm_impl",
  "static_assertions",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "nm_impl"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "criterion",
  "fast_time",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nm",
  "nm_otel_impl",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel_impl"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "alloc_tracker",
  "criterion",
@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "par_bench"
-version = "0.2.72"
+version = "0.2.73"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -3303,7 +3303,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "region_cached"
-version = "1.0.47"
+version = "1.0.48"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "region_local"
-version = "1.0.47"
+version = "1.0.48"
 dependencies = [
  "arc-swap",
  "axum",
@@ -4414,7 +4414,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vicinal"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
