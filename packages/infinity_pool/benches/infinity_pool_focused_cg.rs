@@ -78,8 +78,7 @@
     expect(
         clippy::missing_docs_in_private_items,
         unit_bindings,
-        unused_qualifications,
-        reason = "These lints originate in Gungraun macro expansion and cannot be addressed in \
+        reason = "This lint originates in Gungraun macro expansion and cannot be addressed in \
           this benchmark."
     )
 )]
@@ -136,7 +135,7 @@ mod linux {
             dead_code,
             reason = "anchors keep slots in the populated pool occupied during measurement; their `Drop` is the cleanup contract"
         )]
-        anchors: Vec<infinity_pool::LocalPooledMut<u64>>,
+        anchors: Vec<LocalPooledMut<u64>>,
     }
 
     struct BlindPoolState {
@@ -442,7 +441,7 @@ mod linux {
     #[bench::populated(make_populated_local_pinned_pool())]
     fn focused_local_pinned_pool_insert_into_10k(
         state: LocalPinnedPoolState,
-    ) -> (LocalPinnedPoolState, infinity_pool::LocalPooledMut<u64>) {
+    ) -> (LocalPinnedPoolState, LocalPooledMut<u64>) {
         let handle = black_box(&state.pool).insert(black_box(ANCHOR_COUNT));
         (state, handle)
     }

@@ -15,22 +15,22 @@ Import-Module (Join-Path $PSScriptRoot '..' 'utility' 'Retry.psm1') -Force
 # CARGO_BINSTALL_VERSION in constants.env, using the release API's asset digests.
 # Refresh the pinned upstream references here when updating that version.
 # Archive names/layout follow the upstream manual installation instructions:
-# https://github.com/cargo-bins/cargo-binstall/blob/v1.23.0/README.md#manually.
-# Digest source: https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.23.0.
+# https://github.com/cargo-bins/cargo-binstall/blob/v1.29.0/README.md#manually.
+# Digest source: https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.29.0.
 # Linux uses the static musl build to avoid depending on the host's glibc version.
 $script:BinstallBuilds = @{
-    'windows-X64'   = @{ Target = 'x86_64-pc-windows-msvc'; Format = 'zip'; Sha256 = 'f4641479477aca40387e88297e3813fab8e44a8d21f25faa44e0ff33e2bc1726' }
-    'windows-Arm64' = @{ Target = 'aarch64-pc-windows-msvc'; Format = 'zip'; Sha256 = 'a3996cbd0c7fa2be599bd52eaf70ccd8c0dce4cce8d01345d486f47b0e0ee0f9' }
-    'linux-X64'     = @{ Target = 'x86_64-unknown-linux-musl'; Format = 'tgz'; Sha256 = '64bf954c68bb558431deeabecaec7687edd5541c2189ee263bb8bc18bc4fdf55' }
-    'linux-Arm64'   = @{ Target = 'aarch64-unknown-linux-musl'; Format = 'tgz'; Sha256 = 'ba9b7bf426c7b7375825cd3fa367c3f8a632ca7c6c546fdcb738114b167f4103' }
-    'mac-X64'       = @{ Target = 'x86_64-apple-darwin'; Format = 'zip'; Sha256 = '5b4d6cd99651318e17a26ed9bab7505de0f496d88793a7735a0fc6e2079efe83' }
-    'mac-Arm64'     = @{ Target = 'aarch64-apple-darwin'; Format = 'zip'; Sha256 = '0f679c0bc992c6b84fdcbb0f65492588447d26596ef387cb6cb1ba41ad8ceb33' }
+    'windows-X64'   = @{ Target = 'x86_64-pc-windows-msvc'; Format = 'zip'; Sha256 = '31ac80fa69a258bf7b763693af63273f2b5beb8b836427649f75b5d4a6b30a95' }
+    'windows-Arm64' = @{ Target = 'aarch64-pc-windows-msvc'; Format = 'zip'; Sha256 = '0640cb34f07c066a4cd7583135012e97a3f62051062e226f5d3b619afb93f52c' }
+    'linux-X64'     = @{ Target = 'x86_64-unknown-linux-musl'; Format = 'tgz'; Sha256 = 'c8e8f2b51819b8b58603d38419898a610b9e571182a3344afe5e728004c62609' }
+    'linux-Arm64'   = @{ Target = 'aarch64-unknown-linux-musl'; Format = 'tgz'; Sha256 = '0c68315ba8b896fdcade22d1b570466a5c0f042bf16f7ca7f45a1cec6b47157f' }
+    'mac-X64'       = @{ Target = 'x86_64-apple-darwin'; Format = 'zip'; Sha256 = '8d48cf01932b414ca827e00c37b0aabcd583e3bed2d8aa0d0e860003dade4ea6' }
+    'mac-Arm64'     = @{ Target = 'aarch64-apple-darwin'; Format = 'zip'; Sha256 = 'f33afe9a60170a0c8771a72c1d007ec7893ac16fccf938ed876d2b132f6dbd2a' }
 }
 
 function Get-CargoInstallRoot {
     # Select one root for bootstrap, binary installs and source installs, including metadata.
     # Binstall documents the environment precedence in its --root option:
-    # https://github.com/cargo-bins/cargo-binstall/blob/v1.23.0/HELP.md#cargo-binstall.
+    # https://github.com/cargo-bins/cargo-binstall/blob/v1.29.0/HELP.md#cargo-binstall.
     # Cargo also reads install.root, but passing our resolved --root deliberately overrides it
     # so every installation path agrees, without implementing Cargo's configuration discovery.
     # https://doc.rust-lang.org/cargo/commands/cargo-install.html#description.
@@ -180,9 +180,9 @@ function Install-CargoTool {
     # installations tracked and reusable rather than forcing replacement on every setup.
     # PackageUrl accommodates a publisher's nonstandard release layout for one package only.
     # CLI/root/tracking/fallback semantics:
-    # https://github.com/cargo-bins/cargo-binstall/blob/v1.23.0/HELP.md#cargo-binstall.
+    # https://github.com/cargo-bins/cargo-binstall/blob/v1.29.0/HELP.md#cargo-binstall.
     # URL templates and strategy-override precedence:
-    # https://github.com/cargo-bins/cargo-binstall/blob/v1.23.0/SUPPORT.md.
+    # https://github.com/cargo-bins/cargo-binstall/blob/v1.29.0/SUPPORT.md.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string[]] $Package,

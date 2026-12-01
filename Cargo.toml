@@ -80,7 +80,7 @@ futures-core = { version = "0.3.32", default-features = false, features = ["std"
 # and the installed runner causes `*_cg` benches to fail at runtime with VersionMismatch.
 # Pinned with `=` to prevent `cargo update` from drifting Cargo.lock away from the installed
 # runner version. When bumping, update all three locations together.
-gungraun = { version = "=0.20.0", default-features = false }
+gungraun = { version = "=0.20.1", default-features = false }
 hash_hasher = { version = "2.0.0", default-features = false }
 hashbrown = { version = "0.17.1", default-features = false }
 http = { version = "1.2.0", default-features = false, features = ["std"] }
