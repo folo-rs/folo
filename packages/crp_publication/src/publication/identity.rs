@@ -78,6 +78,7 @@ impl ActionsIdentity {
         let response = (|| {
             const ATTEMPTS: usize = 3;
             const DELAY: Duration = Duration::from_secs(5);
+            let mut previous_delay = None;
             for attempt in 1..=ATTEMPTS {
                 let response = match client
                     .get(url.clone())
@@ -90,6 +91,7 @@ impl ActionsIdentity {
                             && attempt < ATTEMPTS
                         {
                             wait(delay);
+                            previous_delay = Some(delay);
                             continue;
                         }
                         return Err(IdentityTransport::caused_by(
@@ -105,12 +107,19 @@ impl ActionsIdentity {
                     Ok(body) => (body.to_vec(), None),
                     Err(error) => (Vec::new(), Some(error)),
                 };
-                let retry =
-                    response_retry(status, &headers, &body, DELAY, None, body_error.is_some());
+                let retry = response_retry(
+                    status,
+                    &headers,
+                    &body,
+                    DELAY,
+                    previous_delay,
+                    body_error.is_some(),
+                );
                 if let RetryDecision::Wait(delay) = retry
                     && attempt < ATTEMPTS
                 {
                     wait(delay);
+                    previous_delay = Some(delay);
                     continue;
                 }
                 if let Some(error) = body_error {

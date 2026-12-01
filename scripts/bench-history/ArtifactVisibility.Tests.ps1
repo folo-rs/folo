@@ -394,7 +394,11 @@ Describe 'GitHub artifact HTTP boundaries' {
                 -ArtifactId 42 -Attempt 2 -DelaySeconds 0
         } | Should -Throw -PassThru
         $failure.Exception.Message | Should -Match 'connection reset by peer|before returning a response'
-        $failure.Exception.InnerException | Should -Not -BeNullOrEmpty
+        $source = $failure.Exception
+        while ($null -ne $source.InnerException) { $source = $source.InnerException }
+        $source | Should -BeOfType [IO.IOException]
+        $source.Message | Should -BeExactly 'connection reset by peer'
+        Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 2 -Exactly
     }
 
     It 'does not retry permanent metadata status <StatusCode>' -ForEach @(

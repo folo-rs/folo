@@ -133,6 +133,29 @@ Describe 'No-work backfill caller verification' {
         $state.Attempts | Should -Be 3
     }
 
+    It 'restarts a moving inventory from the first page' {
+        $state = @{ Calls = 0 }
+        $evidence = $script:Evidence
+        Mock gh -ModuleName Retry -MockWith ({
+            $state.Calls++
+            $global:LASTEXITCODE = 0
+            $page = [int](@($args | Where-Object { $_ -clike 'page=*' })[0] -replace '^page=')
+            $current = $evidence.pages[$page - 1]
+            $total = if ($state.Calls -eq 2) { 4 } else { 3 }
+            $body = ConvertTo-Json -InputObject @{
+                total_count = $total
+                jobs = $current.jobs
+            } -Depth 6 -Compress
+            "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n$body"
+        }.GetNewClosure())
+
+        { & $script:Verify @script:Invocation } | Should -Not -Throw
+        $state.Calls | Should -Be 4
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
+        @(Get-Content -LiteralPath $script:Invocation.OutputPath -Raw | ConvertFrom-Json).
+            Count | Should -Be 3
+    }
+
     It 'does not replay a throttled read whose retry-after exceeds the budget' {
         $state = @{ Calls = 0 }
         Mock gh -ModuleName Retry {

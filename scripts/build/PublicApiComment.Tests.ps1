@@ -10,6 +10,37 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\workflow\PublicApiComment.psm1') -Force
+    if (-not ('FoloTests.PublicApiPartialFailureStream' -as [type])) {
+        Add-Type -TypeDefinition @'
+namespace FoloTests
+{
+    public sealed class PublicApiPartialFailureStream : System.IO.MemoryStream
+    {
+        private bool _read;
+
+        public PublicApiPartialFailureStream(byte[] content)
+            : base(content, false)
+        {
+        }
+
+        public override System.Threading.Tasks.Task<int> ReadAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            System.Threading.CancellationToken cancellationToken)
+        {
+            if (_read)
+            {
+                return System.Threading.Tasks.Task.FromException<int>(
+                    new System.IO.IOException("connection reset by peer"));
+            }
+            _read = true;
+            return base.ReadAsync(buffer, offset, count, cancellationToken);
+        }
+    }
+}
+'@
+    }
 
     function Get-PublicApiReport {
         param([hashtable] $Override = @{})
@@ -547,6 +578,19 @@ Describe 'Public API GitHub collection' {
         Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
     }
 
+    It 'rejects an object where a root collection array is required' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            [pscustomobject]@{ Headers = ''; Body = '{"id":1}' }
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Get-PublicApiGitHubCollection `
+                    'repos/example/repository/issues/42/comments'
+            }
+        } | Should -Throw '*did not return an array*'
+    }
+
     It 'flattens paginated comment arrays without inventing another page boundary' {
         Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
             if ([int]$Field.page -eq 1) {
@@ -689,21 +733,31 @@ Describe 'Public API artifact archive staging' {
     }
 
     It 'retries a transient binary GET after removing the failed transfer' {
-        InModuleScope PublicApiComment {
-            $script:downloadAttempts = 0
-            Mock Invoke-PublicApiBoundedGitHubDownloadOnce {
-                $script:downloadAttempts++
-                if ($script:downloadAttempts -eq 1) {
-                    throw 'GitHub artifact download failed: HTTP 502 Bad Gateway'
+        $output = Join-Path $TestDrive 'partial-output.bin'
+        $expected = [byte[]] @(6, 7)
+        InModuleScope PublicApiComment -Parameters @{
+            Output = $output
+            Expected = $expected
+        } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = [Net.Http.HttpResponseMessage]::new(200)
+                if ($script:openAttempts -eq 1) {
+                    $stream = [FoloTests.PublicApiPartialFailureStream]::new(
+                        [byte[]] @(1))
+                    $response.Content = [Net.Http.StreamContent]::new($stream)
+                } else {
+                    $response.Content = [Net.Http.ByteArrayContent]::new($Expected)
                 }
-                return 42
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
             }
-
             Invoke-PublicApiBoundedGitHubDownload `
-                -Endpoint repos/example/repository/actions/artifacts/1/zip `
-                -Path (Join-Path $TestDrive result.bin) -MaximumBytes 100 | Should -Be 42
-            Should -Invoke Invoke-PublicApiBoundedGitHubDownloadOnce -Times 2 -Exactly
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes $Expected.Length | Should -Be $Expected.Length
+            $script:openAttempts | Should -Be 2
         }
+        [IO.File]::ReadAllBytes($output) | Should -Be $expected
     }
 
     It 'retries an HTTP 500 through the real download wrapper' {
@@ -764,6 +818,32 @@ Describe 'Public API artifact archive staging' {
         [IO.File]::ReadAllBytes($output) | Should -Be $bytes
     }
 
+    It 'honors Retry-After on a secondary-limit HTTP 403' {
+        $output = Join-Path $TestDrive 'secondary-limit-output.bin'
+        $bytes = [byte[]] @(8, 9)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    $response = [Net.Http.HttpResponseMessage]::new(403)
+                    $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                    $response
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new(
+                    $(if ($script:openAttempts -eq 1) { [byte[]] @(0) } else { $Bytes }))
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
     It 'does not replay a binary GET whose Retry-After exceeds the budget' {
         $output = Join-Path $TestDrive 'throttled-output.bin'
         InModuleScope PublicApiComment -Parameters @{ Output = $output } {
@@ -805,6 +885,30 @@ Describe 'Public API artifact archive staging' {
 
         $written | Should -Be $bytes.Length
         [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'times out a response body after headers have arrived' {
+        $output = Join-Path $TestDrive 'body-timeout-output.bin'
+        InModuleScope PublicApiComment -Parameters @{ Output = $output } {
+            $previousTimeout = $script:PublicApiTransferTimeout
+            try {
+                $script:PublicApiTransferTimeout = [TimeSpan]::Zero
+                Mock Open-PublicApiGitHubResponse {
+                    $response = [Net.Http.HttpResponseMessage]::new(200)
+                    $response.Content = [Net.Http.ByteArrayContent]::new([byte[]] @(1, 2))
+                    [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+                }
+                $failure = {
+                    Invoke-PublicApiBoundedGitHubDownloadOnce `
+                        -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                        -Path $Output -MaximumBytes 100
+                } | Should -Throw -PassThru
+                $failure.Exception | Should -BeOfType [TimeoutException]
+            } finally {
+                $script:PublicApiTransferTimeout = $previousTimeout
+            }
+        }
+        Test-Path -LiteralPath $output | Should -BeFalse
     }
 
     It 'terminates an over-budget transfer and removes its partial output' {

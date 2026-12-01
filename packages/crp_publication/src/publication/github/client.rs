@@ -277,9 +277,7 @@ impl Github {
                         previous_delay,
                         true,
                     );
-                    if let RetryDecision::Wait(delay) = retry
-                        && retry_safe
-                    {
+                    if let Some(delay) = replay_delay(retry_safe, fallback, retry) {
                         (self.retry_pause)(delay);
                         previous_delay = Some(delay);
                         continue;
@@ -306,9 +304,7 @@ impl Github {
                 previous_delay,
                 false,
             );
-            if let RetryDecision::Wait(delay) = retry
-                && retry_safe
-            {
+            if let Some(delay) = replay_delay(retry_safe, fallback, retry) {
                 (self.retry_pause)(delay);
                 previous_delay = Some(delay);
                 continue;
@@ -634,6 +630,22 @@ fn status_retry(response: &HttpResponse) -> WriteRetry {
     )
 }
 
+/// Returns a replay delay only while the bounded retry schedule still has a slot.
+fn replay_delay(
+    retry_safe: bool,
+    fallback: Option<Duration>,
+    retry: RetryDecision,
+) -> Option<Duration> {
+    if retry_safe
+        && fallback.is_some()
+        && let RetryDecision::Wait(delay) = retry
+    {
+        Some(delay)
+    } else {
+        None
+    }
+}
+
 /// Selects the minimum delay before confirming or replaying an uncertain write.
 pub(crate) fn write_retry_error(error: &AppError) -> WriteRetry {
     if let Some(response) = error.find_source::<GithubResponseError>() {
@@ -853,6 +865,20 @@ mod tests {
         assert_eq!(
             write_retry_error(&error),
             WriteRetry::Wait(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn exhausted_replay_safe_schedules_do_not_continue() {
+        let retry = RetryDecision::Wait(Duration::from_secs(5));
+        assert_eq!(
+            replay_delay(true, Some(Duration::from_millis(200)), retry),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(replay_delay(true, None, retry), None);
+        assert_eq!(
+            replay_delay(false, Some(Duration::from_millis(200)), retry),
+            None
         );
     }
 

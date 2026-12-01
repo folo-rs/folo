@@ -142,10 +142,13 @@ Describe 'Test-TransientFailure' {
 
     It 'treats an explicit HTTP 429 as transient' {
         Test-TransientFailure -Message 'gh: Too Many Requests (HTTP 429)' | Should -BeTrue
+        Test-TransientFailure -Message 'HTTP/2.0 429 Too Many Requests' | Should -BeTrue
+        Test-TransientFailure -Message 'HTTP/1.1 503 Service Unavailable' | Should -BeTrue
     }
 
     It 'treats a dropped connection as transient' {
         Test-TransientFailure -Message 'error: connection reset by peer' | Should -BeTrue
+        Test-TransientFailure -Message 'The response ended prematurely.' | Should -BeTrue
     }
 
     It 'treats a runner disk I/O error as transient' {
@@ -198,11 +201,62 @@ Describe 'Test-TransientException' {
                 -Text "HTTP/2.0 403 Forbidden`n`nsecondary rate limit"
             $failure.Data['RetryAfterSeconds'] | Should -Be 60
         }
+
+        It 'blocks exhausted primary quotas without a retry minimum' {
+            $failure = [InvalidOperationException]::new('HTTP 403')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 403 Forbidden`nRetry-After: 10`nX-RateLimit-Remaining: 0"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+        }
     }
 
     It 'does not classify a permanent nested exception as transient' {
         $inner = [InvalidOperationException]::new('HTTP 404 Not Found')
         $outer = [InvalidOperationException]::new('Request failed', $inner)
         Test-TransientException -Exception $outer | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-GitHubApiRead' {
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
+
+    It 'does not feed successful stderr diagnostics into the response parser' {
+        $global:LASTEXITCODE = 0
+        Mock gh -ModuleName Retry {
+            $global:LASTEXITCODE = 0
+            $diagnostic = [Management.Automation.ErrorRecord]::new(
+                [InvalidOperationException]::new('diagnostic canary'),
+                'DiagnosticCanary',
+                [Management.Automation.ErrorCategory]::NotSpecified,
+                $null)
+            @(
+                $diagnostic
+                "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n[`"value`"]"
+            )
+        }
+
+        $response = Invoke-GitHubApiRead 'repos/example/repository'
+        $response.Headers | Should -Match 'HTTP/2.0 200 OK'
+        $response.Body | Should -Be '["value"]'
+    }
+
+    It 'retries a bounded secondary-limit response without relying on its message text' {
+        $script:calls = 0
+        Mock gh -ModuleName Retry {
+            $script:calls++
+            $global:LASTEXITCODE = if ($script:calls -eq 1) { 1 } else { 0 }
+            if ($script:calls -eq 1) {
+                return "HTTP/2.0 403 Forbidden`r`nRetry-After: 10`r`n`r`n{}"
+            }
+            "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{}"
+        }
+
+        Invoke-GitHubApiRead 'repos/example/repository'
+        $script:calls | Should -Be 2
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly `
+            -ParameterFilter { $Seconds -eq 10 }
     }
 }

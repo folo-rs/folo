@@ -19,6 +19,9 @@ $script:MaximumPackageOutputBytes = 2MB
 # This internal cap permits one worst-case accepted JSON report plus ZIP metadata and rejects
 # archives padded with unrelated data before the full download reaches disk.
 $script:MaximumArtifactArchiveBytes = 12MB
+# Match the existing operational allowance for one authenticated response, including headers
+# and body. This bound also applies after HttpCompletionOption::ResponseHeadersRead.
+$script:PublicApiTransferTimeout = [TimeSpan]::FromSeconds(120)
 # GitHub comment limits apply to the final body. Keep the normal rendered report below that
 # boundary and use the compact count-based fallback for exceptionally large API surfaces.
 # The 60 KiB presentation cutoff leaves about 4 KiB below the 64 KiB writer guard. The writer's
@@ -438,6 +441,9 @@ function Get-PublicApiGitHubCollection {
         $pageValue = $response.Body | ConvertFrom-Json -AsHashtable -NoEnumerate
         $pageItems = @(
             if ([string]::IsNullOrEmpty($ItemProperty)) {
+                if ($pageValue -isnot [array]) {
+                    throw "GitHub collection endpoint '$Endpoint' did not return an array."
+                }
                 $pageValue
             } else {
                 if ($pageValue -isnot [hashtable] -or
@@ -478,7 +484,8 @@ function Invoke-PublicApiBoundedGitHubDownload {
             param($failure)
             $status = $failure.Exception.Data['HttpStatusCode']
             if ($null -ne $status -and
-                ($status -eq 408 -or $status -eq 429 -or $status -ge 500)) {
+                ($status -eq 408 -or $status -eq 429 -or $status -ge 500 -or
+                    ($status -eq 403 -and $failure.Exception.Data['RetryAfterRequired']))) {
                 return $true
             }
             return Test-TransientException $failure.Exception
@@ -503,7 +510,7 @@ function Open-PublicApiGitHubResponse {
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
     $client = [Net.Http.HttpClient]::new($handler)
-    $client.Timeout = [TimeSpan]::FromSeconds(120)
+    $client.Timeout = $script:PublicApiTransferTimeout
     $request = $null
     $response = $null
     try {
@@ -565,6 +572,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
     $written = 0L
     $completed = $false
     $opened = $null
+    $cancellation = $null
     try {
         $opened = Open-PublicApiGitHubResponse -Endpoint $Endpoint
         $status = [int]$opened.Response.StatusCode
@@ -585,11 +593,18 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
             Add-RetryAfterRequirement -Exception $failure -Text $detail
             throw $failure
         }
-        $inputStream = $opened.Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        $outputStream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $cancellation = [Threading.CancellationTokenSource]::new(
+            $script:PublicApiTransferTimeout)
+        $inputStream = $null
+        $outputStream = $null
         try {
+            $inputStream = $opened.Response.Content.ReadAsStreamAsync(
+                $cancellation.Token).GetAwaiter().GetResult()
+            $outputStream = [IO.File]::Open(
+                $Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
             $buffer = [byte[]]::new(65536)
-            while (($read = $inputStream.ReadAsync($buffer, 0, $buffer.Length).
+            while (($read = $inputStream.ReadAsync(
+                        $buffer, 0, $buffer.Length, $cancellation.Token).
                     GetAwaiter().GetResult()) -gt 0) {
                 $written += $read
                 if ($written -gt $MaximumBytes) {
@@ -598,9 +613,13 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
                 $null = $outputStream.WriteAsync(
                     $buffer, 0, $read).GetAwaiter().GetResult()
             }
+        } catch [OperationCanceledException] {
+            throw [TimeoutException]::new(
+                "GitHub artifact response body timed out after $($script:PublicApiTransferTimeout.TotalSeconds) seconds.",
+                $_.Exception)
         } finally {
-            $outputStream.Dispose()
-            $inputStream.Dispose()
+            if ($null -ne $outputStream) { $outputStream.Dispose() }
+            if ($null -ne $inputStream) { $inputStream.Dispose() }
         }
         $completed = $true
     } finally {
@@ -609,6 +628,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
             if ($null -ne $opened.Request) { $opened.Request.Dispose() }
             if ($null -ne $opened.Client) { $opened.Client.Dispose() }
         }
+        if ($null -ne $cancellation) { $cancellation.Dispose() }
         if (-not $completed) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
     }
     return $written

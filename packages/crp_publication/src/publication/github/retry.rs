@@ -179,4 +179,20 @@ mod tests {
             RetryDecision::Blocked
         );
     }
+
+    #[test]
+    fn repeated_headerless_rate_limits_reach_the_wait_ceiling_once() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            response_retry(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                &[],
+                Duration::from_secs(5),
+                Some(MAX_RETRY_AFTER),
+                false,
+            ),
+            RetryDecision::Blocked
+        );
+    }
 }

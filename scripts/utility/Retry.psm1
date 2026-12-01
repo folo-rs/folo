@@ -92,8 +92,8 @@ function Test-TransientFailure {
     if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
 
     $transient = @(
-        'HTTP 429',
-        'HTTP 5\d\d',
+        'HTTP(?:/\S+)?\s+429',
+        'HTTP(?:/\S+)?\s+5\d\d',
         'rate limit',
         'timed out',
         'timeout',
@@ -108,6 +108,7 @@ function Test-TransientFailure {
         'network is unreachable',
         'TLS handshake',
         'unexpected eof',
+        'response ended prematurely',
         # Runner disk I/O faults - the `os error 5` blip that motivated owning the toolchain step.
         # Match the descriptive EIO text (rustc renders io errors as "<description> (os error N)")
         # rather than the raw errno, which on Windows means access-denied and is often deterministic.
@@ -165,6 +166,19 @@ function Add-RetryAfterRequirement {
         [Parameter(Mandatory)][AllowEmptyString()][string] $Text
     )
 
+    $status = [regex]::Match($Text, '(?im)^HTTP/\S+\s+(?<value>\d{3})\b')
+    if ($status.Success) {
+        $Exception.Data['HttpStatusCode'] = [int]$status.Groups['value'].Value
+    }
+    $remaining = [regex]::Match(
+        $Text, '(?im)^x-ratelimit-remaining:\s*(?<value>[^\r\n]+)\s*$')
+    if ($remaining.Success -and $remaining.Groups['value'].Value.Trim() -ceq '0') {
+        # Primary quota exhaustion cannot be bypassed by an immediate replay. If no explicit
+        # Retry-After value is available, the unknown reset distance blocks the retry.
+        $Exception.Data['RetryAfterRequired'] = $true
+        return
+    }
+
     $header = [regex]::Match($Text, '(?im)^retry-after:\s*(?<value>[^\r\n]+)\s*$')
     if ($header.Success) {
         $Exception.Data['RetryAfterRequired'] = $true
@@ -204,7 +218,12 @@ function Invoke-GitHubApiRead {
     }
     return Invoke-WithRetry -Attempt $Attempt -DelaySeconds $DelaySeconds `
         -BackoffMultiplier $BackoffMultiplier -MaxDelaySeconds $MaxDelaySeconds `
-        -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } `
+        -RetryOn {
+            param($failure)
+            $status = $failure.Exception.Data['HttpStatusCode']
+            return (Test-TransientFailure $failure.Exception.Message) -or
+                ($status -eq 403 -and $failure.Exception.Data['RetryAfterRequired'])
+        } `
         -Action {
             $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
             try {
@@ -214,13 +233,16 @@ function Invoke-GitHubApiRead {
             } finally {
                 $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
             }
-            $text = $output -join "`n"
             if ($exitCode -ne 0) {
+                $text = $output -join "`n"
                 $failure = [InvalidOperationException]::new(
                     "GitHub API GET failed (exit $exitCode): $Endpoint`: $text")
                 Add-RetryAfterRequirement -Exception $failure -Text $text
                 throw $failure
             }
+            $text = (
+                $output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }
+            ) -join "`n"
             return Split-GitHubHttpText -Text $text
         }
 }

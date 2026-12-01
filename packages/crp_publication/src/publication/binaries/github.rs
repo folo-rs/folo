@@ -1,10 +1,11 @@
 use std::any::type_name;
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fmt, thread};
 
-use crp_native::command::{cancelled, capture};
+use crp_native::command::{cancelled, capture, captured_output};
 use crp_native::{Native, SourceProvider};
 use ohno::AppError;
 use reqwest::StatusCode;
@@ -204,53 +205,72 @@ impl SourceProvider for Github {
 }
 
 fn transient_process_error(error: &AppError) -> bool {
-    let text = format!("{error:?}").to_ascii_lowercase();
-    git_transient_http_error(&text)
-        || [
-            "http 408",
-            "http 429",
-            "http 500",
-            "http 502",
-            "http 503",
-            "http 504",
-            "rate limit",
-            "timed out",
-            "timeout",
-            "service unavailable",
-            "bad gateway",
-            "gateway time-out",
-            "gateway timeout",
-            "temporarily unavailable",
-            "connection reset",
-            "connection refused",
-            "could not resolve host",
-            "temporary failure in name resolution",
-            "network is unreachable",
-            "tls handshake",
-            "unexpected eof",
-            "early eof",
-            "transfer closed with outstanding read data remaining",
-            "input/output error",
-            "i/o error",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker))
+    if let Some((stdout, stderr)) = captured_output(error) {
+        return transient_process_diagnostics(&format!("{stdout}\n{stderr}"));
+    }
+    error.find_source::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::TimedOut
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+        )
+    })
 }
 
-/// Recognizes Git's explicit HTTP status form without treating other RPC failures as transient.
-fn git_transient_http_error(text: &str) -> bool {
+fn transient_process_diagnostics(diagnostics: &str) -> bool {
+    let text = diagnostics.to_ascii_lowercase();
+    if let Some(status) = process_http_status(&text) {
+        return status == StatusCode::REQUEST_TIMEOUT.as_u16()
+            || StatusCode::from_u16(status).is_ok_and(|status| status.is_server_error());
+    }
+    [
+        "timed out",
+        "service unavailable",
+        "bad gateway",
+        "gateway time-out",
+        "gateway timeout",
+        "temporarily unavailable",
+        "connection reset",
+        "connection refused",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "tls handshake",
+        "unexpected eof",
+        "early eof",
+        "transfer closed with outstanding read data remaining",
+        "input/output error",
+        "i/o error",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// Extracts an explicit status from process diagnostics before considering fallback phrases.
+fn process_http_status(text: &str) -> Option<u16> {
     const MARKER: &str = "the requested url returned error:";
-    let Some((_, suffix)) = text.split_once(MARKER) else {
-        return false;
-    };
-    let Some(code) = suffix.split_whitespace().next() else {
-        return false;
-    };
-    code.parse::<u16>().is_ok_and(|code| {
-        code == StatusCode::REQUEST_TIMEOUT.as_u16()
-            || code == StatusCode::TOO_MANY_REQUESTS.as_u16()
-            || StatusCode::from_u16(code).is_ok_and(|status| status.is_server_error())
-    })
+    if let Some((_, suffix)) = text.split_once(MARKER) {
+        return suffix.split_whitespace().next()?.parse().ok();
+    }
+    if let Some((_, suffix)) = text.split_once("http ") {
+        return suffix.split_whitespace().next()?.parse().ok();
+    }
+    if let Some((_, suffix)) = text.split_once("http/") {
+        let mut fields = suffix.split_whitespace();
+        let version = fields.next()?;
+        if version
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        {
+            return fields.next()?.parse().ok();
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -295,12 +315,12 @@ mod tests {
         let error = peel_tag(
             "release",
             json!({"object":{"type":"tag","sha":"a".repeat(40)}}),
-            |_| Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
+            |_| Err(io::Error::from(ErrorKind::ConnectionRefused).into()),
         )
         .unwrap_err();
         assert_eq!(
             error.find_source::<io::Error>().unwrap().kind(),
-            io::ErrorKind::ConnectionRefused
+            ErrorKind::ConnectionRefused
         );
         peel_tag("release", json!({}), |_| panic!()).unwrap_err();
     }
@@ -340,24 +360,28 @@ mod tests {
         for message in [
             "HTTP 503 Service Unavailable",
             "The requested URL returned error: 503",
-            "The requested URL returned error: 429",
             "early EOF",
             "transfer closed with outstanding read data remaining",
             "connection reset by peer",
             "unexpected EOF",
             "Input/output error (os error 5)",
         ] {
-            assert!(transient_process_error(&io::Error::other(message).into()));
+            assert!(transient_process_diagnostics(message));
         }
         for message in [
             "HTTP 401 Bad credentials",
+            "The requested URL returned error: 429",
             "HTTP 404 Not Found",
             "The requested URL returned error: 404",
             "RPC failed; HTTP 403",
+            "HTTP 403 Forbidden: https://github.com/example/timeout",
             "HTTP 422 Validation Failed",
             "release already exists",
         ] {
-            assert!(!transient_process_error(&io::Error::other(message).into()));
+            assert!(!transient_process_diagnostics(message));
         }
+        assert!(transient_process_error(
+            &io::Error::from(ErrorKind::ConnectionReset).into()
+        ));
     }
 }

@@ -128,6 +128,14 @@ pub fn capture_cleanup(
     )
 }
 
+/// Returns captured native diagnostics for retry policy at the process boundary.
+#[must_use]
+pub fn captured_output(error: &AppError) -> Option<(&str, &str)> {
+    error
+        .find_source::<CapturedOutput>()
+        .map(|output| (output.stdout.as_str(), output.stderr.as_str()))
+}
+
 // Real process/pipe/clock effects are integration boundaries; command-group owns tree mechanics.
 #[cfg_attr(test, mutants::skip)]
 fn capture_controlled(
@@ -569,6 +577,23 @@ mod tests {
                 assert_eq!(diagnostic.contains("wait canary"), wait_fails);
             }
         }
+    }
+
+    #[test]
+    fn captured_output_is_available_without_rendering_the_error_chain() {
+        let source = Error::other("process failure");
+        let error: AppError = CapturedOutput::caused_by(
+            "stdout canary".to_owned(),
+            "stderr canary".to_owned(),
+            source,
+        )
+        .into();
+
+        assert_eq!(
+            captured_output(&error),
+            Some(("stdout canary", "stderr canary"))
+        );
+        assert!(captured_output(&Error::other("plain failure").into()).is_none());
     }
 
     #[test]
