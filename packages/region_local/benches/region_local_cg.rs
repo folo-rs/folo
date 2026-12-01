@@ -30,7 +30,7 @@
     expect(
         clippy::missing_docs_in_private_items,
         unit_bindings,
-        reason = "This lint originates in Gungraun macro expansion and cannot be addressed in \
+        reason = "These lints originate in Gungraun macro expansion and cannot be addressed in \
           this benchmark."
     )
 )]

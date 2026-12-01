@@ -93,6 +93,9 @@ paths, including downgrades; an already matching installation is reused. Git-rev
 installs and known source-only tools retain explicit source installation. Platform
 exclusions and the Gungraun runner/library and mdBook/preprocessor version pairings
 apply equally to binary and source installs.
+When updating `cargo-sort`, use its publisher binary only if `cargo sort --version`
+reports the exact pin; otherwise select the locked source install. A [published archive can
+report a different version](https://github.com/DevinR528/cargo-sort/issues/138).
 The cargo-audit invocation supplies its publisher's nested release-tag URL explicitly,
 because automatic discovery does not find those archives.
 
