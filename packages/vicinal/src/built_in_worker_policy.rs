@@ -703,7 +703,7 @@ mod tests {
 
         write!(&mut writer, "{description}").unwrap();
 
-        assert!(!writer.output.is_empty());
+        assert_ne!(writer.output, "");
     }
 
     #[derive(Debug)]

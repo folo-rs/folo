@@ -211,11 +211,9 @@ fn shared_scopes_preserve_worktree_mode_precedence() {
             .unwrap()
             .is_executable("pkg/file")
     );
-    assert!(
-        shared
-            .untracked_paths("pkg", || panic!("shared"))
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        shared.untracked_paths("pkg", || panic!("shared")).unwrap(),
+        Vec::<String>::new()
     );
 }
 
@@ -258,10 +256,8 @@ fn shared_scopes_exclude_unrelated_filename_decoding_errors() {
         PathCase::Sensitive,
     )
     .unwrap();
-    assert!(
-        shared
-            .untracked_paths("pkg", || panic!("shared"))
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        shared.untracked_paths("pkg", || panic!("shared")).unwrap(),
+        Vec::<String>::new()
     );
 }

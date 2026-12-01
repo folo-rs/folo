@@ -28,7 +28,6 @@
 #![cfg_attr(
     target_os = "linux",
     expect(
-        clippy::exit,
         clippy::missing_docs_in_private_items,
         unused_qualifications,
         reason = "These lints originate in Gungraun macro expansion and cannot be addressed in \

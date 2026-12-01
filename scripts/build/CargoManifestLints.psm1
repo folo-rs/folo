@@ -41,9 +41,10 @@ function Invoke-CargoLintCommand {
         $stdoutPath = Join-Path $capture 'stdout.txt'
         $stderrPath = Join-Path $capture 'stderr.txt'
         $cargo = Get-Command cargo -CommandType Application -ErrorAction Stop
+        $cargoArguments = @("+$Toolchain", '--color', 'never') + $ArgumentList
         $exitCode = Invoke-CapturedProcess `
             -FilePath $cargo.Source `
-            -ArgumentList (@("+$Toolchain") + $ArgumentList) `
+            -ArgumentList $cargoArguments `
             -WorkingDirectory $WorkingDirectory `
             -StandardOutputPath $stdoutPath `
             -StandardErrorPath $stderrPath
@@ -80,7 +81,23 @@ function Test-ExplicitReadme {
     if (-not $package.Success) {
         throw "Could not find the package table in '$ManifestPath'."
     }
-    return [regex]::IsMatch($package.Groups[1].Value, '(?m)^\s*readme(?:\.workspace)?\s*=')
+    return [regex]::IsMatch(
+        $package.Groups[1].Value,
+        '(?m)^\s*(?:readme|"readme"|''readme'')(?:\.workspace)?\s*='
+    )
+}
+
+# Identifies the conventional README filenames that Cargo's `manual_readme` rule inspects.
+function Test-ConventionalReadmeName {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string] $ReadmePath)
+
+    $normalized = $ReadmePath.Replace('\', '/')
+    if ($normalized -cne [IO.Path]::GetFileName($normalized)) {
+        return $false
+    }
+    return @('README', 'README.md', 'README.txt') -ccontains $normalized
 }
 
 # Builds an isolated workspace containing the target names, feature names and explicit README
@@ -106,7 +123,7 @@ function New-CargoManifestOverlay {
         -Toolchain $Toolchain `
         -WorkingDirectory $RepositoryRoot `
         -ArgumentList $metadataArguments
-    $metadata = $metadataResult.StandardOutput | ConvertFrom-Json -Depth 100
+    $metadata = $metadataResult.StandardOutput | ConvertFrom-Json -Depth 100 -AsHashTable
     $root = Join-Path ([IO.Path]::GetTempPath()) (
         'cargo-manifest-overlay-' + [Guid]::NewGuid().ToString('N'))
     if (-not $PSCmdlet.ShouldProcess($root, 'Create isolated Cargo manifest overlay')) {
@@ -143,7 +160,8 @@ non_kebab_case_features = "warn"
 
             if (
                 $null -ne $package.readme -and
-                (Test-ExplicitReadme -ManifestPath $package.manifest_path)
+                (Test-ExplicitReadme -ManifestPath $package.manifest_path) -and
+                (Test-ConventionalReadmeName -ReadmePath $package.readme)
             ) {
                 $lines.Add("readme = $(ConvertTo-TomlString $package.readme)")
                 $readmePath = Join-Path $packageDirectory $package.readme
@@ -167,15 +185,12 @@ non_kebab_case_features = "warn"
                 $lines.Add("path = $(ConvertTo-TomlString $binRelativePath)")
             }
 
-            $features = @(
-                $package.features.PSObject.Properties |
-                    Sort-Object -Property Name
-            )
+            $features = @($package.features.Keys | Sort-Object)
             if ($features.Count -gt 0) {
                 $lines.Add('')
                 $lines.Add('[features]')
                 foreach ($feature in $features) {
-                    $lines.Add("$(ConvertTo-TomlString $feature.Name) = []")
+                    $lines.Add("$(ConvertTo-TomlString $feature) = []")
                 }
             }
 
@@ -209,10 +224,11 @@ function Get-CargoManifestLintWarning {
             -ArgumentList @('check', '--workspace', '--quiet')
         # These published features predate the naming policy. Renaming them would break consumers,
         # so only the existing package/feature pairs are exempt; new violations still fail.
-        $publicFeatureNames = @{
-            alloc_tracker = @('panic_on_next_alloc')
-            par_bench = @('all_the_time', 'alloc_tracker')
-        }
+        $publicFeatureNames = [Collections.Generic.Dictionary[string, string[]]]::new(
+            [StringComparer]::Ordinal
+        )
+        $publicFeatureNames.Add('alloc_tracker', @('panic_on_next_alloc'))
+        $publicFeatureNames.Add('par_bench', @('all_the_time', 'alloc_tracker'))
         $warnings = foreach (
             $block in [regex]::Split($result.StandardError, '(?m)(?=^warning:)')
         ) {
@@ -248,7 +264,7 @@ function Get-CargoManifestLintWarning {
                     $featureName = $feature.Groups[1].Value
                     if (
                         $publicFeatureNames.ContainsKey($packageName) -and
-                        $publicFeatureNames[$packageName] -contains $featureName
+                        $publicFeatureNames[$packageName] -ccontains $featureName
                     ) {
                         continue
                     }

@@ -34,7 +34,7 @@
 //! There are two ways to create region-cached values:
 //!
 //! 1. Define a static variable in a [`region_cached!`][2] block.
-//! 2. Use the [`RegionCached`][5] type inside a [`linked::InstancePerThread<T>`][4]
+//! 2. Use the [`RegionCached`] type inside a [`linked::InstancePerThread<T>`][4]
 //!    or [`linked::InstancePerThreadSync<T>`][7] wrapper.
 //!
 //! The difference is only a question of convenience - static variables are easier to use but come
@@ -72,7 +72,7 @@
 //! different region-cached objects may be determined at runtime (e.g. a separate value
 //! for each log source loaded from configuration).
 //!
-//! In this case, you can directly use the [`RegionCached`][5] type which underpins the mechanisms
+//! In this case, you can directly use the [`RegionCached`] type which underpins the mechanisms
 //! exposed by the macro. This type is implemented using the [linked object pattern][3] and
 //! can be manually used via the [`InstancePerThread<T>`][4] or
 //! [`InstancePerThreadSync<T>`][7] wrapper type, as `InstancePerThreadSync<RegionCached<T>>`.
@@ -96,7 +96,7 @@
 //! See `examples/region_cached_log_filtering_no_statics.rs` for a more complete example of
 //! dynamically stored region-cached values that do not require static variables.
 //!
-//! See the documentation of the [`linked`][linked] crate for more details on the mechanisms
+//! See the documentation of the [`linked`] crate for more details on the mechanisms
 //! offered by the linked object pattern. Additional capabilities exist beyond those described here.
 //!
 //! # Consistency guarantees
@@ -171,7 +171,6 @@
 //! [2]: crate::region_cached
 //! [3]: linked
 //! [4]: linked::InstancePerThread
-//! [5]: crate::RegionCached
 //! [6]: https://docs.rs/region_local/latest/region_local/
 //! [7]: linked::InstancePerThreadSync
 

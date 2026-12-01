@@ -117,7 +117,7 @@ async fn dangling_collection_output_is_occupied() {
         .await
         .unwrap_err();
 
-    assert!(workspace.stored_objects().is_empty());
+    assert_eq!(workspace.stored_objects(), Vec::new());
     assert_eq!(fs::read_link(&path).unwrap(), missing);
     assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
 }

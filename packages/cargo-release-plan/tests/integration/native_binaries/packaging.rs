@@ -126,26 +126,14 @@ try {
         .unwrap();
         assert_eq!(run(&unpacked, unpacked.join(&binary), &[]).trim(), "tagged");
     }
-    // Both independent builds use the fixture controller's shared target tree.
+    // Both independent builds use the fixture controller's shared target tree. Count compiler
+    // output instead of depending on Cargo's internal intermediate-artifact layout.
     assert_eq!(
         String::from_utf8_lossy(&result.stderr)
             .matches("Compiling shared ")
             .count(),
         1
     );
-    let deps = fixture
-        .root
-        .path()
-        .join("target")
-        .join(&fixture.triple)
-        .join("release/deps");
-    assert!(fs::read_dir(deps).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("libshared-")
-    }));
     assert_eq!(
         run(
             fixture.root.path(),

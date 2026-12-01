@@ -452,7 +452,7 @@ fn startup_failure_stops_every_group() {
             other_region.pin_current_thread_to();
             let pool = Pool::builder()
                 .hardware(hardware.clone())
-                .worker_policy(policy.clone())
+                .worker_policy(policy)
                 .build()
                 .unwrap();
             let scheduler = pool.scheduler();
