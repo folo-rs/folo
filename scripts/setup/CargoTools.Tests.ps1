@@ -150,6 +150,25 @@ Describe 'Verified binstall bootstrap' -Tag Integration {
         Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 2 -Exactly
     }
 
+    It 'replaces an invalid downloaded archive with verified bytes on retry' {
+        $script:downloadAttempts = 0
+        Mock Invoke-WebRequest -ModuleName CargoTools {
+            param($OutFile)
+            $script:downloadAttempts++
+            $script:downloadPath = $OutFile
+            if ($script:downloadAttempts -eq 1) {
+                Set-Content -LiteralPath $OutFile -Value 'invalid archive'
+                return
+            }
+
+            Copy-Item -LiteralPath $script:archive -Destination $OutFile -Force
+        }
+
+        Install-CargoBinstall -Root $script:root | Should -Be $script:installed
+        Get-Content -LiteralPath $script:installed | Should -Be 'verified fixture'
+        Should -Invoke Invoke-WebRequest -ModuleName CargoTools -Times 2 -Exactly
+    }
+
     It 'reconciles an older or newer bootstrap version: <_>' -ForEach @('1.0.0', '99.0.0') {
         $null = New-Item -ItemType Directory -Path (Split-Path $script:installed) -Force
         Set-Content -LiteralPath $script:installed -Value 'old content'
