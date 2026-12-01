@@ -298,8 +298,9 @@ while retaining results for manual inspection. They have no Callgrind counterpar
 The Criterion `vicinal/inspection` group uses worker-free custom policies with one and 64 groups.
 Pool binding and output-buffer reservation remain outside measurement. Separate cases time
 inspection capture, a fresh full numeric export and a full export including on-demand
-descriptions. The description case reuses a pre-sized buffer, and every iteration consumes and
-drops its inspection.
+descriptions. The description case reuses a pre-sized buffer whose per-group capacity covers the
+longest fixed fixture row plus headroom for formatted identifiers and numeric fields. Every
+iteration consumes and drops its inspection.
 
 Each wall-clock batch also records the inspecting thread's processor time with `all_the_time`
 and allocated bytes and allocation count with `alloc_tracker`. All trackers use thread spans over

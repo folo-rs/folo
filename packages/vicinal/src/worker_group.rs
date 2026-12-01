@@ -128,7 +128,7 @@ impl WorkerGroup {
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
-        self.state.worker_count.load(Ordering::Acquire)
+        self.state.worker_count()
     }
 
     /// Reserves one worker for the policy to run in a policy-owned thread.
@@ -711,9 +711,10 @@ impl WorkerGroupState {
         self.admitted_tasks.load(Ordering::Relaxed)
     }
 
-    #[cfg(any(test, feature = "introspection"))]
     pub(crate) fn worker_count(&self) -> usize {
-        // Participation publication uses Release, while this method only observes a snapshot.
+        // Match WorkerGroup::worker_count's Acquire observation of participation transitions.
+        // Inspection reads this value only for itself; it does not publish or synchronize any
+        // other sampled state through the load.
         self.worker_count.load(Ordering::Acquire)
     }
 

@@ -112,6 +112,7 @@ impl Pool {
     /// membership captured by this call.
     #[cfg(any(test, feature = "introspection"))]
     #[must_use]
+    #[inline]
     pub fn inspect(&self) -> PoolInspection<'_> {
         PoolInspection::new(&self.inner)
     }

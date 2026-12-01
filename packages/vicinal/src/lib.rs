@@ -115,8 +115,8 @@
 //! depths, and cumulative admitted tasks. Repeating a pass preserves membership while refreshing
 //! those numeric observations. The fields of one sample are observed independently, so concurrent
 //! activity can make them represent different instants rather than one atomic snapshot. Group
-//! descriptions format on demand, so their text can remain dynamic and is never used as an
-//! identity.
+//! descriptions format only when the caller formats them, so their text can remain dynamic and is
+//! never used as an identity.
 //!
 //! Inspections are observational. They do not start or manage workers, admit work or change
 //! poisoning and failure ownership. The feature is disabled by default; its optional admission

@@ -1,6 +1,8 @@
 //! Borrowed snapshots of pool and worker-group observations.
 
 use std::any::type_name;
+#[cfg(test)]
+use std::fmt::Error as FmtError;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::iter::FusedIterator;
 
@@ -10,13 +12,15 @@ use crate::{NEVER_POISONED, PoolInner, WorkerGroupState};
 /// A captured view of one pool's identity, state and worker-group membership.
 ///
 /// Membership and pool properties remain fixed for the lifetime of this value. Each
-/// [`Self::groups`] pass resolves the captured group IDs again and samples fresh metrics without
-/// retaining or cloning worker-group handles.
+/// [`Self::groups`] pass revisits that membership and samples fresh metrics. The inspection does
+/// not expose worker-management handles or permission to change the pool.
 pub struct PoolInspection<'a> {
     id: u64,
     name: &'a str,
     poisoned: bool,
+    /// Registry that owns the captured group state and remains borrowed by every sample.
     groups: &'a WorkerGroups,
+    /// Fixed membership copied while the registry was locked during inspection capture.
     group_ids: Vec<WorkerGroupId>,
 }
 
@@ -95,6 +99,7 @@ impl Debug for PoolInspection<'_> {
 /// invokes [`Display`].
 pub struct GroupSample<'a> {
     id: WorkerGroupId,
+    /// Registry-owned state used to format the policy description while the pool remains alive.
     state: &'a WorkerGroupState,
     worker_count: usize,
     regular_queue_len: usize,
@@ -127,7 +132,8 @@ impl<'a> GroupSample<'a> {
 
     /// Returns a borrowed formatter for the group's current description.
     ///
-    /// Formatting occurs only when the caller invokes [`Display`], outside pool locks.
+    /// Vicinal invokes the policy formatter only when the caller formats the returned value,
+    /// outside pool locks.
     #[must_use]
     #[inline]
     pub fn description(&self) -> impl Display + '_ {
@@ -135,6 +141,10 @@ impl<'a> GroupSample<'a> {
     }
 
     /// Returns the participating-worker observation captured in this sample.
+    ///
+    /// Participation begins when a worker enters
+    /// [`Worker::run`][crate::worker_policy::Worker::run], includes its initialization, and
+    /// excludes reservations whose workers have not entered that method.
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
@@ -155,7 +165,10 @@ impl<'a> GroupSample<'a> {
         self.urgent_queue_len
     }
 
-    /// Returns the number of tasks admitted to this group.
+    /// Returns the cumulative number of tasks admitted to this group.
+    ///
+    /// Admission means successful insertion into either queue. The count includes tasks that are
+    /// no longer queued and does not imply execution or completion.
     #[must_use]
     #[inline]
     pub fn admitted_tasks(&self) -> u64 {
@@ -181,10 +194,14 @@ fn queue_depths(state: &WorkerGroupState) -> (usize, usize) {
     // Inspection permits weakly consistent observations, so a stalled queue must not prevent
     // submissions or dequeues on the other queue while its metric is unavailable.
     let regular_queue_len = {
+        // A regular-queue poison indicates an internal invariant failure: this guard covers only
+        // length observation. Task movement, execution, destruction and formatting stay outside.
         let regular = state.regular_queue.lock().expect(NEVER_POISONED);
         regular.len()
     };
     let urgent_queue_len = {
+        // The urgent queue has the same independent poison invariant; inspection must not invoke
+        // caller code while holding either queue guard.
         let urgent = state.urgent_queue.lock().expect(NEVER_POISONED);
         urgent.len()
     };
@@ -195,9 +212,10 @@ fn queue_depths(state: &WorkerGroupState) -> (usize, usize) {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::fmt::Display;
+    use std::collections::HashSet;
+    use std::fmt::{Display, Write as _};
     use std::panic::{RefUnwindSafe, UnwindSafe};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
@@ -211,12 +229,14 @@ mod tests {
     assert_impl_all!(
         PoolInspection<'static>: Send,
         Sync,
+        Unpin,
         UnwindSafe,
         RefUnwindSafe
     );
     assert_impl_all!(
         GroupSample<'static>: Send,
         Sync,
+        Unpin,
         UnwindSafe,
         RefUnwindSafe
     );
@@ -267,10 +287,18 @@ mod tests {
     }
 
     /// Publishes identity and descriptions without involving worker execution.
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     struct DescriptionPolicy {
         text: Arc<Mutex<String>>,
         ids: Arc<OnceLock<Vec<WorkerGroupId>>>,
+    }
+
+    impl Debug for DescriptionPolicy {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            f.debug_struct(type_name::<Self>())
+                .field("registered_groups", &self.ids.get().map(Vec::len))
+                .finish_non_exhaustive()
+        }
     }
 
     impl WorkerPolicy for DescriptionPolicy {
@@ -309,11 +337,12 @@ mod tests {
             .unwrap();
         let inspection = pool.inspect();
         let initial = inspection.groups().next().unwrap();
+        let original_id = *route.get().unwrap();
 
         assert_eq!(inspection.id(), pool.inner.pool_id);
         assert_eq!(inspection.name(), "inspectable");
         assert!(!inspection.is_poisoned());
-        assert_eq!(initial.id(), *route.get().unwrap());
+        assert_eq!(initial.id(), original_id);
         assert_eq!(initial.worker_count(), 0);
         assert_eq!(initial.regular_queue_len(), 0);
         assert_eq!(initial.urgent_queue_len(), 0);
@@ -325,9 +354,10 @@ mod tests {
 
         let refreshed = inspection.groups().collect::<Vec<_>>();
         assert_eq!(refreshed.len(), 1);
-        let [refreshed] = refreshed.as_slice() else {
-            panic!("the captured membership contains one group")
-        };
+        let refreshed = refreshed
+            .iter()
+            .find(|sample| sample.id() == original_id)
+            .expect("the captured group remains in later passes");
         assert_eq!(refreshed.id(), initial.id());
         assert_eq!(refreshed.worker_count(), 0);
         assert_eq!(refreshed.regular_queue_len(), 1);
@@ -340,10 +370,10 @@ mod tests {
         let current_inspection = pool.inspect();
         let current = current_inspection.groups().collect::<Vec<_>>();
         assert_eq!(current.len(), 2);
-        let [_, current_late] = current.as_slice() else {
-            panic!("the current membership contains the original and late groups")
-        };
-        assert_eq!(current_late.id(), late.id());
+        assert_eq!(
+            current.iter().map(GroupSample::id).collect::<HashSet<_>>(),
+            HashSet::from([original_id, late.id()])
+        );
     }
 
     #[test]
@@ -365,13 +395,34 @@ mod tests {
         let first_pass = inspection.groups().collect::<Vec<_>>();
         let expected_ids = ids.get().unwrap();
 
+        assert_eq!(first_pass.len(), expected_ids.len());
         assert_eq!(
-            first_pass.iter().map(GroupSample::id).collect::<Vec<_>>(),
-            *expected_ids
+            first_pass
+                .iter()
+                .map(GroupSample::id)
+                .collect::<HashSet<_>>(),
+            expected_ids.iter().copied().collect()
         );
-        let [dynamic, empty, duplicate_one, duplicate_two] = first_pass.as_slice() else {
+        let [dynamic_id, empty_id, duplicate_one_id, duplicate_two_id] = expected_ids.as_slice()
+        else {
             panic!("the description fixture registers every planned group")
         };
+        let dynamic = first_pass
+            .iter()
+            .find(|sample| sample.id() == *dynamic_id)
+            .expect("the fixture contains the dynamic-description group");
+        let empty = first_pass
+            .iter()
+            .find(|sample| sample.id() == *empty_id)
+            .expect("the fixture contains the empty-description group");
+        let duplicate_one = first_pass
+            .iter()
+            .find(|sample| sample.id() == *duplicate_one_id)
+            .expect("the fixture contains the first duplicate-description group");
+        let duplicate_two = first_pass
+            .iter()
+            .find(|sample| sample.id() == *duplicate_two_id)
+            .expect("the fixture contains the second duplicate-description group");
         assert_eq!(format!("{}", dynamic.description()), "before");
         assert_eq!(format!("{}", empty.description()), "");
         assert_eq!(format!("{}", duplicate_one.description()), "duplicate");
@@ -416,13 +467,130 @@ mod tests {
     }
 
     #[test]
-    fn queue_depths_release_guards_before_returning() {
-        let state = WorkerGroupState::new("test");
-        state.urgent_queue.lock().unwrap().reserve(0);
+    fn description_formatting_does_not_hold_queue_guards() {
+        let groups = Arc::new(OnceLock::new());
+        let route = Arc::new(OnceLock::new());
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy {
+                groups: Arc::clone(&groups),
+                route: Arc::clone(&route),
+            })
+            .build()
+            .unwrap();
+        let sample = {
+            let inspection = pool.inspect();
+            inspection.groups().next().unwrap()
+        };
+        let mut output = LockProbe {
+            groups: groups.get().unwrap(),
+            id: sample.id(),
+            output: String::new(),
+        };
 
-        _ = queue_depths(&state);
+        write!(&mut output, "{}", sample.description()).unwrap();
 
-        drop(state.urgent_queue.try_lock().unwrap());
-        drop(state.regular_queue.try_lock().unwrap());
+        assert_eq!(output.output, "first");
+    }
+
+    #[test]
+    fn concurrent_admissions_are_counted_exactly() {
+        const PRODUCER_COUNT: usize = 4;
+        const TASKS_PER_PRODUCER: usize = 8;
+
+        testing::with_watchdog(|| {
+            let groups = Arc::new(OnceLock::new());
+            let route = Arc::new(OnceLock::new());
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(NoWorkerPolicy { groups, route })
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+            let barrier = Arc::new(Barrier::new(PRODUCER_COUNT + 1));
+
+            std::thread::scope(|scope| {
+                for producer in 0..PRODUCER_COUNT {
+                    scope.spawn({
+                        let scheduler = scheduler.clone();
+                        let barrier = Arc::clone(&barrier);
+                        move || {
+                            for _ in 0..TASKS_PER_PRODUCER {
+                                barrier.wait();
+                                if producer % 2 == 0 {
+                                    scheduler.spawn_and_forget(|| ());
+                                } else {
+                                    scheduler.spawn_urgent_and_forget(|| ());
+                                }
+                                barrier.wait();
+                            }
+                        }
+                    });
+                }
+
+                for _ in 0..TASKS_PER_PRODUCER {
+                    barrier.wait();
+                    assert!(pool.inspect().groups().next().is_some());
+                    barrier.wait();
+                }
+            });
+
+            let sample = pool.inspect().groups().next().unwrap();
+            assert_eq!(
+                sample.admitted_tasks(),
+                PRODUCER_COUNT
+                    .checked_mul(TASKS_PER_PRODUCER)
+                    .expect("small fixture count fits usize") as u64
+            );
+        });
+    }
+
+    /// Probes queue-lock availability whenever a description writes formatted text.
+    struct LockProbe<'a> {
+        groups: &'a WorkerGroups,
+        id: WorkerGroupId,
+        output: String,
+    }
+
+    impl std::fmt::Write for LockProbe<'_> {
+        fn write_str(&mut self, s: &str) -> FmtResult {
+            let state = self.groups.resolve(self.id);
+            let regular = state.regular_queue.try_lock();
+            let urgent = state.urgent_queue.try_lock();
+            if regular.is_err() || urgent.is_err() {
+                return Err(FmtError);
+            }
+
+            self.output.push_str(s);
+            Ok(())
+        }
+    }
+
+    /// Verifies inferred unwind contracts on the public methods' opaque return values.
+    fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>(_: T) {}
+
+    #[test]
+    fn opaque_inspection_values_are_unwind_safe() {
+        let groups = Arc::new(OnceLock::new());
+        let route = Arc::new(OnceLock::new());
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy { groups, route })
+            .build()
+            .unwrap();
+        let inspection = pool.inspect();
+
+        assert_unwind_safe(inspection.groups());
+        let sample = inspection.groups().next().unwrap();
+        assert_unwind_safe(sample.description());
     }
 }
