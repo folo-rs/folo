@@ -554,7 +554,8 @@ Describe 'Public API GitHub collection' {
     It 'flattens paginated comment arrays without inventing another page boundary' {
         Mock gh -ModuleName PublicApiComment {
             $global:LASTEXITCODE = 0
-            return '[[{"id":1}],[{"id":2},{"id":3}]]'
+            return "[HTTP/2.0 200 OK`nX-Page: 1`n`n[{`"id`":1}]`n" +
+                ",HTTP/2.0 200 OK`nX-Page: 2`n`n[{`"id`":2},{`"id`":3}]]"
         }
 
         $comments = InModuleScope PublicApiComment {
@@ -567,13 +568,11 @@ Describe 'Public API GitHub collection' {
     It 'extracts an artifact array from each slurped object page' {
         Mock gh -ModuleName PublicApiComment {
             $global:LASTEXITCODE = 0
-            return @'
-[
-  {"artifacts":[{"id":1,"name":"first"}]},
-  {"artifacts":[]},
-  {"artifacts":[{"id":2,"name":"second"}]}
-]
-'@
+            return "[HTTP/2.0 200 OK`nX-Page: 1`n`n" +
+                "{`"artifacts`":[{`"id`":1,`"name`":`"first`"}]}`n" +
+                ",HTTP/2.0 200 OK`nX-Page: 2`n`n{`"artifacts`":[]}`n" +
+                ",HTTP/2.0 200 OK`nX-Page: 3`n`n" +
+                "{`"artifacts`":[{`"id`":2,`"name`":`"second`"}]}]"
         }
 
         $artifacts = InModuleScope PublicApiComment {

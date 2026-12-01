@@ -34,16 +34,12 @@ $json = Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDel
             $text = $output -join "`n"
             $failure = [InvalidOperationException]::new(
                 "GitHub job read failed (exit $exitCode): $text")
-            $retryAfter = Get-RetryAfterDelay -Text $text
-            if ($null -ne $retryAfter) {
-                $failure.Data['RetryAfterSeconds'] = $retryAfter
-            }
+            Add-RetryAfterRequirement -Exception $failure -Text $text
             throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
-$parts = ([string]$json) -split '\r?\n\r?\n', 2
-if ($parts.Count -eq 2) { $json = $parts[1] }
+$json = (Split-GitHubHttpText -Text $json).Body
 $json | Set-Content -LiteralPath $OutputPath -Encoding utf8
 $pages = $json | ConvertFrom-Json
 # Reusable callers prepend their job names, including Standard nested under Deep validation.

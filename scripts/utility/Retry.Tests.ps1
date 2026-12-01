@@ -115,6 +115,20 @@ Describe 'Invoke-WithRetry' {
         $script:calls | Should -Be 1
         Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
     }
+
+    It 'does not replay an unavailable retry minimum' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 3 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterRequired'] = $true
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 1
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
 }
 
 Describe 'Test-TransientFailure' {
@@ -168,6 +182,30 @@ Describe 'Test-TransientException' {
             $response = Split-GitHubHttpText -Text "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"
             $response.Headers | Should -Match 'HTTP/2.0 200 OK'
             $response.Body | Should -BeExactly '{"ok":true}'
+        }
+
+        It 'strips every header block while preserving slurp delimiters' {
+            $text = "[HTTP/2.0 200 OK`nX-Page: 1`n`n[{`"id`":1}]`n" +
+                ",HTTP/2.0 200 OK`nX-Page: 2`n`n[{`"id`":2}]]"
+            (Split-GitHubHttpText -Text $text).Body |
+                Should -BeExactly "[[{`"id`":1}]`n,[{`"id`":2}]]"
+        }
+
+        It 'marks HTTP dates and unknown secondary limits as unreplayable' {
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 429 Too Many Requests`nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 429 Too Many Requests`nRetry-After: 999999999999999999999999"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+            $failure = [InvalidOperationException]::new('HTTP 403')
+            Set-GitHubRetryMetadata -Exception $failure `
+                -Text "HTTP/2.0 403 Forbidden`n`nsecondary rate limit"
+            $failure.Data['RetryAfterSeconds'] | Should -Be 60
         }
     }
 

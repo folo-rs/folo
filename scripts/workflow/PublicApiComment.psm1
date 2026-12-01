@@ -401,10 +401,7 @@ function Invoke-PublicApiGitHubJson {
             $text = $output -join "`n"
             $failure = [InvalidOperationException]::new(
                 "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $text")
-            $retryAfter = Get-RetryAfterDelay -Text $text
-            if ($null -ne $retryAfter) {
-                $failure.Data['RetryAfterSeconds'] = $retryAfter
-            }
+            Add-RetryAfterRequirement -Exception $failure -Text $text
             throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
@@ -416,10 +413,10 @@ function Invoke-PublicApiGitHubJson {
     } else {
         & $invoke
     }
-    $responseBody = [string]$text
-    if ($Method -ceq 'GET') {
-        $parts = $responseBody -split '\r?\n\r?\n', 2
-        if ($parts.Count -eq 2) { $responseBody = $parts[1] }
+    $responseBody = if ($Method -ceq 'GET') {
+        (Split-GitHubHttpText -Text $text).Body
+    } else {
+        [string]$text
     }
     if ([string]::IsNullOrWhiteSpace($responseBody)) { return $null }
     $decoded = ConvertFrom-Json -InputObject $responseBody -AsHashtable -NoEnumerate
@@ -463,10 +460,7 @@ function Get-PublicApiGitHubCollection {
             $text = $output -join "`n"
             $failure = [InvalidOperationException]::new(
                 "GitHub collection read failed (exit $exitCode): $text")
-            $retryAfter = Get-RetryAfterDelay -Text $text
-            if ($null -ne $retryAfter) {
-                $failure.Data['RetryAfterSeconds'] = $retryAfter
-            }
+            Add-RetryAfterRequirement -Exception $failure -Text $text
             throw $failure
         }
         return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
@@ -477,9 +471,7 @@ function Get-PublicApiGitHubCollection {
         -Action $invoke
     # -NoEnumerate preserves gh's outer --slurp array. Wrapping the result in @() here would
     # add another array layer and make an object page look like an array page.
-    $body = [string]$text
-    $parts = $body -split '\r?\n\r?\n', 2
-    if ($parts.Count -eq 2) { $body = $parts[1] }
+    $body = (Split-GitHubHttpText -Text $text).Body
     $pages = $body | ConvertFrom-Json -AsHashtable -NoEnumerate
     return @(
         foreach ($page in $pages) {
@@ -632,10 +624,7 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
             $failure = [InvalidOperationException]::new(
                 "GitHub artifact download failed (exit $($process.ExitCode)): " +
                     "$headerText $errorText")
-            $retryAfter = Get-RetryAfterDelay -Text $headerText
-            if ($null -ne $retryAfter) {
-                $failure.Data['RetryAfterSeconds'] = $retryAfter
-            }
+            Add-RetryAfterRequirement -Exception $failure -Text $headerText
             throw $failure
         }
         $completed = $true

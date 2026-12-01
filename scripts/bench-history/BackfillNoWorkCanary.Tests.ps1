@@ -33,7 +33,11 @@ Describe 'No-work backfill caller verification' {
         }
         $evidence = $script:Evidence
         Mock gh -MockWith ({
-            ConvertTo-Json -InputObject $evidence.pages -Depth 6
+            $header = "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n"
+            $pages = @($evidence.pages | ForEach-Object {
+                    $header + (ConvertTo-Json -InputObject $_ -Depth 6)
+                })
+            '[' + ($pages -join "`r`n,") + ']'
             $global:LASTEXITCODE = 0
         }.GetNewClosure())
     }

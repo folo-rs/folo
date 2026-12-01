@@ -45,8 +45,21 @@ function Invoke-WithRetry {
         } catch {
             $retryable = if ($RetryOn) { [bool] (& $RetryOn $_) } else { $true }
             $attemptDelay = $delay
+            $retryAfterRequired = $_.Exception.Data.Contains('RetryAfterRequired') -and
+                $_.Exception.Data['RetryAfterRequired']
             $retryAfter = $_.Exception.Data['RetryAfterSeconds']
-            if ($null -ne $retryAfter) {
+            if ($retryAfterRequired) {
+                if ($null -eq $retryAfter) {
+                    $retryable = $false
+                }
+                else {
+                    $attemptDelay = [int] [Math]::Max($attemptDelay, [int]$retryAfter)
+                    if ($MaxDelaySeconds -gt 0 -and $attemptDelay -gt $MaxDelaySeconds) {
+                        $retryable = $false
+                    }
+                }
+            }
+            elseif ($null -ne $retryAfter) {
                 $attemptDelay = [int] [Math]::Max($attemptDelay, [int]$retryAfter)
                 if ($MaxDelaySeconds -gt 0 -and $attemptDelay -gt $MaxDelaySeconds) {
                     $retryable = $false
@@ -146,6 +159,43 @@ function Split-GitHubHttpText {
         [Parameter(Mandatory)][AllowEmptyString()][string] $Text
     )
 
+    $firstStart = $Text.IndexOf('[HTTP/', [StringComparison]::Ordinal)
+    if ($firstStart -eq 0) {
+        $body = [Text.StringBuilder]::new()
+        [void]$body.Append('[')
+        $headerStart = 1
+        $headers = ''
+        while ($true) {
+            $headerEnd = $Text.IndexOf("`r`n`r`n", $headerStart, [StringComparison]::Ordinal)
+            $separatorLength = 4
+            if ($headerEnd -lt 0) {
+                $headerEnd = $Text.IndexOf("`n`n", $headerStart, [StringComparison]::Ordinal)
+                $separatorLength = 2
+            }
+            if ($headerEnd -lt 0) {
+                throw 'GitHub paginated HTTP output omitted a header/body boundary.'
+            }
+            if ([string]::IsNullOrEmpty($headers)) {
+                $headers = $Text.Substring($headerStart, $headerEnd - $headerStart)
+            }
+            $bodyStart = $headerEnd + $separatorLength
+            $nextCrLf = $Text.IndexOf("`r`n,HTTP/", $bodyStart, [StringComparison]::Ordinal)
+            $nextLf = $Text.IndexOf("`n,HTTP/", $bodyStart, [StringComparison]::Ordinal)
+            $next = if ($nextCrLf -ge 0) { $nextCrLf } elseif ($nextLf -ge 0) { $nextLf } else { -1 }
+            if ($next -lt 0) {
+                [void]$body.Append($Text.Substring($bodyStart))
+                break
+            }
+            $delimiterLength = if ($nextCrLf -eq $next) { 3 } else { 2 }
+            [void]$body.Append($Text.Substring($bodyStart, $next - $bodyStart + $delimiterLength))
+            $headerStart = $next + $delimiterLength
+        }
+        return [pscustomobject]@{
+            Headers = $headers
+            Body = $body.ToString()
+        }
+    }
+
     $parts = $Text -split '\r?\n\r?\n', 2
     if ($parts.Count -ne 2) {
         return [pscustomobject]@{
@@ -159,7 +209,35 @@ function Split-GitHubHttpText {
     }
 }
 
+function Add-RetryAfterRequirement {
+    # Records either a concrete bounded wait or an unrepresentable required minimum.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][Exception] $Exception,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Text
+    )
+
+    $header = [regex]::Match($Text, '(?im)^retry-after:\s*(?<value>[^\r\n]+)\s*$')
+    if ($header.Success) {
+        $Exception.Data['RetryAfterRequired'] = $true
+        $seconds = 0
+        $value = $header.Groups['value'].Value.Trim()
+        if ([uint64]::TryParse($value, [ref]$seconds) -and $seconds -le [int]::MaxValue) {
+            $Exception.Data['RetryAfterSeconds'] = [int]$seconds
+        }
+        return
+    }
+
+    if ($Text -match '(?im)^HTTP/\S+\s+429\b' -or
+        ($Text -match '(?im)^HTTP/\S+\s+403\b' -and
+            $Text -match '(?i)secondary rate limit|temporarily blocked from content creation')) {
+        $Exception.Data['RetryAfterRequired'] = $true
+        $Exception.Data['RetryAfterSeconds'] = 60
+    }
+}
+
 Export-ModuleMember -Function `
+    Add-RetryAfterRequirement, `
     Get-RetryAfterDelay, `
     Invoke-WithRetry, `
     Split-GitHubHttpText, `
