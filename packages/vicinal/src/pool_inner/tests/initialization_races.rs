@@ -17,6 +17,9 @@ use crate::{BuiltInWorkerPolicy, Pool, init_task};
 /// Initializer failure cannot lose a sibling's handle while startup still owns registration.
 #[test]
 fn initialization_failure_during_sibling_startup_joins_every_worker() {
+    /// Identifies the original worker-initializer failure across either race outcome.
+    struct InitializationFailure;
+
     // A sibling remains to be registered when the first initializer fails.
     const WORKERS: u32 = 2;
 
@@ -40,7 +43,7 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
                                 let failed = failed.clone();
                                 move || failed.send(()).unwrap()
                             })));
-                            panic!("injected initialization failure");
+                            panic_any(InitializationFailure);
                         }
                     }
                 })
@@ -82,8 +85,15 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
 
             // Either startup observes the failure or reaches readiness just before publication.
             // Pool destruction contains infrastructure failures in both legal race outcomes.
-            _ = submission;
             drop(pool);
+            match submission {
+                Err(payload) => assert!(payload.is::<InitializationFailure>()),
+                Ok(()) => {
+                    let payload =
+                        catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| {}))).unwrap_err();
+                    assert!(payload.is::<InitializationFailure>());
+                }
+            }
             let initialized = initialized.load(Ordering::Relaxed);
             assert!((1..=WORKERS as usize).contains(&initialized));
             assert_eq!(inner.runtime.active_workers(), 0);

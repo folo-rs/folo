@@ -159,6 +159,10 @@ impl PoolInner {
                 task.take()
                     .expect("the queue branch is the only consumer of this prepared task"),
             );
+            // Keep the queue locked until the observation is published so a worker cannot
+            // finish an admitted task before introspection can record the admission.
+            #[cfg(any(test, feature = "introspection"))]
+            state.record_task_admitted();
             ControlFlow::Continue(())
         }));
 
@@ -173,8 +177,6 @@ impl PoolInner {
 
         let diagnostic = match admitted {
             ControlFlow::Continue(()) => {
-                #[cfg(any(test, feature = "introspection"))]
-                state.record_task_admitted();
                 state.wake_event.notify(1.additional());
                 catch_unwind(AssertUnwindSafe(|| {
                     trace!(
