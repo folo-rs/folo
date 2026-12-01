@@ -17,12 +17,12 @@ Import-Module (Join-Path $PSScriptRoot '..' 'utility' 'Retry.psm1') -Force
 # Archive names/layout follow the upstream manual installation instructions:
 # https://github.com/cargo-bins/cargo-binstall/blob/v1.29.0/README.md#manually.
 # Digest source: https://api.github.com/repos/cargo-bins/cargo-binstall/releases/tags/v1.29.0.
-# Linux uses the static musl build to avoid depending on the host's glibc version.
+# Linux development hosts use glibc, so select the native GNU archives.
 $script:BinstallBuilds = @{
     'windows-X64'   = @{ Target = 'x86_64-pc-windows-msvc'; Format = 'zip'; Sha256 = '31ac80fa69a258bf7b763693af63273f2b5beb8b836427649f75b5d4a6b30a95' }
     'windows-Arm64' = @{ Target = 'aarch64-pc-windows-msvc'; Format = 'zip'; Sha256 = '0640cb34f07c066a4cd7583135012e97a3f62051062e226f5d3b619afb93f52c' }
-    'linux-X64'     = @{ Target = 'x86_64-unknown-linux-musl'; Format = 'tgz'; Sha256 = 'c8e8f2b51819b8b58603d38419898a610b9e571182a3344afe5e728004c62609' }
-    'linux-Arm64'   = @{ Target = 'aarch64-unknown-linux-musl'; Format = 'tgz'; Sha256 = '0c68315ba8b896fdcade22d1b570466a5c0f042bf16f7ca7f45a1cec6b47157f' }
+    'linux-X64'     = @{ Target = 'x86_64-unknown-linux-gnu'; Format = 'tgz'; Sha256 = 'fdda1db5b611ff427c5ce072334ed07f6c804a6cef6eeb0e674c2bd97c69b18a' }
+    'linux-Arm64'   = @{ Target = 'aarch64-unknown-linux-gnu'; Format = 'tgz'; Sha256 = '3ddd9a4358e57f29c87ff212f42d045c5b26aa3a36b446ec413490e89e4693ae' }
     'mac-X64'       = @{ Target = 'x86_64-apple-darwin'; Format = 'zip'; Sha256 = '8d48cf01932b414ca827e00c37b0aabcd583e3bed2d8aa0d0e860003dade4ea6' }
     'mac-Arm64'     = @{ Target = 'aarch64-apple-darwin'; Format = 'zip'; Sha256 = 'f33afe9a60170a0c8771a72c1d007ec7893ac16fccf938ed876d2b132f6dbd2a' }
 }
