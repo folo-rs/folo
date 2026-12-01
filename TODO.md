@@ -46,9 +46,9 @@ If the [Clippy recipe](justfiles/just_quality.just) passes `-W raw-borrows-via-r
 move it to `[workspace.lints.rust]` in [Cargo.toml](Cargo.toml) once the MSRV reaches 1.99
 and all pinned compilers that read the manifest recognize the lint.
 
-Once the MSRV reaches 1.100 and all pinned Cargo versions accept `[workspace.lints.cargo]`
-without warnings, configure `manual_readme`, `non_kebab_case_bins` and `non_kebab_case_features`
-there. Remove any separate manifest copy used to enable them only for stable validation.
+At MSRV 1.100, once every Cargo version that reads the workspace manifest supports
+`[workspace.lints.cargo]` without warnings, enable `cargo::manual_readme`,
+`cargo::non_kebab_case_bins` and `cargo::non_kebab_case_features` there.
 
 ## Isolate remaining workflow concurrency groups by pull request
 

@@ -151,14 +151,6 @@ distinction between local and combined CI benchmark smoke passes.
 many-seed Miri and careful checking on the current platform. These recipes are
 independent: deep validation does not implicitly rerun the shallow suite.
 
-### Cargo manifest lints
-
-The `clippy` recipe also checks the manifest naming policies enforced by the pinned stable
-Cargo. It generates an isolated manifest-only workspace and adds the selected
-`[workspace.lints.cargo]` settings there. The original manifests remain readable by the
-MSRV Cargo and pinned nightlies, which do not support that table, while every local and
-CI Clippy path still exercises Cargo's own lint implementation.
-
 The **Standard validation** workflow performs shallow PR/push checks.
 **Merge queue validation** runs full-workspace dev Clippy, formatting and version readiness.
 **Deep validation** reuses the complete standard suite and runs the full deep suite on merged

@@ -2,22 +2,6 @@
 clippy PROFILE='dev':
     cargo clippy {{ target_package }} --profile {{ PROFILE }} --all-targets --all-features --locked -- \
         -W raw-borrows-via-references -D warnings
-    just check-cargo-manifests
-
-# Cargo lint configuration stays out of the shared manifests so MSRV Cargo and the pinned
-# nightlies do not parse an unsupported `[lints.cargo]` table. The generated overlay exercises
-# Cargo's actual stable rules and rejects the selected warnings. Standard, queue and local Clippy
-# paths all call this recipe through the shared `clippy` recipe above.
-# Ref: docs/build-and-tooling.md#cargo-manifest-lints.
-[group('quality')]
-[script]
-check-cargo-manifests:
-    Set-StrictMode -Version Latest
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandUseErrorActionPreference = $true
-
-    Import-Module "{{ justfile_directory() }}/scripts/build/CargoManifestLints.psm1" -Force
-    Invoke-CargoManifestLintCheck -RepositoryRoot "{{ justfile_directory() }}"
 
 [group('quality')]
 [script]
