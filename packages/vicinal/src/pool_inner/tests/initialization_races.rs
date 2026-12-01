@@ -80,15 +80,10 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
             let worker_count = inner.runtime.active_workers();
             assert_eq!(worker_count, 0);
 
-            if submission.is_err() {
-                // The startup call consumed and propagated the original infrastructure
-                // failure, leaving clean pool destruction to perform terminal cleanup.
-                drop(pool);
-            } else {
-                // Startup reached readiness before failure publication, so the original
-                // retained failure is propagated by pool destruction instead.
-                assert_panics(|| drop(pool));
-            }
+            // Either startup observes the failure or reaches readiness just before publication.
+            // Pool destruction contains infrastructure failures in both legal race outcomes.
+            _ = submission;
+            drop(pool);
             let initialized = initialized.load(Ordering::Relaxed);
             assert!((1..=WORKERS as usize).contains(&initialized));
             assert_eq!(inner.runtime.active_workers(), 0);
