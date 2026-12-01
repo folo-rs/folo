@@ -196,7 +196,10 @@ fn assert_concurrent_startup(kind: PolicyKind) {
 
         block_on(scheduler.spawn(|| {})).unwrap();
         let inspection = pool.inspect();
-        let group = inspection.groups().next().unwrap();
+        let groups = inspection.groups().collect::<Vec<_>>();
+        let [group] = groups.as_slice() else {
+            panic!("follow-up submission retains one worker group")
+        };
         assert_eq!(group.worker_count(), WORKERS as usize);
     });
 }
