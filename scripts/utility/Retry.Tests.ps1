@@ -203,7 +203,7 @@ Describe 'Test-TransientException' {
             $failure.Data['RetryAfterRequired'] | Should -BeTrue
             $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
             $failure = [InvalidOperationException]::new('HTTP 403')
-            Set-GitHubRetryMetadata -Exception $failure `
+            Add-RetryAfterRequirement -Exception $failure `
                 -Text "HTTP/2.0 403 Forbidden`n`nsecondary rate limit"
             $failure.Data['RetryAfterSeconds'] | Should -Be 60
         }
