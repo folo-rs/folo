@@ -65,7 +65,7 @@ fn assert_lazy_initialization(kind: PolicyKind) {
             .unwrap();
 
         let scheduler = pool.scheduler();
-        assert_eq!(pool.inner.runtime.active_workers(), 0);
+        assert_eq!(pool.inspect().groups().count(), 0);
         assert_eq!(
             observations.try_recv().unwrap_err(),
             mpsc::TryRecvError::Empty
@@ -140,7 +140,6 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
 
     with_watchdog(|| {
         let release = Arc::new(Barrier::new(WORKERS as usize + 1));
-        let executed = Arc::new(AtomicBool::new(false));
         let pool = Pool::builder()
             .hardware(hardware())
             .worker_policy(TestPolicy::new(WORKERS as usize))
@@ -154,18 +153,13 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
             .build()
             .unwrap();
 
-        let task = pool.scheduler().spawn({
-            let executed = Arc::clone(&executed);
-            move || {
-                assert!(INITIALIZED.get());
-                executed.store(true, Ordering::Release);
-            }
-        });
-        assert!(!executed.load(Ordering::Acquire));
+        let task = pool.scheduler().spawn(|| assert!(INITIALIZED.get()));
+        let sample = pool.inspect().groups().next().unwrap();
+        assert_eq!(sample.regular_queue_len(), 1);
+        assert_eq!(sample.admitted_tasks(), 1);
 
         release.wait();
         block_on(task).unwrap();
-        assert!(executed.load(Ordering::Acquire));
     });
 }
 

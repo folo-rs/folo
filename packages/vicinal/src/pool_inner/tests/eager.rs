@@ -93,20 +93,16 @@ fn assert_ready(kind: PolicyKind) {
         masks.sort();
         assert_eq!(masks, expected);
         assert_eq!(threads.len(), expected.len());
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, expected.len());
         let inspection = pool.inspect();
-        assert_eq!(inspection.groups().count(), group_count);
+        let samples = inspection.groups().collect::<Vec<_>>();
+        assert_eq!(samples.len(), group_count);
         assert_eq!(affinity(&hardware), BTreeSet::from([1]));
         assert!(!INITIALIZED.get());
-        for sample in inspection.groups() {
+        for sample in samples {
             assert_eq!(sample.worker_count(), WORKERS.get() as usize);
             assert_eq!(sample.admitted_tasks(), 0);
             assert_eq!(sample.regular_queue_len(), 0);
             assert_eq!(sample.urgent_queue_len(), 0);
-        }
-        for state in pool.inner.groups.initialized() {
-            assert!(state.task_pool.lock().unwrap().is_empty());
         }
 
         let scheduler = pool.scheduler();
@@ -119,8 +115,13 @@ fn assert_ready(kind: PolicyKind) {
             .unwrap();
             assert!(threads.contains(&worker));
         }
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, expected.len());
+        assert_eq!(
+            pool.inspect()
+                .groups()
+                .map(|sample| sample.worker_count())
+                .sum::<usize>(),
+            expected.len()
+        );
         drop(pool);
         assert_retained_scheduler(&scheduler);
     });
@@ -201,8 +202,9 @@ fn assert_expansion(kind: PolicyKind) {
                 }
                 PolicyKind::System => 1,
             };
-            let worker_count = pool.inner.runtime.active_workers();
-            assert_eq!(worker_count, expected_count);
+            let groups = pool.inspect().groups().collect::<Vec<_>>();
+            assert_eq!(groups.len(), expected_count);
+            assert!(groups.iter().all(|sample| sample.worker_count() == 1));
             assert_eq!(initialized.load(Ordering::Relaxed), expected_count);
         }
         assert_eq!(
@@ -248,14 +250,13 @@ fn eager_setters_replace_configuration_without_starting_workers() {
         assert_eq!(initialized.load(Ordering::Relaxed), 0);
         let pool = builder.build().unwrap();
         assert_eq!(initialized.load(Ordering::Relaxed), 1);
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, 1);
-        assert_eq!(pool.inner.groups.initialized().count(), 1);
-        pool.inner
-            .groups
-            .sole_group()
-            .wait_for_initialized_workers(nz!(1_usize));
-        assert_eq!(pool.inner.groups.sole_state().startup.get(), Some(&Ok(())));
+        let samples = pool.inspect().groups().collect::<Vec<_>>();
+        assert_eq!(samples.len(), 1);
+        let [sample] = samples.as_slice() else {
+            panic!("the eager selection creates one group")
+        };
+        assert_eq!(sample.worker_count(), 1);
+        assert_eq!(sample.admitted_tasks(), 0);
     });
 }
 
@@ -342,11 +343,12 @@ fn eager_unused_pool_without_initializer_joins_workers() {
             .unwrap();
         let inner = Arc::clone(&pool.inner);
         let scheduler = pool.scheduler();
-        let worker_count = inner.runtime.active_workers();
-        assert_eq!(worker_count, 2);
         let state = inner.groups.sole_state();
-        assert_eq!(pool.inspect().groups().next().unwrap().admitted_tasks(), 0);
-        assert!(state.task_pool.lock().unwrap().is_empty());
+        let sample = pool.inspect().groups().next().unwrap();
+        assert_eq!(sample.worker_count(), 2);
+        assert_eq!(sample.admitted_tasks(), 0);
+        assert_eq!(sample.regular_queue_len(), 0);
+        assert_eq!(sample.urgent_queue_len(), 0);
 
         drop(pool);
 
@@ -383,8 +385,9 @@ fn eager_initializers_overlap_across_groups() {
             .build()
             .unwrap();
         assert_eq!(initialized.load(Ordering::Relaxed), 2);
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, 2);
+        let samples = pool.inspect().groups().collect::<Vec<_>>();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|sample| sample.worker_count() == 1));
     });
 }
 

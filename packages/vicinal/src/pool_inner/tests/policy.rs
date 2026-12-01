@@ -17,22 +17,20 @@ use crate::worker_policy::{
 };
 use crate::{BuiltInWorkerPolicy, GroupId, Pool, Scheduler};
 
-/// Prepares one stable ID-only route for cached-group routing coverage.
+/// Prepares two workerless groups and publishes their identities for routing assertions.
 #[derive(Debug)]
-struct SingleGroupPolicy;
+struct SingleGroupPolicy {
+    groups: Arc<OnceLock<[WorkerGroupId; 2]>>,
+}
 
 impl WorkerPolicy for SingleGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let group = context.groups().add("");
-        let id = group.id();
-
-        let affinity = context.hardware().processors();
-        let worker = group.add_worker();
-        _ = spawn(move || {
-            affinity.pin_current_thread_to();
-            worker.run();
-        });
-        Ok(BoundSingleGroupPolicy { group: id })
+        let first = context.groups().add("first").id();
+        let second = context.groups().add("second").id();
+        self.groups
+            .set([first, second])
+            .unwrap_or_else(|_| panic!("the fixture binds one pair of group IDs"));
+        Ok(BoundSingleGroupPolicy { group: second })
     }
 }
 
@@ -109,18 +107,39 @@ impl BoundPolicy for BoundReentrantStartupPolicy {
 
 #[test]
 fn custom_policy_routes_tasks_using_a_cached_group_id() {
-    with_watchdog(|| {
-        let pool = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(SingleGroupPolicy)
-            .build()
-            .unwrap();
+    let groups = Arc::new(OnceLock::new());
+    let pool = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(SingleGroupPolicy {
+            groups: Arc::clone(&groups),
+        })
+        .build()
+        .unwrap();
+    let [first_id, second_id] = *groups.get().unwrap();
 
-        assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
-    });
+    pool.scheduler().spawn_and_forget(|| {});
+
+    let samples = pool.inspect().groups().collect::<Vec<_>>();
+    assert_eq!(samples.len(), 2);
+    let first = samples
+        .iter()
+        .find(|sample| sample.id() == first_id)
+        .expect("the unselected group remains inspectable");
+    let second = samples
+        .iter()
+        .find(|sample| sample.id() == second_id)
+        .expect("the cached route remains inspectable");
+    assert_eq!(first.worker_count(), 0);
+    assert_eq!(first.admitted_tasks(), 0);
+    assert_eq!(first.regular_queue_len(), 0);
+    assert_eq!(first.urgent_queue_len(), 0);
+    assert_eq!(second.worker_count(), 0);
+    assert_eq!(second.admitted_tasks(), 1);
+    assert_eq!(second.regular_queue_len(), 1);
+    assert_eq!(second.urgent_queue_len(), 0);
 }
 
 #[test]
@@ -160,8 +179,12 @@ fn last_built_in_policy_setter_wins() {
             .unwrap();
 
         assert_eq!(block_on(pool.scheduler().spawn(|| 7)).unwrap(), 7);
-        assert_eq!(pool.inner.groups.len(), 1);
-        assert_eq!(pool.inner.runtime.active_workers(), 1);
+        let groups = pool.inspect().groups().collect::<Vec<_>>();
+        assert_eq!(groups.len(), 1);
+        let [group] = groups.as_slice() else {
+            panic!("the selected policy creates one group")
+        };
+        assert_eq!(group.worker_count(), 1);
     });
 }
 
@@ -230,7 +253,12 @@ fn assert_concurrent_additions(policy: BuiltInWorkerPolicy, processors: [u32; 2]
         start.wait();
         let pending = submitters.map(|submitter| submitter.join().unwrap());
 
-        assert_eq!(pool.inner.runtime.active_workers(), 1);
+        let groups = pool.inspect().groups().collect::<Vec<_>>();
+        assert_eq!(groups.len(), 1);
+        let [group] = groups.as_slice() else {
+            panic!("concurrent shared selection creates one group")
+        };
+        assert_eq!(group.worker_count(), 1);
         release.send(()).unwrap();
         assert_eq!(block_on(running).unwrap(), BTreeSet::from([0]));
 
