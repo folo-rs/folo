@@ -137,9 +137,10 @@ membership present at that moment. Groups added later appear only in later inspe
 Each `PoolInspection::groups()` pass resamples participating workers, regular and urgent queue
 depths, and the cumulative number of admitted tasks. Repeated passes over the same inspection keep
 the captured group identities while refreshing those numeric values. Every yielded
-`GroupSample` holds its numeric values fixed. Its description remains borrowed and formats on
-demand, so a policy can continue to render changing, empty or duplicate descriptions without
-turning text into an identity.
+`GroupSample` holds its numeric values fixed. These fields are observed independently and do not
+form an atomic snapshot; concurrent activity can make them represent different instants. Its
+description remains borrowed and formats on demand, so a policy can continue to render changing,
+empty or duplicate descriptions without turning text into an identity.
 
 Inspection does not claim or report a retained infrastructure failure, start workers, submit tasks
 or expose worker-management handles. Disabled production builds contain no admission counter or

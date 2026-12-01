@@ -26,9 +26,11 @@ Introspection captures the registry's group identities by copying every ID once 
 append-only registry lock. `PoolInspection` retains that vector, pool metadata and a shared
 registry borrow. It never snapshots `WorkerGroup` records or handles. Every `groups()` pass
 streams the captured IDs, resolves one state at a time and returns a `GroupSample` after copying its
-numeric observations. Queue locks are released before the sample can expose the policy-provided
-description to caller formatting code. Repeated passes revisit the same IDs but do not reuse metric
-values.
+numeric observations. The queue depths are sampled independently so inspection never holds one
+queue while waiting for the other. These observations are weakly consistent and may represent
+different instants under concurrent activity. Queue locks are released before the sample can
+expose the policy-provided description to caller formatting code. Repeated passes revisit the same
+IDs but do not reuse metric values.
 
 With `introspection` enabled, each group stores a relaxed cumulative admission counter. Successful
 queue insertion increments it after enqueueing; unsuccessful shutdown rejection does not. The

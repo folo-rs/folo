@@ -100,6 +100,7 @@ fn assert_ready(kind: PolicyKind) {
         assert_eq!(affinity(&hardware), BTreeSet::from([1]));
         assert!(!INITIALIZED.get());
         for sample in inspection.groups() {
+            assert_eq!(sample.worker_count(), WORKERS.get() as usize);
             assert_eq!(sample.admitted_tasks(), 0);
             assert_eq!(sample.regular_queue_len(), 0);
             assert_eq!(sample.urgent_queue_len(), 0);

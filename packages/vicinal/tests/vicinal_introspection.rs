@@ -57,21 +57,24 @@ fn public_inspection_reports_stable_membership_and_live_metrics() {
         })
         .build()
         .unwrap();
-    let inspection = pool.inspect();
 
-    assert_eq!(inspection.name(), "public-inspection");
-    assert!(!inspection.is_poisoned());
-    let group_id = inspection.groups().next().unwrap().id();
+    let captured = {
+        let inspection = pool.inspect();
+        assert_eq!(inspection.name(), "public-inspection");
+        assert!(!inspection.is_poisoned());
+        let group_id = inspection.groups().next().unwrap().id();
 
-    _ = groups.get().unwrap().add("late");
-    pool.scheduler().spawn_and_forget(|| {});
+        _ = groups.get().unwrap().add("late");
+        pool.scheduler().spawn_and_forget(|| {});
 
-    let captured = inspection.groups().collect::<Vec<_>>();
+        let captured = inspection.groups().collect::<Vec<_>>();
+        assert_eq!(captured.first().unwrap().id(), group_id);
+        captured
+    };
     assert_eq!(captured.len(), 1);
     let [captured] = captured.as_slice() else {
         panic!("the captured membership contains one group")
     };
-    assert_eq!(captured.id(), group_id);
     assert_eq!(format!("{}", captured.description()), "public");
     assert_eq!(captured.worker_count(), 0);
     assert_eq!(captured.regular_queue_len(), 1);

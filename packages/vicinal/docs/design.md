@@ -67,9 +67,11 @@ capture time. It is a snapshot of membership and pool properties, not a worker-m
 `PoolInspection::groups()` streams `GroupSample` values for the same captured group IDs on every
 pass. Each pass resolves groups individually and resamples the participating-worker count,
 regular queue depth, urgent queue depth and cumulative admitted-task count. A yielded sample
-retains those numeric values; later observations use a new pass. Group descriptions remain
-borrowed formatters evaluated on demand, outside queue synchronization, and can change, be empty
-or duplicate without affecting group identity.
+retains those numeric values; later observations use a new pass. The fields are observed
+independently and do not form an atomic snapshot, so concurrent activity can make one sample
+combine observations from different instants. Group descriptions remain borrowed formatters
+evaluated on demand, outside queue synchronization, and can change, be empty or duplicate without
+affecting group identity.
 
 Inspection cannot add workers, admit work, route tasks or change shutdown and failure ownership.
 `is_poisoned()` only observes the captured state: it neither takes the original infrastructure

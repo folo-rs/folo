@@ -59,14 +59,19 @@ impl<'a> PoolInspection<'a> {
     ///
     /// Groups added after [`Pool::inspect`][crate::Pool::inspect] are not included. Repeated
     /// passes cover the same captured group IDs, while each yielded sample contains current
-    /// numeric observations.
+    /// numeric observations. The samples borrow pool-owned state, so callers may retain them
+    /// after dropping this inspection while the pool remains alive.
+    ///
+    /// Metrics within one sample are observed independently. Concurrent activity may make the
+    /// values represent different instants rather than one atomic snapshot.
     pub fn groups(
         &self,
-    ) -> impl DoubleEndedIterator<Item = GroupSample<'_>> + ExactSizeIterator + FusedIterator + '_
+    ) -> impl DoubleEndedIterator<Item = GroupSample<'a>> + ExactSizeIterator + FusedIterator + '_
     {
+        let groups = self.groups;
         self.group_ids
             .iter()
-            .map(move |id| GroupSample::capture(self.groups, *id))
+            .map(move |id| GroupSample::capture(groups, *id))
     }
 }
 
@@ -84,9 +89,10 @@ impl Debug for PoolInspection<'_> {
 
 /// An immutable observation of one captured worker group.
 ///
-/// Numeric values remain fixed after creation. The policy owns the description and may change
-/// its rendered value independently; formatting it through [`Self::description`] reads that value
-/// when the caller invokes [`Display`].
+/// Numeric values remain fixed after creation, but the fields are sampled independently and do
+/// not form an atomic snapshot. The policy owns the description and may change its rendered value
+/// independently; formatting it through [`Self::description`] reads that value when the caller
+/// invokes [`Display`].
 pub struct GroupSample<'a> {
     id: WorkerGroupId,
     state: &'a WorkerGroupState,
@@ -128,21 +134,21 @@ impl<'a> GroupSample<'a> {
         &self.state.description
     }
 
-    /// Returns the number of workers participating when this sample was captured.
+    /// Returns the participating-worker observation captured in this sample.
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
         self.worker_count
     }
 
-    /// Returns the regular queue depth when this sample was captured.
+    /// Returns the regular queue-depth observation captured in this sample.
     #[must_use]
     #[inline]
     pub fn regular_queue_len(&self) -> usize {
         self.regular_queue_len
     }
 
-    /// Returns the urgent queue depth when this sample was captured.
+    /// Returns the urgent queue-depth observation captured in this sample.
     #[must_use]
     #[inline]
     pub fn urgent_queue_len(&self) -> usize {
@@ -170,15 +176,20 @@ impl Debug for GroupSample<'_> {
     }
 }
 
-/// Captures both queue lengths while preventing either queue from changing between its reads.
+/// Captures queue lengths independently so neither queue waits for both observations.
 fn queue_depths(state: &WorkerGroupState) -> (usize, usize) {
-    // Mirror the existing combined queue observation's lock order. Worker code holds at most
-    // one queue lock, so this pair produces a stable sample without invoking user code.
-    let urgent = state.urgent_queue.lock().expect(NEVER_POISONED);
-    let regular = state.regular_queue.lock().expect(NEVER_POISONED);
-    let depths = (regular.len(), urgent.len());
-    drop((urgent, regular));
-    depths
+    // Inspection permits weakly consistent observations, so a stalled queue must not prevent
+    // submissions or dequeues on the other queue while its metric is unavailable.
+    let regular_queue_len = {
+        let regular = state.regular_queue.lock().expect(NEVER_POISONED);
+        regular.len()
+    };
+    let urgent_queue_len = {
+        let urgent = state.urgent_queue.lock().expect(NEVER_POISONED);
+        urgent.len()
+    };
+
+    (regular_queue_len, urgent_queue_len)
 }
 
 #[cfg(test)]
