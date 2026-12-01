@@ -86,6 +86,9 @@ Describe 'Bicep installation reuse' {
                 $failure.Exception.Data['RetryAfterRequired'] | Should -BeTrue
                 $failure.Exception.Data['RetryAfterSeconds'] | Should -Be 60
                 Test-FoloBicepDownloadRetry -Failure $failure | Should -BeTrue
+                Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+                    $PassThru -and $SkipHttpErrorCheck
+                }
             }
         }
     }

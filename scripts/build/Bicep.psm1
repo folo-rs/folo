@@ -86,7 +86,7 @@ function Save-FoloBicepDownload {
         [Parameter(Mandatory)][string] $Path
     )
 
-    $response = Invoke-WebRequest -Uri $Uri -OutFile $Path -SkipHttpErrorCheck
+    $response = Invoke-WebRequest -Uri $Uri -OutFile $Path -SkipHttpErrorCheck -PassThru
     $status = [int]$response.StatusCode
     if ($status -ge 200 -and $status -lt 300) { return }
 

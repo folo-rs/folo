@@ -170,7 +170,7 @@ function Add-RetryAfterRequirement {
         [Parameter(Mandatory)][AllowEmptyString()][string] $Text
     )
 
-    $status = [regex]::Match($Text, '(?im)^HTTP/\S+\s+(?<value>\d{3})\b')
+    $status = [regex]::Match($Text, '(?im)^HTTP(?:/\S+)?\s+(?<value>\d{3})\b')
     if ($status.Success) {
         $Exception.Data['HttpStatusCode'] = [int]$status.Groups['value'].Value
     }
@@ -194,8 +194,8 @@ function Add-RetryAfterRequirement {
         return
     }
 
-    if ($Text -match '(?im)^HTTP/\S+\s+429\b' -or
-        ($Text -match '(?im)^HTTP/\S+\s+403\b' -and
+    if ($Text -match '(?im)^HTTP(?:/\S+)?\s+429\b' -or
+        ($Text -match '(?im)^HTTP(?:/\S+)?\s+403\b' -and
             $Text -match '(?i)secondary rate limit|temporarily blocked from content creation')) {
         $Exception.Data['RetryAfterRequired'] = $true
         $Exception.Data['RetryAfterSeconds'] = 60

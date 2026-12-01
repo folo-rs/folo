@@ -255,10 +255,10 @@ fn transient_process_diagnostics(diagnostics: &str) -> bool {
 fn process_http_status(text: &str) -> Option<u16> {
     const MARKER: &str = "the requested url returned error:";
     if let Some((_, suffix)) = text.split_once(MARKER) {
-        return suffix.split_whitespace().next()?.parse().ok();
+        return process_status_token(suffix.split_whitespace().next()?);
     }
     if let Some((_, suffix)) = text.split_once("http ") {
-        return suffix.split_whitespace().next()?.parse().ok();
+        return process_status_token(suffix.split_whitespace().next()?);
     }
     if let Some((_, suffix)) = text.split_once("http/") {
         let mut fields = suffix.split_whitespace();
@@ -267,10 +267,17 @@ fn process_http_status(text: &str) -> Option<u16> {
             .chars()
             .all(|character| character.is_ascii_digit() || character == '.')
         {
-            return fields.next()?.parse().ok();
+            return process_status_token(fields.next()?);
         }
     }
     None
+}
+
+fn process_status_token(value: &str) -> Option<u16> {
+    value
+        .trim_end_matches(|character: char| !character.is_ascii_digit())
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -359,6 +366,7 @@ mod tests {
     fn process_retries_preserve_permanent_command_failures() {
         for message in [
             "HTTP 503 Service Unavailable",
+            "HTTP 503: Service Unavailable",
             "The requested URL returned error: 503",
             "early EOF",
             "transfer closed with outstanding read data remaining",
@@ -370,6 +378,7 @@ mod tests {
         }
         for message in [
             "HTTP 401 Bad credentials",
+            "gh: failure (HTTP 404)",
             "The requested URL returned error: 429",
             "HTTP 404 Not Found",
             "The requested URL returned error: 404",

@@ -216,6 +216,14 @@ Describe 'Test-TransientException' {
             $failure.Data['RetryAfterRequired'] | Should -BeTrue
             $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
         }
+
+        It 'requires the bounded fallback for a versionless HTTP 429' {
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure -Text 'HTTP 429 Too Many Requests'
+            $failure.Data['HttpStatusCode'] | Should -Be 429
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -Be 60
+        }
     }
 
     It 'does not classify a permanent nested exception as transient' {

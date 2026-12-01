@@ -587,6 +587,12 @@ function Invoke-PublicApiBoundedGitHubDownloadOnce {
                 }
                 $detail += "`nRetry-After: $value"
             }
+            if ($opened.Response.Headers.Contains('X-RateLimit-Remaining')) {
+                $remaining = @(
+                    $opened.Response.Headers.GetValues('X-RateLimit-Remaining')
+                ) -join ', '
+                $detail += "`nX-RateLimit-Remaining: $remaining"
+            }
             $failure = [InvalidOperationException]::new(
                 "GitHub artifact download failed: $detail")
             $failure.Data['HttpStatusCode'] = $status

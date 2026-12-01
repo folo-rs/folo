@@ -864,6 +864,26 @@ Describe 'Public API artifact archive staging' {
         Test-Path -LiteralPath $output | Should -BeFalse
     }
 
+    It 'does not replay a short Retry-After when the primary quota is exhausted' {
+        $output = Join-Path $TestDrive 'primary-quota-output.bin'
+        InModuleScope PublicApiComment -Parameters @{ Output = $output } {
+            Mock Open-PublicApiGitHubResponse {
+                $response = [Net.Http.HttpResponseMessage]::new(429)
+                $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                $response.Headers.TryAddWithoutValidation(
+                    'X-RateLimit-Remaining', '0') | Out-Null
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            {
+                Invoke-PublicApiBoundedGitHubDownload `
+                    -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                    -Path $Output -MaximumBytes 100
+            } | Should -Throw
+            Should -Invoke Open-PublicApiGitHubResponse -Times 1 -Exactly
+        }
+        Test-Path -LiteralPath $output | Should -BeFalse
+    }
+
     It 'streams a bounded binary download successfully' {
         $output = Join-Path $TestDrive 'binary-output.bin'
         $bytes = [byte[]] @(0, 1, 2, 255)
