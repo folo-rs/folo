@@ -8,6 +8,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1') -Force
+
 $script:PublicApiCommentMarker = '<!-- folo-public-api-diff:v1 -->'
 # These are internal input budgets, not limits advertised by cargo-public-api. The total cap
 # permits several substantial package reports in one artifact while bounding downloaded JSON.
@@ -381,22 +383,31 @@ function Invoke-PublicApiGitHubJson {
     } else {
         $null
     }
-    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    try {
-        $PSNativeCommandUseErrorActionPreference = $false
-        $output = @(if ($null -ne $inputJson) {
-                $inputJson | & gh @arguments --input - 2>&1
-            } else {
-                & gh @arguments 2>&1
-            })
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+    $invoke = {
+        $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = @(if ($null -ne $inputJson) {
+                    $inputJson | & gh @arguments --input - 2>&1
+                } else {
+                    & gh @arguments 2>&1
+                })
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+        }
+        if ($exitCode -ne 0) {
+            throw "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $($output -join "`n")"
+        }
+        return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
-    if ($exitCode -ne 0) {
-        throw "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $($output -join "`n")"
+    $text = if ($Method -ceq 'GET') {
+        Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDelaySeconds 30 `
+            -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } `
+            -Action $invoke
+    } else {
+        & $invoke
     }
-    $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     return ,($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
 }
@@ -424,18 +435,24 @@ function Get-PublicApiGitHubCollection {
     foreach ($name in @($Field.Keys | Sort-Object)) {
         $arguments += @('-f', "$name=$($Field[$name])")
     }
-    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    try {
-        $PSNativeCommandUseErrorActionPreference = $false
-        $output = @(& gh @arguments 2>&1)
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+    $invoke = {
+        $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = @(& gh @arguments 2>&1)
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+        }
+        if ($exitCode -ne 0) {
+            throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
+        }
+        return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
-    if ($exitCode -ne 0) {
-        throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
-    }
-    $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
+    $text = Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 `
+        -MaxDelaySeconds 30 `
+        -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } `
+        -Action $invoke
     # -NoEnumerate preserves gh's outer --slurp array. Wrapping the result in @() here would
     # add another array layer and make an object page look like an array page.
     $pages = $text | ConvertFrom-Json -AsHashtable -NoEnumerate
@@ -459,6 +476,35 @@ function Get-PublicApiGitHubCollection {
 }
 
 function Invoke-PublicApiBoundedGitHubDownload {
+    # Replays only the idempotent binary GET. A failed attempt removes its partial destination
+    # before the next transfer begins.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][long] $MaximumBytes,
+        [string] $Executable,
+        [string[]] $ArgumentList
+    )
+
+    $request = @{
+        Endpoint = $Endpoint
+        Path = $Path
+        MaximumBytes = $MaximumBytes
+    }
+    if ($PSBoundParameters.ContainsKey('Executable')) {
+        $request.Executable = $Executable
+    }
+    if ($PSBoundParameters.ContainsKey('ArgumentList')) {
+        $request.ArgumentList = $ArgumentList
+    }
+    return Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 `
+        -MaxDelaySeconds 30 `
+        -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } `
+        -Action { Invoke-PublicApiBoundedGitHubDownloadOnce @request }
+}
+
+function Invoke-PublicApiBoundedGitHubDownloadOnce {
     # Downloads GitHub binary output without a shell redirection layer. The stream copier enforces
     # the byte cap even when response metadata is absent or inaccurate, and kills a transfer that
     # crosses the trusted publisher's input budget.

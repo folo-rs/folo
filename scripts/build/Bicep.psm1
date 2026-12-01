@@ -1,9 +1,13 @@
+#Requires -Version 7.6
+
 # Runs the native Bicep compiler for maintained templates and parameter files without deployment.
 # Called by just validate-bicep; Bicep owns syntax, type/API catalog and linter decisions.
 # Ref: docs/build-and-tooling.md, "Bicep validation".
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+
+Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1') -Force
 
 function Get-FoloBicepPath {
     # Share Azure CLI's conventional compiler location, but install for this process's platform.
@@ -114,11 +118,15 @@ function Install-FoloBicep {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     $download = Join-Path $directory (".bicep-download-$([guid]::NewGuid().ToString('N'))")
     try {
-        Invoke-WebRequest -Uri "https://github.com/Azure/bicep/releases/download/v$Version/$asset" `
-            -OutFile $download -MaximumRetryCount 3 -RetryIntervalSec 2
-        $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actual -cne $digests[$Version][$asset]) {
-            throw "Bicep checksum mismatch for '$asset'."
+        # Download and checksum verification form one idempotent retry unit, so a truncated
+        # payload is replaced rather than carried into the compiler probe.
+        Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDelaySeconds 30 -Action {
+            Invoke-WebRequest -Uri "https://github.com/Azure/bicep/releases/download/v$Version/$asset" `
+                -OutFile $download
+            $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $digests[$Version][$asset]) {
+                throw "Bicep checksum mismatch for '$asset'."
+            }
         }
         if (-not $IsWindows) { chmod +x $download }
         Move-Item -LiteralPath $download -Destination $executable -Force

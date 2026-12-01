@@ -1,14 +1,14 @@
 //! Exchanges GitHub OIDC assertions for per-upload crates.io credentials and revokes them.
 
 use std::any::type_name;
-use std::env;
 use std::fmt::{self, Debug, Formatter};
 use std::time::Duration;
+use std::{env, thread};
 
 use ohno::AppError;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use reqwest::{StatusCode, Url};
+use reqwest::{StatusCode, Url, retry};
 use serde::{Deserialize, Serialize};
 
 use crate::PublicationOutput;
@@ -65,14 +65,44 @@ impl ActionsIdentity {
     // The HTTP exchange and credential-body decoding are covered by publication_identity.
     #[cfg_attr(test, mutants::skip)]
     fn token(&self, client: &Client) -> Result<String, AppError> {
+        self.token_with_wait(client, thread::sleep)
+    }
+
+    fn token_with_wait(
+        &self,
+        client: &Client,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<String, AppError> {
         let url = audience_url(&self.request_url)?;
-        let response = client
-            .get(url)
-            .bearer_auth(&self.request_token)
-            .send()
-            .map_err(|error| {
-                IdentityTransport::caused_by("GitHub OIDC request", error.without_url())
-            })?;
+        let response = (|| {
+            const ATTEMPTS: usize = 3;
+            const DELAY: Duration = Duration::from_secs(5);
+            for attempt in 1..=ATTEMPTS {
+                let response = client
+                    .get(url.clone())
+                    .bearer_auth(&self.request_token)
+                    .send();
+                match response {
+                    Ok(response)
+                        if transient_identity_status(response.status()) && attempt < ATTEMPTS =>
+                    {
+                        wait(DELAY);
+                    }
+                    Ok(response) => return Ok::<_, AppError>(response),
+                    Err(error) if retryable_identity_error(&error) && attempt < ATTEMPTS => {
+                        wait(DELAY);
+                    }
+                    Err(error) => {
+                        return Err(IdentityTransport::caused_by(
+                            "GitHub OIDC request",
+                            error.without_url(),
+                        )
+                        .into());
+                    }
+                }
+            }
+            unreachable!("the final identity request returns")
+        })()?;
         successful(response.status(), "GitHub OIDC request")?;
         // Deserializer diagnostics can echo malformed values from a credential-bearing body.
         let token: OidcResponse = response
@@ -112,6 +142,7 @@ impl TrustedPublisher {
         let client = Client::builder()
             .timeout(IDENTITY_REQUEST_TIMEOUT)
             .redirect(Policy::none())
+            .retry(retry::never())
             .user_agent(output.user_agent())
             .build()
             .map_err(|error| IdentityTransport::caused_by("credential client setup", error))?;
@@ -180,6 +211,16 @@ const TOKEN_ENDPOINT: &str = "https://crates.io/api/v1/trusted_publishing/tokens
 // A deliberately short operational allowance for assertion/token exchange and revocation.
 // These control operations carry no package upload; failure should leave room for cleanup.
 const IDENTITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn transient_identity_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
+fn retryable_identity_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
 
 fn required_environment(
     name: &'static str,
@@ -335,6 +376,26 @@ mod tests {
             let rejected = error.find_source::<IdentityRejected>().unwrap();
             assert_eq!(rejected.status, status);
             assert_eq!(rejected.operation, "identity");
+        }
+    }
+
+    #[test]
+    fn identity_reads_retry_only_transient_statuses() {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(transient_identity_status(status));
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(!transient_identity_status(status));
         }
     }
 

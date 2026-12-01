@@ -362,6 +362,10 @@ impl<F: Forge, C: FnMut() -> Result<Candidate, AppError>> Reconciliation<'_, F, 
                     "Tag creation attempt {attempt} failed: {error}"
                 ));
             }
+            let retryable_write = created.is_ok()
+                || created
+                    .as_ref()
+                    .is_err_and(|error| self.github.retryable_write(error));
             let observed = match self.github.tag(tag) {
                 Ok(observed) => observed,
                 Err(confirmation) => {
@@ -387,6 +391,10 @@ impl<F: Forge, C: FnMut() -> Result<Candidate, AppError>> Reconciliation<'_, F, 
             if attempt == ATTEMPTS {
                 created?;
                 return Err(GithubResourceMissing::new(tag.to_owned()).into());
+            }
+            if !retryable_write {
+                created?;
+                unreachable!("a successful write is retryable by policy")
             }
             self.candidate = None;
             // A short operational pause avoids immediately repeating a rejected ref write.

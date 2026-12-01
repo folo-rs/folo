@@ -65,6 +65,14 @@ GitHub upload credentials are separate from native build state. Scoped source-fe
 authentication is supplied only to repository acquisition. Upload and its completeness
 recheck share native's existing item deadline and canonical controller directory;
 they never renew the budget. Initial asset discovery has its separate query budget.
+The GitHub REST adapter retries bounded timeouts, throttling and server failures only for
+reads and complete-body updates. Creates remain single attempts; exact read-back resolves
+their result, and only failures that an absent observation can classify as transient enter
+the bounded tag/release reconciliation loop. The OIDC identity read follows the same
+transient-only policy, while credential exchange, revocation and registry upload remain
+uncertain writes. The native GitHub CLI adapter retries only recognized transient process
+failures; uploads are replayable through `--clobber` and still require a fresh complete-asset
+observation.
 Cancellation and process-group ownership remain with native.
 
 Candidate policy consumes workspace facts and the typed versioning check result,

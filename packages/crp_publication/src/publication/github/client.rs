@@ -1,13 +1,14 @@
 use std::any::type_name;
 use std::collections::BTreeSet;
-use std::env;
 use std::fmt::{self, Debug, Formatter};
 use std::time::Duration;
+use std::{env, thread};
 
 use crp_workspace::identity::immutable_commit;
 use ohno::AppError;
 use reqwest::blocking::Client;
-use reqwest::{Method, StatusCode};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::{Method, StatusCode, redirect, retry};
 use semver::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +25,7 @@ pub struct Github {
     repository: String,
     endpoint: String,
     token: Option<String>,
+    retry_pause: fn(Duration),
 }
 
 impl Github {
@@ -94,23 +96,23 @@ impl Github {
     #[cfg_attr(test, mutants::skip)] // Token ownership is acquired from the authenticated API.
     fn report_creator(&self) -> Result<String, AppError> {
         let token = self.token.as_ref().ok_or_else(GithubTokenMissing::new)?;
-        let response = self
-            .client
-            .get(format!("{}/user", self.endpoint))
-            .bearer_auth(token)
-            .send()
-            .map_err(GithubTransportError::caused_by)?;
+        let url = format!("{}/user", self.endpoint);
+        let response = self.exchange(&Method::GET, &url, "/user", Some(token), None)?;
         // Installation tokens have no user endpoint. Only the provider-owned Actions bot is
         // eligible in that case; arbitrary issue text or another bot cannot claim ownership.
-        if response.status() == StatusCode::FORBIDDEN {
+        if response.status == StatusCode::FORBIDDEN {
             return Ok("github-actions[bot]".to_owned());
         }
-        let value = response
-            .error_for_status()
-            .map_err(GithubTransportError::caused_by)?
-            .json()
-            .map_err(GithubTransportError::caused_by)?;
-        let identity: ReportCreator = decode(value, "authenticated issue creator")?;
+        if !response.status.is_success() {
+            return Err(GithubHttpStatus::new(
+                Method::GET.to_string(),
+                "/user".to_owned(),
+                response.status,
+                retry_delay(&response, RETRY_DELAYS[0], None).is_some(),
+            )
+            .into());
+        }
+        let identity: ReportCreator = decode_json(&response.body, "authenticated issue creator")?;
         Ok(identity.login)
     }
 
@@ -135,6 +137,11 @@ impl Github {
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .user_agent(output.user_agent())
+            // Redirect and retry decisions belong to this method-aware policy. A redirect
+            // must not turn a write into a different request, and reqwest must not stack an
+            // independent retry budget below the semantic policy.
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
             .build()
             .map_err(GithubTransportError::caused_by)?;
         let github = Self {
@@ -142,6 +149,7 @@ impl Github {
             repository: repository.to_owned(),
             endpoint: endpoint.to_owned(),
             token: token.filter(|value| !value.trim().is_empty()),
+            retry_pause: thread::sleep,
         };
         let identity: RepositoryIdentity = decode(
             github
@@ -171,30 +179,99 @@ impl Github {
         body: Option<&Value>,
     ) -> Result<Option<Value>, AppError> {
         let url = format!("{}/repos/{}{}", self.endpoint, self.repository, suffix);
-        let mut request = self
-            .client
-            .request(method.clone(), url)
-            .header("Accept", "application/vnd.github+json");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        } else if method != Method::GET {
+        if self.token.is_none() && method != Method::GET {
             return Err(GithubTokenMissing::new().into());
         }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request.send().map_err(|error| {
-            GithubRequestError::caused_by(method.to_string(), suffix.to_owned(), error)
-        })?;
-        if response.status() == StatusCode::NOT_FOUND && method == Method::GET {
+        let response = self.exchange(method, &url, suffix, self.token.as_deref(), body)?;
+        if response.status == StatusCode::NOT_FOUND && method == Method::GET {
             return Ok(None);
         }
-        let response = response.error_for_status().map_err(|error| {
-            GithubRequestError::caused_by(method.to_string(), suffix.to_owned(), error)
-        })?;
-        response.json().map(Some).map_err(|error| {
-            GithubRequestError::caused_by(method.to_string(), suffix.to_owned(), error).into()
-        })
+        if !response.status.is_success() {
+            return Err(GithubHttpStatus::new(
+                method.to_string(),
+                suffix.to_owned(),
+                response.status,
+                retry_delay(&response, RETRY_DELAYS[0], None).is_some(),
+            )
+            .into());
+        }
+        decode_json(&response.body, suffix).map(Some)
+    }
+
+    /// Executes one REST operation with retries restricted to replay-safe methods.
+    #[cfg_attr(test, mutants::skip)] // Real exchanges are loopback integration boundaries.
+    fn exchange(
+        &self,
+        method: &Method,
+        url: &str,
+        resource: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<HttpResponse, AppError> {
+        let retry_safe = matches!(*method, Method::GET | Method::PATCH);
+        let mut delays = RETRY_DELAYS.into_iter();
+        let mut previous_delay = None;
+        loop {
+            let fallback = retry_safe.then(|| delays.next()).flatten();
+            let mut request = self
+                .client
+                .request(method.clone(), url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let response = match request.send() {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(delay) = fallback.filter(|_| retryable_transport_error(&error)) {
+                        (self.retry_pause)(delay);
+                        previous_delay = Some(delay);
+                        continue;
+                    }
+                    return Err(GithubRequestError::caused_by(
+                        method.to_string(),
+                        resource.to_owned(),
+                        error,
+                    )
+                    .into());
+                }
+            };
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = match response.bytes() {
+                Ok(body) => body.to_vec(),
+                Err(error) => {
+                    if let Some(delay) = fallback.filter(|_| retryable_transport_error(&error)) {
+                        (self.retry_pause)(delay);
+                        previous_delay = Some(delay);
+                        continue;
+                    }
+                    return Err(GithubRequestError::caused_by(
+                        method.to_string(),
+                        resource.to_owned(),
+                        error,
+                    )
+                    .into());
+                }
+            };
+            let response = HttpResponse {
+                status,
+                headers,
+                body,
+            };
+            if let Some(delay) =
+                fallback.and_then(|delay| retry_delay(&response, delay, previous_delay))
+            {
+                (self.retry_pause)(delay);
+                previous_delay = Some(delay);
+                continue;
+            }
+            return Ok(response);
+        }
     }
 
     #[cfg_attr(test, mutants::skip)] // Resolves actual forge objects; orchestration uses the Forge fake.
@@ -213,6 +290,7 @@ impl Github {
         source: &str,
         dry_run: bool,
     ) -> Result<Option<Release>, AppError> {
+        const ATTEMPTS: usize = 3;
         if let Some(value) = self.get(&format!("/releases/tags/{tag}"))? {
             return Ok(Some(Release::parse(value, tag, version)?));
         }
@@ -221,21 +299,34 @@ impl Github {
         }
         // If the established tag disappears, the API must not choose a moving default-branch
         // commit as an implicit replacement source.
-        let result = self.request(
-            &Method::POST,
-            "/releases",
-            Some(&json!({
-                "tag_name": tag, "target_commitish": source, "name": tag, "draft": false,
-                "prerelease": !Version::parse(version)?.pre.is_empty()
-            })),
-        );
-        // Creation can succeed despite a lost response, or another writer can create the
-        // release. Only a validated observation recovers success; failed confirmation must
-        // retain the original write failure as well as its own cause.
-        confirm_release(result, tag, version, || {
-            self.get(&format!("/releases/tags/{tag}"))
-        })
-        .map(Some)
+        for attempt in 1..=ATTEMPTS {
+            let result = self.request(
+                &Method::POST,
+                "/releases",
+                Some(&json!({
+                    "tag_name": tag, "target_commitish": source, "name": tag, "draft": false,
+                    "prerelease": !Version::parse(version)?.pre.is_empty()
+                })),
+            );
+            let retryable = result.as_ref().is_err_and(retryable_write_error);
+            // Creation can succeed despite a lost response, or another writer can create the
+            // release. Only a validated observation recovers success; failed confirmation must
+            // retain the original write failure as well as its own cause.
+            match confirm_release(result, tag, version, || {
+                self.get(&format!("/releases/tags/{tag}"))
+            }) {
+                Ok(release) => return Ok(Some(release)),
+                Err(error)
+                    if retryable
+                        && attempt < ATTEMPTS
+                        && error.find_source::<ReleaseConfirmationFailed>().is_none() =>
+                {
+                    (self.retry_pause)(Duration::from_secs(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the final release attempt returns")
     }
 
     #[cfg_attr(test, mutants::skip)] // HTTP pagination is exercised with a full first-page fixture.
@@ -293,6 +384,11 @@ impl Forge for Github {
     }
 
     #[cfg_attr(test, mutants::skip)]
+    fn retryable_write(&self, error: &AppError) -> bool {
+        retryable_write_error(error)
+    }
+
+    #[cfg_attr(test, mutants::skip)]
     fn ensure_release(
         &self,
         tag: &str,
@@ -313,6 +409,7 @@ impl Forge for Github {
 pub(crate) trait Forge {
     fn tag(&self, tag: &str) -> Result<Option<String>, AppError>;
     fn create_tag(&self, tag: &str, source: &str) -> Result<(), AppError>;
+    fn retryable_write(&self, error: &AppError) -> bool;
     fn ensure_release(
         &self,
         tag: &str,
@@ -385,6 +482,12 @@ const PAGE_SIZE: usize = 100;
 // This is a deliberately chosen latency allowance, not a guaranteed total job-time reserve:
 // sequential requests can consume multiple allowances.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bounded backoff for replay-safe GitHub requests.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(800)];
+
+/// GitHub's documented maximum for a bounded secondary-limit retry wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 // GitHub limits issue bodies by character count. A UTF-8 byte limit is conservative for
 // non-ASCII diagnostics and leaves the exact full report in the workflow artifact.
@@ -464,6 +567,74 @@ fn decode<T: DeserializeOwned>(value: Value, resource: &str) -> Result<T, AppErr
         .map_err(|error| GithubDecodeError::caused_by(resource.to_owned(), error).into())
 }
 
+fn decode_json<T: DeserializeOwned>(value: &[u8], resource: &str) -> Result<T, AppError> {
+    serde_json::from_slice(value)
+        .map_err(|error| GithubDecodeError::caused_by(resource.to_owned(), error).into())
+}
+
+/// Selects a bounded wait for transient responses after the complete body is available.
+fn retry_delay(
+    response: &HttpResponse,
+    fallback: Duration,
+    previous_delay: Option<Duration>,
+) -> Option<Duration> {
+    if response
+        .headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0")
+    {
+        return None;
+    }
+    let rate_limited = response.status == StatusCode::TOO_MANY_REQUESTS
+        || (response.status == StatusCode::FORBIDDEN
+            && (response.headers.contains_key(RETRY_AFTER)
+                || secondary_rate_limit(&response.body)));
+    let transient = rate_limited
+        || response.status == StatusCode::REQUEST_TIMEOUT
+        || response.status.is_server_error();
+    if !transient {
+        return None;
+    }
+    let delay = if let Some(value) = response.headers.get(RETRY_AFTER) {
+        let seconds = value.to_str().ok()?.parse::<u64>().ok()?;
+        Duration::from_secs(seconds)
+    } else if rate_limited {
+        MAX_RETRY_AFTER
+    } else {
+        fallback
+    };
+    let delay = if let Some(previous) = previous_delay.filter(|_| rate_limited) {
+        const BACKOFF_MULTIPLIER: u32 = 2;
+        delay.max(previous.checked_mul(BACKOFF_MULTIPLIER)?)
+    } else {
+        delay
+    };
+    (delay <= MAX_RETRY_AFTER).then_some(delay)
+}
+
+fn secondary_rate_limit(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    body.get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.contains("secondary rate limit"))
+}
+
+fn retryable_transport_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+/// Reports whether a write failure is safe for confirmation/retry orchestration.
+pub(crate) fn retryable_write_error(error: &AppError) -> bool {
+    error
+        .find_source::<reqwest::Error>()
+        .is_some_and(retryable_transport_error)
+        || error
+            .find_source::<GithubHttpStatus>()
+            .is_some_and(|failure| failure.retryable)
+}
+
 fn report_issue(
     value: &Value,
     creator: &str,
@@ -514,6 +685,16 @@ struct GithubRequestError {
     resource: String,
 }
 
+/// Carries an HTTP failure without retaining a server body that might contain credentials.
+#[ohno::error]
+#[display("GitHub {method} {resource} returned HTTP {status}")]
+struct GithubHttpStatus {
+    method: String,
+    resource: String,
+    status: StatusCode,
+    retryable: bool,
+}
+
 /// Remote ref evidence is not a valid peeled release commit.
 #[ohno::error]
 #[display("cannot verify GitHub tag {tag}: {reason}")]
@@ -560,6 +741,12 @@ struct GitObject {
 #[display("GitHub request could not complete")]
 struct GithubTransportError;
 
+struct HttpResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
 #[ohno::error]
 #[display("required GitHub resource is missing: {resource}")]
 pub(crate) struct GithubResourceMissing {
@@ -573,7 +760,75 @@ struct GithubTokenMissing;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use reqwest::header::{HeaderName, HeaderValue};
+
     use super::*;
+
+    fn response(status: StatusCode) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn retries_transient_reads_but_preserves_semantic_statuses() {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                retry_delay(&response(status), Duration::from_millis(200), None),
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    Some(MAX_RETRY_AFTER)
+                } else {
+                    Some(Duration::from_millis(200))
+                }
+            );
+        }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert_eq!(
+                retry_delay(&response(status), Duration::from_millis(200), None),
+                None
+            );
+            let error: AppError =
+                GithubHttpStatus::new(Method::POST.to_string(), "/write".to_owned(), status, false)
+                    .into();
+            assert!(!retryable_write_error(&error));
+        }
+    }
+
+    #[test]
+    fn secondary_rate_limit_policy_uses_bounded_server_guidance() {
+        let mut response = HttpResponse {
+            status: StatusCode::FORBIDDEN,
+            headers: HeaderMap::new(),
+            body: br#"{"message":"You have exceeded a secondary rate limit."}"#.to_vec(),
+        };
+        response
+            .headers
+            .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(
+            retry_delay(&response, Duration::from_millis(200), None),
+            Some(Duration::from_secs(5))
+        );
+        response.headers.insert(
+            HeaderName::from_static("x-ratelimit-remaining"),
+            HeaderValue::from_static("0"),
+        );
+        assert_eq!(
+            retry_delay(&response, Duration::from_millis(200), None),
+            None
+        );
+    }
 
     #[test]
     fn issue_summary_preserves_identity_and_bounds_many_or_large_unicode_details() {

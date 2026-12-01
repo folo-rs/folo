@@ -14,6 +14,7 @@ BeforeAll {
 
 Describe 'No-work backfill caller verification' {
     BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
         $script:Invocation = @{
             Repository = 'fixture/repository'
             RunId = 123
@@ -86,5 +87,24 @@ Describe 'No-work backfill caller verification' {
     It 'propagates unavailable GitHub evidence' {
         Mock gh { throw 'Synthetic GitHub failure.' }
         { & $script:Verify @script:Invocation } | Should -Throw
+    }
+
+    It 'retries a transient GitHub read once' {
+        $state = @{ Attempts = 0 }
+        $evidence = $script:Evidence
+        Mock gh -MockWith ({
+            $state.Attempts++
+            if ($state.Attempts -eq 1) {
+                $global:LASTEXITCODE = 1
+                return 'HTTP 503 Service Unavailable'
+            }
+            $global:LASTEXITCODE = 0
+            return ConvertTo-Json -InputObject $evidence.pages -Depth 6
+        }.GetNewClosure())
+
+        { & $script:Verify @script:Invocation } | Should -Not -Throw
+        Should -Invoke gh -Times 2 -Exactly
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
+        $state.Attempts | Should -Be 2
     }
 }

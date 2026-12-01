@@ -22,6 +22,7 @@ struct FakeForge {
     created_source: Option<String>,
     hide_created_tag: bool,
     fail_tag_read: bool,
+    retry_writes: bool,
     assets: Vec<Value>,
 }
 
@@ -49,6 +50,10 @@ impl Forge for FakeForge {
             self.created_source.as_deref().unwrap_or(source).to_owned(),
         );
         Ok(())
+    }
+
+    fn retryable_write(&self, error: &AppError) -> bool {
+        self.retry_writes && error.find_source::<FakeFailure>().is_some()
     }
 
     fn ensure_release(
@@ -164,6 +169,36 @@ fn failed_tag_creation_and_failed_confirmation_keep_both_causes() {
             .confirmation
             .find_source::<FakeTagReadFailure>()
             .is_some()
+    );
+}
+
+#[test]
+fn permanent_tag_creation_failure_is_not_replayed() {
+    let publication = publication();
+    let forge = FakeForge {
+        failures: Cell::new(1),
+        ..FakeForge::default()
+    };
+    let mut work = Reconciliation {
+        github: &forge,
+        publication: &publication,
+        load_candidate: || Ok(candidate("1.0.0", true)),
+        retry_pause: |_| panic!("a semantic write failure must not be retried"),
+        candidate: None,
+        batches: BTreeMap::new(),
+        dry_run: false,
+        diagnostics: &PublicationOutput::new("1.2.3", true, std::sync::Arc::new(crp_diag::Discard)),
+    };
+    let mut result = record(GithubState::Pending);
+    work.package(
+        publication.publication.packages.first().unwrap(),
+        None,
+        &mut result,
+    )
+    .unwrap_err();
+    assert_eq!(
+        forge.calls.borrow().as_slice(),
+        ["create:tool-v1.0.0", "tag:tool-v1.0.0"]
     );
 }
 
@@ -361,6 +396,7 @@ fn tag_retries_refresh_source_and_stop_at_the_bounded_attempt_count() {
     for failures in [1, 3] {
         let forge = FakeForge {
             failures: Cell::new(failures),
+            retry_writes: true,
             ..FakeForge::default()
         };
         let loads = Cell::new(0);

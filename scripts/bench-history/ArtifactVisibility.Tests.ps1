@@ -259,7 +259,7 @@ Describe 'Wait-GitHubRunArtifact' {
         {
             Wait-GitHubRunArtifact -ApiUrl 'https://api.github.test' `
                 -Repository owner/repo -RunId 100 -GitHubToken token `
-                -ArtifactId 42 -Attempt 4 -DelaySeconds 0
+                -ArtifactId 42 -Attempt 4 -DelaySeconds 1
         } | Should -Throw -ExpectedMessage '*has expired*'
         Should -Invoke Get-GitHubRunArtifact -ModuleName ArtifactVisibility -Times 1 -Exactly
     }
@@ -338,20 +338,24 @@ Describe 'GitHub artifact HTTP boundaries' {
         Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 2 -Exactly
     }
 
-    It 'propagates a statusless transport failure' {
+    It 'retries a transient statusless transport failure' {
         $script:queries = 0
         Mock Invoke-RestMethod -ModuleName ArtifactVisibility {
             $script:queries++
-            throw 'The operation timed out.'
+            if ($script:queries -eq 1) { throw 'The operation timed out.' }
+            [pscustomobject]@{
+                total_count = 1
+                artifacts = @(Get-TestArtifact -Id 42)
+            }
         }
 
         {
             Wait-GitHubRunArtifact -ApiUrl 'https://api.github.test' `
                 -Repository owner/repo -RunId 100 -GitHubToken token `
-                -ArtifactId 42 -Attempt 4 -DelaySeconds 0
-        } | Should -Throw '*timed out*'
-        Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 1 -Exactly
-        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+                -ArtifactId 42 -Attempt 4 -DelaySeconds 1
+        } | Should -Not -Throw
+        Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 2 -Exactly
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
     }
 
     It 'does not retry permanent metadata status <StatusCode>' -ForEach @(
@@ -434,6 +438,22 @@ Describe 'Artifact transfer retry and completeness' {
                 -Attempt 4 -DelaySeconds 0
         } | Should -Throw "*HTTP $Status*attempt 1/*"
         Should -Invoke Start-Sleep -ModuleName ArtifactVisibility -Times 0 -Exactly
+    }
+
+    It 'retries a transient archive transport failure' {
+        $script:checks = 0
+        Mock Get-GitHubArtifactArchiveStatus -ModuleName ArtifactVisibility {
+            $script:checks++
+            if ($script:checks -eq 1) { throw 'The operation timed out.' }
+            return 302
+        }
+
+        Wait-GitHubArtifactArchiveRedirect -ApiUrl 'https://api.github.test' `
+            -Repository owner/repo -GitHubToken job-token -ArtifactIds 41 `
+            -Attempt 3 -DelaySeconds 0 | Should -BeTrue
+        Should -Invoke Get-GitHubArtifactArchiveStatus -ModuleName ArtifactVisibility `
+            -Times 2 -Exactly
+        Should -Invoke Start-Sleep -ModuleName ArtifactVisibility -Times 1 -Exactly
     }
 
     It 'rejects missing or unexpected multi-artifact staging entries' {

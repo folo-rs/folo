@@ -497,6 +497,43 @@ Describe 'Public API comment reconciliation' {
 }
 
 Describe 'Public API GitHub collection' {
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
+
+    It 'retries a transient GitHub GET but not a write' {
+        $script:readAttempts = 0
+        Mock gh -ModuleName PublicApiComment {
+            $script:readAttempts++
+            if ($script:readAttempts -eq 1) {
+                $global:LASTEXITCODE = 1
+                return 'HTTP 503 Service Unavailable'
+            }
+            $global:LASTEXITCODE = 0
+            return '{"number":42}'
+        }
+
+        $value = InModuleScope PublicApiComment {
+            Invoke-PublicApiGitHubJson 'repos/example/repository/pulls/42'
+        }
+        $value.number | Should -Be 42
+        Should -Invoke gh -ModuleName PublicApiComment -Times 2 -Exactly
+
+        Mock gh -ModuleName PublicApiComment {
+            $global:LASTEXITCODE = 1
+            return 'HTTP 503 Service Unavailable'
+        }
+        {
+            InModuleScope PublicApiComment {
+                Invoke-PublicApiGitHubJson 'repos/example/repository/issues/42/comments' `
+                    -Method POST -Body @{ body = 'report' }
+            }
+        } | Should -Throw
+        Should -Invoke gh -ModuleName PublicApiComment -Times 1 -Exactly -ParameterFilter {
+            $args -contains 'POST'
+        }
+    }
+
     It 'flattens paginated comment arrays without inventing another page boundary' {
         Mock gh -ModuleName PublicApiComment {
             $global:LASTEXITCODE = 0
@@ -628,6 +665,28 @@ Describe 'Public API GitHub collection' {
 }
 
 Describe 'Public API artifact archive staging' {
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
+
+    It 'retries a transient binary GET after removing the failed transfer' {
+        InModuleScope PublicApiComment {
+            $script:downloadAttempts = 0
+            Mock Invoke-PublicApiBoundedGitHubDownloadOnce {
+                $script:downloadAttempts++
+                if ($script:downloadAttempts -eq 1) {
+                    throw 'GitHub artifact download failed: HTTP 502 Bad Gateway'
+                }
+                return 42
+            }
+
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint repos/example/repository/actions/artifacts/1/zip `
+                -Path (Join-Path $TestDrive result.bin) -MaximumBytes 100 | Should -Be 42
+            Should -Invoke Invoke-PublicApiBoundedGitHubDownloadOnce -Times 2 -Exactly
+        }
+    }
+
     It 'streams a bounded binary download using the first discovered gh application' {
         $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
             Select-Object -First 1).Path

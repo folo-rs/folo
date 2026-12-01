@@ -16,7 +16,25 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $VerbosePreference = 'Continue'
 
-$json = gh api --paginate --slurp "repos/$Repository/actions/runs/$RunId/attempts/$RunAttempt/jobs?per_page=100"
+Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1')
+
+$endpoint = "repos/$Repository/actions/runs/$RunId/attempts/$RunAttempt/jobs?per_page=100"
+$json = Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 -MaxDelaySeconds 30 `
+    -RetryOn { param($failure) Test-TransientFailure $failure.Exception.Message } -Action {
+        $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = @(gh api --paginate --slurp `
+                    $endpoint 2>&1)
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+        }
+        if ($exitCode -ne 0) {
+            throw "GitHub job read failed (exit $exitCode): $($output -join "`n")"
+        }
+        return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
+    }
 $json | Set-Content -LiteralPath $OutputPath -Encoding utf8
 $pages = $json | ConvertFrom-Json
 # Reusable callers prepend their job names, including Standard nested under Deep validation.

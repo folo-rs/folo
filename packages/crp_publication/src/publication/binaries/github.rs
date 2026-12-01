@@ -12,8 +12,8 @@ use crate::PublicationOutput;
 use crate::publication::binaries::model::Release;
 use crate::publication::binaries::{Asset, Binary};
 
-// Retry idempotent GitHub commands briefly within their caller's deadline. Tag reconciliation
-// separately refreshes candidate source evidence between its write attempts.
+// Retry transient failures from idempotent GitHub commands briefly within their caller's
+// deadline. Tag reconciliation separately refreshes candidate source evidence between writes.
 const GITHUB_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 // Initial discovery is a short operation with a conservative allowance for slow native startup.
@@ -114,6 +114,7 @@ impl Github {
                 Err(error)
                     if !cancelled()
                         && attempt < GITHUB_ATTEMPTS
+                        && transient_process_error(&error)
                         && Native::deadline_after(RETRY_DELAY) < deadline =>
                 {
                     self.output.line(format_args!(
@@ -163,26 +164,75 @@ impl SourceProvider for Github {
             environment.push(("GH_TOKEN", token));
         }
 
-        capture(
-            OsStr::new("git"),
-            &crp_native::command::strings(&[
-                "-c",
-                "credential.helper=",
-                "-c",
-                "credential.helper=!gh auth git-credential",
-                "fetch",
-                "--no-tags",
-                &format!("https://github.com/{}.git", self.repository),
-                commit,
-            ]),
-            controller,
-            &environment,
-            self.output.diagnostics(),
-            deadline,
-        )?;
-        Ok(())
+        let arguments = crp_native::command::strings(&[
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            "fetch",
+            "--no-tags",
+            &format!("https://github.com/{}.git", self.repository),
+            commit,
+        ]);
+        for attempt in 1..=GITHUB_ATTEMPTS {
+            match capture(
+                OsStr::new("git"),
+                &arguments,
+                controller,
+                &environment,
+                self.output.diagnostics(),
+                deadline,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if !cancelled()
+                        && attempt < GITHUB_ATTEMPTS
+                        && transient_process_error(&error)
+                        && Native::deadline_after(RETRY_DELAY) < deadline =>
+                {
+                    self.output.line(format_args!(
+                        "Git source fetch attempt {attempt} failed; retrying transient request: {error}"
+                    ));
+                    thread::sleep(RETRY_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the final fetch attempt returns")
     }
 }
+
+fn transient_process_error(error: &AppError) -> bool {
+    let text = format!("{error:?}").to_ascii_lowercase();
+    [
+        "http 408",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "rate limit",
+        "timed out",
+        "timeout",
+        "service unavailable",
+        "bad gateway",
+        "gateway time-out",
+        "gateway timeout",
+        "temporarily unavailable",
+        "connection reset",
+        "connection refused",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "tls handshake",
+        "unexpected eof",
+        "input/output error",
+        "i/o error",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -263,5 +313,29 @@ mod tests {
         );
         assert!(Github::upload_token(Some(" ".into()), Some("\t".into())).is_none());
         assert!(Github::upload_token(None, None).is_none());
+    }
+
+    #[test]
+    fn process_retries_preserve_permanent_command_failures() {
+        for message in [
+            "HTTP 503 Service Unavailable",
+            "connection reset by peer",
+            "unexpected EOF",
+            "Input/output error (os error 5)",
+        ] {
+            assert!(transient_process_error(
+                &io::Error::other(message).into()
+            ));
+        }
+        for message in [
+            "HTTP 401 Bad credentials",
+            "HTTP 404 Not Found",
+            "HTTP 422 Validation Failed",
+            "release already exists",
+        ] {
+            assert!(!transient_process_error(
+                &io::Error::other(message).into()
+            ));
+        }
     }
 }
