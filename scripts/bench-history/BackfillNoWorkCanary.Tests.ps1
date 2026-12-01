@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1') -Force
     $script:Verify = Join-Path $PSScriptRoot 'Assert-BackfillNoWorkCanary.ps1'
     function gh { throw 'The GitHub boundary must be mocked.' }
 }

@@ -7,6 +7,7 @@ use std::{env, fmt, thread};
 use crp_native::command::{cancelled, capture};
 use crp_native::{Native, SourceProvider};
 use ohno::AppError;
+use reqwest::StatusCode;
 
 use crate::PublicationOutput;
 use crate::publication::binaries::model::Release;
@@ -204,33 +205,52 @@ impl SourceProvider for Github {
 
 fn transient_process_error(error: &AppError) -> bool {
     let text = format!("{error:?}").to_ascii_lowercase();
-    [
-        "http 408",
-        "http 429",
-        "http 500",
-        "http 502",
-        "http 503",
-        "http 504",
-        "rate limit",
-        "timed out",
-        "timeout",
-        "service unavailable",
-        "bad gateway",
-        "gateway time-out",
-        "gateway timeout",
-        "temporarily unavailable",
-        "connection reset",
-        "connection refused",
-        "could not resolve host",
-        "temporary failure in name resolution",
-        "network is unreachable",
-        "tls handshake",
-        "unexpected eof",
-        "input/output error",
-        "i/o error",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
+    git_transient_http_error(&text)
+        || [
+            "http 408",
+            "http 429",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "rate limit",
+            "timed out",
+            "timeout",
+            "service unavailable",
+            "bad gateway",
+            "gateway time-out",
+            "gateway timeout",
+            "temporarily unavailable",
+            "connection reset",
+            "connection refused",
+            "could not resolve host",
+            "temporary failure in name resolution",
+            "network is unreachable",
+            "tls handshake",
+            "unexpected eof",
+            "early eof",
+            "transfer closed with outstanding read data remaining",
+            "input/output error",
+            "i/o error",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// Recognizes Git's explicit HTTP status form without treating other RPC failures as transient.
+fn git_transient_http_error(text: &str) -> bool {
+    const MARKER: &str = "the requested url returned error:";
+    let Some((_, suffix)) = text.split_once(MARKER) else {
+        return false;
+    };
+    let Some(code) = suffix.split_whitespace().next() else {
+        return false;
+    };
+    code.parse::<u16>().is_ok_and(|code| {
+        code == StatusCode::REQUEST_TIMEOUT.as_u16()
+            || code == StatusCode::TOO_MANY_REQUESTS.as_u16()
+            || StatusCode::from_u16(code).is_ok_and(|status| status.is_server_error())
+    })
 }
 
 #[cfg(test)]
@@ -319,6 +339,10 @@ mod tests {
     fn process_retries_preserve_permanent_command_failures() {
         for message in [
             "HTTP 503 Service Unavailable",
+            "The requested URL returned error: 503",
+            "The requested URL returned error: 429",
+            "early EOF",
+            "transfer closed with outstanding read data remaining",
             "connection reset by peer",
             "unexpected EOF",
             "Input/output error (os error 5)",
@@ -328,6 +352,8 @@ mod tests {
         for message in [
             "HTTP 401 Bad credentials",
             "HTTP 404 Not Found",
+            "The requested URL returned error: 404",
+            "RPC failed; HTTP 403",
             "HTTP 422 Validation Failed",
             "release already exists",
         ] {

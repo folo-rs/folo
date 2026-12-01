@@ -507,7 +507,7 @@ Describe 'Public API GitHub collection' {
             $script:readAttempts++
             if ($script:readAttempts -eq 1) {
                 $global:LASTEXITCODE = 1
-                return 'HTTP 503 Service Unavailable'
+                return 'gh: Too Many Requests (HTTP 429)'
             }
             $global:LASTEXITCODE = 0
             return '{"number":42}'

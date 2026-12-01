@@ -97,6 +97,10 @@ Describe 'Test-TransientFailure' {
         Test-TransientFailure -Message 'GraphQL: rate limit exceeded' | Should -BeTrue
     }
 
+    It 'treats an explicit HTTP 429 as transient' {
+        Test-TransientFailure -Message 'gh: Too Many Requests (HTTP 429)' | Should -BeTrue
+    }
+
     It 'treats a dropped connection as transient' {
         Test-TransientFailure -Message 'error: connection reset by peer' | Should -BeTrue
     }
@@ -115,5 +119,22 @@ Describe 'Test-TransientFailure' {
 
     It 'treats an empty message as non-transient' {
         Test-TransientFailure -Message '' | Should -BeFalse
+    }
+}
+
+Describe 'Test-TransientException' {
+    It 'recognizes a transient nested exception under a generic outer request error' {
+        $inner = [IO.IOException]::new('The operation was reset')
+        $inner = [InvalidOperationException]::new('connection reset by peer', $inner)
+        $outer = [InvalidOperationException]::new(
+            'An error occurred while sending the request',
+            $inner)
+        Test-TransientException -Exception $outer | Should -BeTrue
+    }
+
+    It 'does not classify a permanent nested exception as transient' {
+        $inner = [InvalidOperationException]::new('HTTP 404 Not Found')
+        $outer = [InvalidOperationException]::new('Request failed', $inner)
+        Test-TransientException -Exception $outer | Should -BeFalse
     }
 }

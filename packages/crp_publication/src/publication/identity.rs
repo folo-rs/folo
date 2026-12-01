@@ -7,6 +7,7 @@ use std::{env, thread};
 
 use ohno::AppError;
 use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url, retry};
 use serde::{Deserialize, Serialize};
@@ -83,12 +84,49 @@ impl ActionsIdentity {
                     .bearer_auth(&self.request_token)
                     .send();
                 match response {
-                    Ok(response)
-                        if transient_identity_status(response.status()) && attempt < ATTEMPTS =>
-                    {
-                        wait(DELAY);
+                    Ok(response) if transient_identity_status(response.status()) => {
+                        let status = response.status();
+                        let headers = response.headers().clone();
+                        if attempt < ATTEMPTS
+                            && let Some(delay) = identity_retry_delay(status, &headers, DELAY)
+                        {
+                            wait(delay);
+                            continue;
+                        }
+                        return Ok::<_, AppError>(IdentityHttpResponse {
+                            status,
+                            body: Vec::new(),
+                        });
                     }
-                    Ok(response) => return Ok::<_, AppError>(response),
+                    Ok(response) if !response.status().is_success() => {
+                        return Ok::<_, AppError>(IdentityHttpResponse {
+                            status: response.status(),
+                            body: Vec::new(),
+                        });
+                    }
+                    Ok(response) => {
+                        let status = response.status();
+                        match response.bytes() {
+                            Ok(body) => {
+                                return Ok::<_, AppError>(IdentityHttpResponse {
+                                    status,
+                                    body: body.to_vec(),
+                                });
+                            }
+                            Err(error)
+                                if retryable_identity_error(&error) && attempt < ATTEMPTS =>
+                            {
+                                wait(DELAY);
+                            }
+                            Err(error) => {
+                                return Err(IdentityTransport::caused_by(
+                                    "GitHub OIDC request",
+                                    error.without_url(),
+                                )
+                                .into());
+                            }
+                        }
+                    }
                     Err(error) if retryable_identity_error(&error) && attempt < ATTEMPTS => {
                         wait(DELAY);
                     }
@@ -103,10 +141,9 @@ impl ActionsIdentity {
             }
             unreachable!("the final identity request returns")
         })()?;
-        successful(response.status(), "GitHub OIDC request")?;
+        successful(response.status, "GitHub OIDC request")?;
         // Deserializer diagnostics can echo malformed values from a credential-bearing body.
-        let token: OidcResponse = response
-            .json()
+        let token: OidcResponse = serde_json::from_slice(&response.body)
             .map_err(|_sensitive_body| MalformedIdentityResponse::new("GitHub OIDC response"))?;
         require_credential(token.value, "GitHub OIDC response")
     }
@@ -194,6 +231,12 @@ struct OidcResponse {
     value: String,
 }
 
+/// A complete OIDC response whose body has left the credential-bearing transport.
+struct IdentityHttpResponse {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
 /// The registry accepts the freshly minted GitHub assertion in this exchange body.
 #[derive(Serialize)]
 struct ExchangeRequest<'a> {
@@ -211,6 +254,7 @@ const TOKEN_ENDPOINT: &str = "https://crates.io/api/v1/trusted_publishing/tokens
 // A deliberately short operational allowance for assertion/token exchange and revocation.
 // These control operations carry no package upload; failure should leave room for cleanup.
 const IDENTITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IDENTITY_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 fn transient_identity_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
@@ -219,7 +263,36 @@ fn transient_identity_status(status: StatusCode) -> bool {
 }
 
 fn retryable_identity_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
+}
+
+/// Selects a bounded wait from GitHub's throttling headers for the identity read.
+fn identity_retry_delay(
+    status: StatusCode,
+    headers: &HeaderMap,
+    fallback: Duration,
+) -> Option<Duration> {
+    if headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0")
+    {
+        return None;
+    }
+    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && headers.contains_key(RETRY_AFTER));
+    let delay = if let Some(value) = headers.get(RETRY_AFTER) {
+        let seconds = value.to_str().ok()?.parse::<u64>().ok()?;
+        Duration::from_secs(seconds)
+    } else if rate_limited {
+        MAX_IDENTITY_RETRY_AFTER
+    } else {
+        fallback
+    };
+    (delay <= MAX_IDENTITY_RETRY_AFTER).then_some(delay)
 }
 
 fn required_environment(
@@ -302,6 +375,8 @@ struct MalformedIdentityResponse {
 mod tests {
     use std::cell::Cell;
     use std::ffi::OsString;
+
+    use reqwest::header::HeaderValue;
 
     use super::*;
 
@@ -397,6 +472,34 @@ mod tests {
         ] {
             assert!(!transient_identity_status(status));
         }
+    }
+
+    #[test]
+    fn identity_rate_limit_wait_honors_bounded_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        assert_eq!(
+            identity_retry_delay(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Duration::from_secs(5)
+            ),
+            Some(Duration::from_secs(30))
+        );
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("61"));
+        assert_eq!(
+            identity_retry_delay(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        headers.clear();
+        assert_eq!(
+            identity_retry_delay(StatusCode::BAD_GATEWAY, &headers, Duration::from_secs(5)),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]

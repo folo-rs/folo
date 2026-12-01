@@ -71,6 +71,7 @@ function Test-TransientFailure {
     if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
 
     $transient = @(
+        'HTTP 429',
         'HTTP 5\d\d',
         'rate limit',
         'timed out',
@@ -96,6 +97,24 @@ function Test-TransientFailure {
     return [bool] ($Message -match "(?i)($transient)")
 }
 
+function Test-TransientException {
+    # Checks every nested cause because PowerShell/.NET can replace a specific socket/TLS detail
+    # with a generic outer request message.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][Exception] $Exception
+    )
+
+    $current = $Exception
+    while ($null -ne $current) {
+        if (Test-TransientFailure -Message $current.Message) { return $true }
+        $current = $current.InnerException
+    }
+    return $false
+}
+
 Export-ModuleMember -Function `
     Invoke-WithRetry, `
-    Test-TransientFailure
+    Test-TransientFailure, `
+    Test-TransientException

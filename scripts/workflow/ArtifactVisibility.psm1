@@ -112,7 +112,7 @@ function Invoke-GitHubArtifactRestMethod {
                     -Message "GitHub artifact request failed with HTTP $status." `
                     -InnerException $_.Exception)
         }
-        if ($null -eq $status -and (Test-TransientFailure -Message $_.Exception.Message)) {
+        if ($null -eq $status -and (Test-TransientException -Exception $_.Exception)) {
             throw (Get-GitHubArtifactTransientError `
                     -Message "GitHub artifact request failed before returning a response." `
                     -InnerException $_.Exception)
@@ -534,7 +534,7 @@ function Wait-GitHubArtifactArchiveRedirect {
                 $status = Get-GitHubArtifactArchiveStatus -Uri $uri -Headers $headers
             }
             catch {
-                if ($n -lt $Attempt -and (Test-TransientFailure -Message $_.Exception.Message)) {
+                if ($n -lt $Attempt -and (Test-TransientException -Exception $_.Exception)) {
                     Write-Warning "Archive GET for artifact $id in $Repository failed transiently: $($_.Exception.Message). Retrying in $DelaySeconds seconds."
                     Start-Sleep -Seconds $DelaySeconds
                     continue

@@ -187,6 +187,8 @@ fn index_response<T>(
 ) -> Result<T, AppError> {
     if status == StatusCode::NOT_FOUND {
         Ok(initial)
+    } else if !status.is_success() {
+        Err(RegistryStatusError::new(status).into())
     } else {
         read(initial)
     }
@@ -790,6 +792,13 @@ struct UnsupportedCargo {
 #[display("cannot determine exact crates.io version availability")]
 struct RegistryQueryError;
 
+/// Carries a non-success sparse-index status without decoding an unrelated body.
+#[ohno::error]
+#[display("crates.io index returned HTTP {status}")]
+struct RegistryStatusError {
+    status: StatusCode,
+}
+
 /// Distinguishes retryable transport faults from semantic index response defects.
 #[ohno::error]
 #[display("crates.io index transport could not complete")]
@@ -860,6 +869,12 @@ mod tests {
             .unwrap(),
             "absent"
         );
+        assert!(
+            index_response(StatusCode::FOUND, "redirected", |_| Ok("read"))
+                .unwrap_err()
+                .find_source::<RegistryStatusError>()
+                .is_some()
+        );
         assert_eq!(
             index_response(StatusCode::OK, "initial", |initial| {
                 assert_eq!(initial, "initial");
@@ -868,11 +883,8 @@ mod tests {
             .unwrap(),
             "observed"
         );
-        let error = index_response(StatusCode::FORBIDDEN, false, |_| {
-            Err(RegistryQueryError::new().into())
-        })
-        .unwrap_err();
-        assert!(error.find_source::<RegistryQueryError>().is_some());
+        let error = index_response(StatusCode::FORBIDDEN, false, |_| Ok(true)).unwrap_err();
+        assert!(error.find_source::<RegistryStatusError>().is_some());
     }
 
     fn pending_outcome(dry_run: bool) -> RegistryOutcome {

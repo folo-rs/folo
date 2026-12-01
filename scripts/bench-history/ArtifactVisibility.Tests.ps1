@@ -358,6 +358,29 @@ Describe 'GitHub artifact HTTP boundaries' {
         Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
     }
 
+    It 'retries a transient nested transport failure' {
+        $script:queries = 0
+        Mock Invoke-RestMethod -ModuleName ArtifactVisibility {
+            $script:queries++
+            if ($script:queries -eq 1) {
+                $inner = [IO.IOException]::new('connection reset by peer')
+                throw [InvalidOperationException]::new(
+                    'An error occurred while sending the request', $inner)
+            }
+            [pscustomobject]@{
+                total_count = 1
+                artifacts = @(Get-TestArtifact -Id 42)
+            }
+        }
+
+        {
+            Wait-GitHubRunArtifact -ApiUrl 'https://api.github.test' `
+                -Repository owner/repo -RunId 100 -GitHubToken token `
+                -ArtifactId 42 -Attempt 4 -DelaySeconds 1
+        } | Should -Not -Throw
+        Should -Invoke Invoke-RestMethod -ModuleName ArtifactVisibility -Times 2 -Exactly
+    }
+
     It 'does not retry permanent metadata status <StatusCode>' -ForEach @(
         @{ StatusCode = 401 }
         @{ StatusCode = 403 }
@@ -454,6 +477,25 @@ Describe 'Artifact transfer retry and completeness' {
         Should -Invoke Get-GitHubArtifactArchiveStatus -ModuleName ArtifactVisibility `
             -Times 2 -Exactly
         Should -Invoke Start-Sleep -ModuleName ArtifactVisibility -Times 1 -Exactly
+    }
+
+    It 'retries a nested archive transport failure' {
+        $script:checks = 0
+        Mock Get-GitHubArtifactArchiveStatus -ModuleName ArtifactVisibility {
+            $script:checks++
+            if ($script:checks -eq 1) {
+                $inner = [IO.IOException]::new('unexpected EOF')
+                throw [InvalidOperationException]::new(
+                    'An error occurred while sending the request', $inner)
+            }
+            return 302
+        }
+
+        Wait-GitHubArtifactArchiveRedirect -ApiUrl 'https://api.github.test' `
+            -Repository owner/repo -GitHubToken job-token -ArtifactIds 41 `
+            -Attempt 3 -DelaySeconds 0 | Should -BeTrue
+        Should -Invoke Get-GitHubArtifactArchiveStatus -ModuleName ArtifactVisibility `
+            -Times 2 -Exactly
     }
 
     It 'rejects missing or unexpected multi-artifact staging entries' {
