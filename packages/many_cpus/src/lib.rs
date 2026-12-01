@@ -166,7 +166,8 @@
 //!   does not affect the set of processors this package will use by default, though you can opt in to
 //!   this via [`.where_available_for_current_thread()`][crate::ProcessorSetBuilder::where_available_for_current_thread].
 //! * Any operating system enforced processor time quota is taken as the upper bound for the processor
-//!   count of the processor set returned by [`SystemHardware::processors()`].
+//!   count of the processor set returned by
+//!   [`SystemHardware::current().processors()`][crate::SystemHardware::processors].
 //! * Any other processor set can be opt-in quota-limited when building the processor set. For example, by calling `SystemHardware::current().all_processors().to_builder().enforce_resource_quota().take_all()`.
 //!
 //! See `examples/many_cpus_obey_job_resource_quota_windows.rs` for a Windows-specific example of processor
