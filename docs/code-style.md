@@ -235,6 +235,20 @@ Bad:
 pub use events::{Event, LocalEvent, EventPool, LocalEventPool};
 ```
 
+## Lint configuration
+
+Configure rustc, Clippy, rustdoc and Cargo lint enablement and levels in `Cargo.toml`.
+Use `[workspace.lints.*]` for workspace-wide policy and a package's `[lints]` table
+for package-specific policy.
+
+Do not enable named lints or select their levels through Just recipes, scripts, CI
+arguments, environment variables or source attributes. The `-D warnings` command-line
+gate enforces warnings as errors; it does not select which named lints run.
+
+If a toolchain cannot read a required manifest lint, defer that lint in `TODO.md`
+with the blocking toolchain version. Do not conceal the lint behind another
+workflow.
+
 ## Lint suppressions
 
 It is fine to suppress Clippy and compiler lints in the code if it is justified.
