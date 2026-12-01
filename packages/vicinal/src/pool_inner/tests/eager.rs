@@ -15,7 +15,6 @@ use ohno::ErrorExt;
 use testing::with_watchdog;
 
 use super::helpers::{affinity, assert_retained_scheduler, hardware, pin, regional_hardware};
-use crate::worker_policy::WorkerGroup;
 use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, PolicyKind, Pool};
 
 thread_local! {
@@ -96,13 +95,16 @@ fn assert_ready(kind: PolicyKind) {
         assert_eq!(threads.len(), expected.len());
         let worker_count = pool.inner.runtime.active_workers();
         assert_eq!(worker_count, expected.len());
-        assert_eq!(pool.inner.groups.initialized().count(), group_count);
+        let inspection = pool.inspect();
+        assert_eq!(inspection.groups().count(), group_count);
         assert_eq!(affinity(&hardware), BTreeSet::from([1]));
         assert!(!INITIALIZED.get());
+        for sample in inspection.groups() {
+            assert_eq!(sample.admitted_tasks(), 0);
+            assert_eq!(sample.regular_queue_len(), 0);
+            assert_eq!(sample.urgent_queue_len(), 0);
+        }
         for state in pool.inner.groups.initialized() {
-            assert_eq!(state.get_tasks_spawned(), 0);
-            assert!(state.regular_queue.lock().unwrap().is_empty());
-            assert!(state.urgent_queue.lock().unwrap().is_empty());
             assert!(state.task_pool.lock().unwrap().is_empty());
         }
 
@@ -203,10 +205,9 @@ fn assert_expansion(kind: PolicyKind) {
             assert_eq!(initialized.load(Ordering::Relaxed), expected_count);
         }
         assert_eq!(
-            pool.inner
-                .groups
-                .initialized()
-                .map(WorkerGroup::get_tasks_spawned)
+            pool.inspect()
+                .groups()
+                .map(|sample| sample.admitted_tasks())
                 .sum::<u64>(),
             4
         );
@@ -343,7 +344,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
         let worker_count = inner.runtime.active_workers();
         assert_eq!(worker_count, 2);
         let state = inner.groups.sole_state();
-        assert_eq!(state.get_tasks_spawned(), 0);
+        assert_eq!(pool.inspect().groups().next().unwrap().admitted_tasks(), 0);
         assert!(state.task_pool.lock().unwrap().is_empty());
 
         drop(pool);

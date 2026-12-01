@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
+#[cfg(any(test, feature = "introspection"))]
+use crate::PoolInspection;
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
 use crate::{BuildError, PanicFailures, PoolInner, Scheduler};
@@ -101,6 +103,17 @@ impl Pool {
     #[inline]
     pub fn scheduler(&self) -> Scheduler {
         Scheduler::new(Arc::clone(&self.inner))
+    }
+
+    /// Captures pool properties and the current worker-group membership.
+    ///
+    /// Enable the `introspection` feature to use this method. The returned value resamples
+    /// numeric group observations on each [`PoolInspection::groups`] pass while retaining the
+    /// membership captured by this call.
+    #[cfg(any(test, feature = "introspection"))]
+    #[must_use]
+    pub fn inspect(&self) -> PoolInspection<'_> {
+        PoolInspection::new(&self.inner)
     }
 }
 

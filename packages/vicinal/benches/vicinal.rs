@@ -1,5 +1,7 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
+#[cfg(feature = "introspection")]
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -19,6 +21,10 @@ use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::Pool;
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
+#[cfg(feature = "introspection")]
+use vicinal::worker_policy::{
+    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+};
 
 #[global_allocator]
 static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator);
@@ -41,6 +47,14 @@ const WORK_SEED: u32 = 42;
 /// Standard LCG parameters provide inexpensive deterministic arithmetic.
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
+
+/// Exercises the meaningful low and high registry sizes without an oversized routine workload.
+#[cfg(feature = "introspection")]
+const INSPECTION_GROUP_COUNTS: [usize; 2] = [1, 64];
+
+/// Reserves enough output for all exported fields without growing the reusable benchmark buffer.
+#[cfg(feature = "introspection")]
+const INSPECTION_EXPORT_BYTES_PER_GROUP: usize = 128;
 
 /// A small, deterministic, CPU-only stand-in for a real task body.
 ///
@@ -76,8 +90,146 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
+    #[cfg(feature = "introspection")]
+    inspection(criterion, &allocs, &times);
 
     // The sessions emit their summaries and JSON after every group has completed.
+}
+
+/// Creates worker groups for inspection without starting worker threads.
+#[cfg(feature = "introspection")]
+#[derive(Debug)]
+struct InspectionPolicy {
+    group_count: usize,
+}
+
+#[cfg(feature = "introspection")]
+impl WorkerPolicy for InspectionPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let mut route = None;
+        for index in 0..self.group_count {
+            let group = context.groups().add(format!("inspection-{index}"));
+            if route.is_none() {
+                route = Some(group.id());
+            }
+        }
+        Ok(InspectionBoundPolicy {
+            route: route.expect("inspection fixtures always contain at least one group"),
+        })
+    }
+}
+
+/// Retains one valid route while leaving all benchmark groups worker-free.
+#[cfg(feature = "introspection")]
+#[derive(Debug)]
+struct InspectionBoundPolicy {
+    route: WorkerGroupId,
+}
+
+#[cfg(feature = "introspection")]
+impl BoundPolicy for InspectionBoundPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        self.route
+    }
+}
+
+/// Measures capture and export separately while sharing pool setup across all batches.
+#[cfg(feature = "introspection")]
+fn inspection(criterion: &mut Criterion, allocs: &AllocSession, times: &TimeSession) {
+    let mut group = criterion.benchmark_group("vicinal/inspection");
+
+    for group_count in INSPECTION_GROUP_COUNTS {
+        let pool = Pool::builder()
+            .worker_policy(InspectionPolicy { group_count })
+            .build()
+            .unwrap();
+
+        let capture_name = format!("capture/groups_{group_count}");
+        let capture_id = format!("vicinal/inspection/{capture_name}");
+        let capture_alloc = allocs.operation(capture_id.clone());
+        let capture_time = times.operation(capture_id);
+        group.bench_function(capture_name, |b| {
+            b.iter_custom(|iterations| {
+                let _alloc_span = capture_alloc.measure_thread().iterations(iterations);
+                let _time_span = capture_time.measure_thread().iterations(iterations);
+                let start = Instant::now();
+
+                for _ in 0..iterations {
+                    let inspection = pool.inspect();
+                    black_box(&inspection);
+                    drop(inspection);
+                }
+
+                start.elapsed()
+            });
+        });
+
+        let numeric_name = format!("numeric/groups_{group_count}");
+        let numeric_id = format!("vicinal/inspection/{numeric_name}");
+        let numeric_alloc = allocs.operation(numeric_id.clone());
+        let numeric_time = times.operation(numeric_id);
+        group.bench_function(numeric_name, |b| {
+            b.iter_custom(|iterations| {
+                let _alloc_span = numeric_alloc.measure_thread().iterations(iterations);
+                let _time_span = numeric_time.measure_thread().iterations(iterations);
+                let start = Instant::now();
+
+                for _ in 0..iterations {
+                    let inspection = pool.inspect();
+                    for sample in inspection.groups() {
+                        black_box(sample.id());
+                        black_box(sample.worker_count());
+                        black_box(sample.regular_queue_len());
+                        black_box(sample.urgent_queue_len());
+                        black_box(sample.admitted_tasks());
+                    }
+                    drop(inspection);
+                }
+
+                start.elapsed()
+            });
+        });
+
+        let descriptions_name = format!("descriptions/groups_{group_count}");
+        let descriptions_id = format!("vicinal/inspection/{descriptions_name}");
+        let descriptions_alloc = allocs.operation(descriptions_id.clone());
+        let descriptions_time = times.operation(descriptions_id);
+        let mut output =
+            String::with_capacity(INSPECTION_EXPORT_BYTES_PER_GROUP.saturating_mul(group_count));
+        group.bench_function(descriptions_name, |b| {
+            b.iter_custom(|iterations| {
+                let _alloc_span = descriptions_alloc.measure_thread().iterations(iterations);
+                let _time_span = descriptions_time.measure_thread().iterations(iterations);
+                let start = Instant::now();
+
+                for _ in 0..iterations {
+                    output.clear();
+                    let inspection = pool.inspect();
+                    for sample in inspection.groups() {
+                        writeln!(
+                            output,
+                            "{:?}|{}|{}|{}|{}|{}",
+                            sample.id(),
+                            sample.description(),
+                            sample.worker_count(),
+                            sample.regular_queue_len(),
+                            sample.urgent_queue_len(),
+                            sample.admitted_tasks(),
+                        )
+                        .unwrap();
+                    }
+                    black_box(output.as_str());
+                    drop(inspection);
+                }
+
+                start.elapsed()
+            });
+        });
+
+        drop(pool);
+    }
+
+    group.finish();
 }
 
 /// Separates pool construction from the first joined task on a fresh pool.

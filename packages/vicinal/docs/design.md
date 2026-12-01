@@ -57,6 +57,25 @@ The group can describe itself from creation, even before `bind()` returns. Diagn
 the description when they need it. Its text need not be unique or stay the same: only the
 `WorkerGroupId` identifies the group for routing.
 
+### Pool inspection
+
+The non-default `introspection` feature exposes observational pool snapshots through
+`Pool::inspect()`. A `PoolInspection` captures the pool identifier used by tracing, the configured
+or generated name, the current poisoned-state observation and the worker-group IDs present at
+capture time. It is a snapshot of membership and pool properties, not a worker-management API.
+
+`PoolInspection::groups()` streams `GroupSample` values for the same captured group IDs on every
+pass. Each pass resolves groups individually and resamples the participating-worker count,
+regular queue depth, urgent queue depth and cumulative admitted-task count. A yielded sample
+retains those numeric values; later observations use a new pass. Group descriptions remain
+borrowed formatters evaluated on demand, outside queue synchronization, and can change, be empty
+or duplicate without affecting group identity.
+
+Inspection cannot add workers, admit work, route tasks or change shutdown and failure ownership.
+`is_poisoned()` only observes the captured state: it neither takes the original infrastructure
+failure nor emits a report. The feature includes an admission counter and read path only when
+enabled. Default builds contain no additional task-path inspection work.
+
 To add a worker, the policy calls `WorkerGroup::add_worker()`, moves the returned `Worker`
 into its thread and calls the blocking `Worker::run()` method. Vicinal then owns task
 execution, worker initialization, failure containment and worker lifetime through shutdown.

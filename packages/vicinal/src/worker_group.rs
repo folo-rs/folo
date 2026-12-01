@@ -14,7 +14,9 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Condvar;
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "introspection"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -550,11 +552,6 @@ impl WorkerGroup {
     pub(crate) fn state(&self) -> &WorkerGroupState {
         &self.state
     }
-
-    #[cfg(test)]
-    pub(crate) fn get_tasks_spawned(state: &WorkerGroupState) -> u64 {
-        state.get_tasks_spawned()
-    }
 }
 
 impl Debug for WorkerGroup {
@@ -617,7 +614,8 @@ pub(crate) struct WorkerGroupState {
 
     pub(crate) task_pool: Mutex<MultiPool>,
     pub(crate) result_channel_pool: EventLake,
-    pub(crate) tasks_spawned: AtomicU64,
+    #[cfg(any(test, feature = "introspection"))]
+    pub(crate) admitted_tasks: AtomicU64,
 
     next_worker_index: AtomicU32,
     // Acquire observations in worker_count() pair with Release updates from worker threads.
@@ -656,7 +654,8 @@ impl WorkerGroupState {
             update_revision: AtomicUsize::new(0),
             task_pool: Mutex::new(MultiPool::new()),
             result_channel_pool: EventLake::new(),
-            tasks_spawned: AtomicU64::new(0),
+            #[cfg(any(test, feature = "introspection"))]
+            admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -686,10 +685,11 @@ impl WorkerGroupState {
         self.wake_event.notify(usize::MAX);
     }
 
-    pub(crate) fn record_task_spawned(&self) {
+    #[cfg(any(test, feature = "introspection"))]
+    pub(crate) fn record_task_admitted(&self) {
         // This is a value-only monotonic observation counter; no other state is published
         // through it, so Relaxed is sufficient.
-        self.tasks_spawned.fetch_add(1, Ordering::Relaxed);
+        self.admitted_tasks.fetch_add(1, Ordering::Relaxed);
     }
 
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
@@ -705,10 +705,16 @@ impl WorkerGroupState {
         drop(progress);
     }
 
-    #[cfg(test)]
-    pub(crate) fn get_tasks_spawned(&self) -> u64 {
-        // Pair with record_task_spawned(): tests inspect only the counter value.
-        self.tasks_spawned.load(Ordering::Relaxed)
+    #[cfg(any(test, feature = "introspection"))]
+    pub(crate) fn admitted_tasks(&self) -> u64 {
+        // Pair with record_task_admitted(): inspection reads only the counter value.
+        self.admitted_tasks.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(test, feature = "introspection"))]
+    pub(crate) fn worker_count(&self) -> usize {
+        // Participation publication uses Release, while this method only observes a snapshot.
+        self.worker_count.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

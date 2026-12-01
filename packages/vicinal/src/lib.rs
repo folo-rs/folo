@@ -107,6 +107,19 @@
 //! `Scheduler::spawn*` variant shares this claim. Dropping the pool does not propagate either the
 //! original or cleanup panics. A task panic remains a task result and does not poison the pool.
 //!
+//! # Inspecting a pool
+//!
+//! Enable the `introspection` feature to capture a pool inspection. The inspection retains the
+//! pool's identity, name and poisoned-state observation together with the worker groups that
+//! existed at capture time. A group pass samples worker participation, regular and urgent queue
+//! depths, and cumulative admitted tasks. Repeating a pass preserves membership while refreshing
+//! those numeric observations. Group descriptions format on demand, so their text can remain
+//! dynamic and is never used as an identity.
+//!
+//! Inspections are observational. They do not start or manage workers, admit work or change
+//! poisoning and failure ownership. The feature is disabled by default; its optional admission
+//! counter and read path are absent from disabled production builds.
+//!
 //! # Choosing a processor set
 //!
 //! The pool favors low latency for one task on an idle pool and assumes that tasks are usually
@@ -141,6 +154,8 @@ mod build_error;
 mod built_in_worker_policy;
 mod constants;
 mod group_id;
+#[cfg(any(test, feature = "introspection"))]
+mod inspection;
 mod join_handle;
 mod metrics;
 pub mod policies;
@@ -164,6 +179,8 @@ pub(crate) use built_in_worker_policy::PolicyKind;
 pub(crate) use built_in_worker_policy::{BuiltInWorkerPolicy, validate_eager_processors};
 pub(crate) use constants::NEVER_POISONED;
 pub(crate) use group_id::*;
+#[cfg(any(test, feature = "introspection"))]
+pub use inspection::*;
 pub use join_handle::*;
 pub use pool::*;
 pub(crate) use pool_inner::PoolInner;

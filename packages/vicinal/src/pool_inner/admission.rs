@@ -173,7 +173,8 @@ impl PoolInner {
 
         let diagnostic = match admitted {
             ControlFlow::Continue(()) => {
-                state.record_task_spawned();
+                #[cfg(any(test, feature = "introspection"))]
+                state.record_task_admitted();
                 state.wake_event.notify(1.additional());
                 catch_unwind(AssertUnwindSafe(|| {
                     trace!(
