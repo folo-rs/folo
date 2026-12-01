@@ -468,6 +468,19 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           just package="${{ needs.prepare.outputs.packages }}" test-benches
 
+      # Older Windows fails at loader time if capability-dependent CPU-set APIs enter the final PE
+      # import table. The linked release example exercises topology and pinning, while the checker
+      # inspects dumpbin's import sections rather than searching for dynamic resolver strings.
+      # Ref: .github/workflows/implementation.md#standard-validation-structure.
+      - name: Verify Windows release imports
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          just verify-windows-imports
+
       # Unix and Windows public APIs need separate checks; macOS adds no distinct public cfg here.
       # Ref: .github/workflows/design.md#external-type-surface.
       - name: Run check-external-types on ${{ matrix.platform }}

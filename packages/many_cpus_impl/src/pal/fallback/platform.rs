@@ -61,11 +61,11 @@ impl BuildTargetPlatform {
                     reason = "unrealistic to have more than u32::MAX processors"
                 )]
                 let id = id as ProcessorId;
-                #[cfg(test)]
+                #[cfg(any(test, all(windows, not(miri))))]
                 {
                     ProcessorFacade::Fallback(ProcessorImpl::new(id))
                 }
-                #[cfg(not(test))]
+                #[cfg(not(any(test, all(windows, not(miri)))))]
                 {
                     ProcessorFacade::Target(ProcessorImpl::new(id))
                 }

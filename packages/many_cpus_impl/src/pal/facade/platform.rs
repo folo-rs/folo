@@ -6,15 +6,19 @@ use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-util"))]
 use crate::fake::FakePlatform;
-#[cfg(test)]
+#[cfg(all(windows, not(miri)))]
+use crate::pal::fallback::BUILD_TARGET_PLATFORM as FALLBACK_BUILD_TARGET_PLATFORM;
+#[cfg(any(test, all(windows, not(miri))))]
 use crate::pal::fallback::BuildTargetPlatform as FallbackPlatform;
+#[cfg(all(windows, not(miri)))]
+use crate::pal::windows::BuildTargetBindings;
 use crate::pal::{BUILD_TARGET_PLATFORM, BuildTargetPlatform, Platform, ProcessorFacade};
 
 #[derive(Clone)]
 pub(crate) enum PlatformFacade {
     Target(&'static BuildTargetPlatform),
 
-    #[cfg(test)]
+    #[cfg(any(test, all(windows, not(miri))))]
     Fallback(&'static FallbackPlatform),
 
     /// Fake hardware for the public test-util feature.
@@ -23,8 +27,24 @@ pub(crate) enum PlatformFacade {
 }
 
 impl PlatformFacade {
+    #[cfg(all(windows, not(miri)))]
+    pub(crate) fn target() -> Self {
+        Self::from_windows_native_support(BuildTargetBindings::supports_native_platform())
+    }
+
+    #[cfg(not(all(windows, not(miri))))]
     pub(crate) fn target() -> Self {
         Self::Target(&BUILD_TARGET_PLATFORM)
+    }
+
+    /// Converts the one-time Windows capability decision into the selected PAL facade.
+    #[cfg(all(windows, not(miri)))]
+    fn from_windows_native_support(native_supported: bool) -> Self {
+        if native_supported {
+            Self::Target(&BUILD_TARGET_PLATFORM)
+        } else {
+            Self::Fallback(&FALLBACK_BUILD_TARGET_PLATFORM)
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -46,7 +66,7 @@ impl Platform for PlatformFacade {
     fn get_all_processors(&self) -> nonempty::NonEmpty<ProcessorFacade> {
         match self {
             Self::Target(p) => p.get_all_processors(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.get_all_processors(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.get_all_processors(),
@@ -59,7 +79,7 @@ impl Platform for PlatformFacade {
     {
         match self {
             Self::Target(p) => p.pin_current_thread_to(processors),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.pin_current_thread_to(processors),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.pin_current_thread_to(processors),
@@ -69,7 +89,7 @@ impl Platform for PlatformFacade {
     fn current_processor_id(&self) -> crate::ProcessorId {
         match self {
             Self::Target(p) => p.current_processor_id(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.current_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.current_processor_id(),
@@ -79,7 +99,7 @@ impl Platform for PlatformFacade {
     fn max_processor_id(&self) -> crate::ProcessorId {
         match self {
             Self::Target(p) => p.max_processor_id(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.max_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_processor_id(),
@@ -89,7 +109,7 @@ impl Platform for PlatformFacade {
     fn max_memory_region_id(&self) -> crate::MemoryRegionId {
         match self {
             Self::Target(p) => p.max_memory_region_id(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.max_memory_region_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_memory_region_id(),
@@ -99,7 +119,7 @@ impl Platform for PlatformFacade {
     fn current_thread_processors(&self) -> nonempty::NonEmpty<crate::ProcessorId> {
         match self {
             Self::Target(p) => p.current_thread_processors(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.current_thread_processors(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.current_thread_processors(),
@@ -109,7 +129,7 @@ impl Platform for PlatformFacade {
     fn max_processor_time(&self) -> f64 {
         match self {
             Self::Target(p) => p.max_processor_time(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.max_processor_time(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_processor_time(),
@@ -119,7 +139,7 @@ impl Platform for PlatformFacade {
     fn active_processor_count(&self) -> usize {
         match self {
             Self::Target(p) => p.active_processor_count(),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(p) => p.active_processor_count(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.active_processor_count(),
@@ -138,10 +158,43 @@ impl Debug for PlatformFacade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Target(inner) => inner.fmt(f),
-            #[cfg(test)]
+            #[cfg(any(test, all(windows, not(miri))))]
             Self::Fallback(inner) => inner.fmt(f),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(inner) => inner.fmt(f),
         }
+    }
+}
+
+#[cfg(all(test, windows, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_uses_native_platform_when_capabilities_are_available() {
+        let platform = PlatformFacade::from_windows_native_support(true);
+
+        assert!(matches!(platform, PlatformFacade::Target(_)));
+    }
+
+    #[test]
+    fn windows_uses_fallback_platform_when_capabilities_are_unavailable() {
+        let platform = PlatformFacade::from_windows_native_support(false);
+
+        assert!(matches!(platform, PlatformFacade::Fallback(_)));
+    }
+
+    #[test]
+    fn fallback_selection_precedes_native_topology_discovery() {
+        let platform = PlatformFacade::from_windows_native_support(false);
+
+        let processors = platform.get_all_processors();
+
+        assert!(
+            processors
+                .iter()
+                .all(|processor| matches!(processor, ProcessorFacade::Fallback(_)))
+        );
     }
 }

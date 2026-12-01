@@ -10,3 +10,12 @@ enough in shape that the reasoning behind an individual platform implementation 
 platform's own document rather than here:
 
 * [Linux](linux.md)
+
+## Windows runtime selection
+
+The Windows implementation probes the required CPU-set functions and multi-group NUMA topology
+query when the real hardware singleton is initialized. The process caches the probe result and
+chooses either the native Windows PAL or the existing fallback PAL before either implementation
+enumerates topology. This keeps old Windows compatibility inside one binary and avoids
+capability-dependent imports of CPU-set functions from the executable's import table. Repeated
+hardware access reuses the selected platform and does not repeat availability checks.

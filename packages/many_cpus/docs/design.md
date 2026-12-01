@@ -5,6 +5,13 @@ callers can place work deliberately on specific hardware. This document covers t
 identity that the package attaches to a processor: what a caller can rely on and why the
 package draws the distinctions it does.
 
+## Platform fallback
+
+A single binary uses the native platform implementation when the operating system exposes all
+required hardware APIs. On systems without that support, including older Windows versions, the
+package selects its fallback implementation when hardware initialization begins. Callers can use
+the same API, although fallback processors do not represent native topology or pinning.
+
 ## Machine size
 
 The package imposes no ceiling of its own on how large a machine may be, within the range of

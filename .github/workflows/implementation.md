@@ -446,7 +446,13 @@ a skipped or absent selected required job.
 The `test-x64` matrix shares its Linux/Windows environment across coverage-instrumented tests,
 benchmark smoke tests and external-type checks. Test or upload failures do not suppress
 benchmark or external-type checks. Coverage reporting consumes successful measurement;
-uploading consumes the generated report.
+uploading consumes the generated report. The Windows leg additionally runs
+`just verify-windows-imports`, which builds the release `many_cpus_spawn_on_selected_processors`
+example and inspects the final PE import table with Visual Studio `dumpbin`. The checker fails on
+inspection errors or static imports of the CPU-set APIs that older Windows versions cannot load.
+It consumes structured import output rather than searching executable bytes, because the dynamic
+resolver intentionally embeds the procedure names as strings. Pester coverage uses the unchanged
+static-import shape to prove that each prohibited procedure would fail this gate.
 
 Only pull requests use affected-package and tooling-input selection. Pushes to `main` and
 scheduled/manual main runs use the full set without invoking delta.

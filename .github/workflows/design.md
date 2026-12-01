@@ -255,6 +255,10 @@ coverage includes architecture-gated paths as declared by its manifest. Platform
 (formatting, workflow validation, script tests) run on a single Linux runner because their result cannot
 vary by platform.
 
+The Windows x64 pass also inspects a representative release executable's final import table.
+Capability-dependent operating system entry points stay behind runtime resolution so the same
+binary can start on older Windows versions and select the fallback platform.
+
 Dev-profile Clippy, documentation builds, doctests and minimum-dependency compilation share
 the Linux, macOS and Windows matrix on pull requests, main pushes and scheduled/manual main
 runs. Documentation generation on each platform checks its platform-specific API surface,
