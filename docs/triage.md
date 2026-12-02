@@ -107,8 +107,10 @@ when investigating an invocation that ignores the setting. Do not include creden
 
 Require the intended Codecov operation's success, not just a green step: advisory
 test-result uploads can report success despite uploader errors. For notification
-release, confirm the expected Codecov pull request comment appears; a failed release
-can leave it absent even when `required-checks` passes.
+release on a pull request, confirm that the Codecov comment identifies the current
+PR head commit; an earlier comment can remain visible after a failed release. For
+pushes to `main` and scheduled or manual Deep validation, inspect the
+`coverage-notify` log and verify that the `send-notifications` command succeeded.
 
 ### Safeguards
 
