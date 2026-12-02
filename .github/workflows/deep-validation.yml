@@ -101,6 +101,22 @@ jobs:
 
   # Low-yield checks run at full workspace scope after the main-only plan gate.
   # Ref: .github/workflows/design.md#shallow-and-deep-validation.
+  audit:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-environment
+      - name: Audit dependencies
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          just audit
+
   build-release:
     needs: plan
     strategy:
@@ -288,7 +304,7 @@ jobs:
   report:
     # This is a normal failure-reporting job in the same run, including planning/setup failures.
     # Ref: .github/workflows/implementation.md#failure-reporting.
-    needs: [plan, standard, checks, build-release, run-examples, default-features-check, hack, machete, test-arm]
+    needs: [plan, standard, checks, audit, build-release, run-examples, default-features-check, hack, machete, test-arm]
     if: failure()
     runs-on: ubuntu-latest
     permissions:
