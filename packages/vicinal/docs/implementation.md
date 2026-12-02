@@ -23,8 +23,9 @@ the new handle before exposing the ID. The runtime has no role in routing identi
 The public APIs do not expose mutable queue or registry state.
 
 Introspection captures the registry's group identities by copying every ID once while holding the
-append-only registry lock. `PoolInspection` retains that vector, pool metadata and a shared
-registry borrow. It never snapshots `WorkerGroup` records or handles. Every `groups()` pass
+append-only registry lock. `PoolInspection` retains that vector, the pool name and poison
+observation, and a shared registry borrow. It never snapshots `WorkerGroup` records or handles.
+Every `groups()` pass
 streams the captured IDs, resolves one state at a time and returns a `GroupSample` after copying its
 numeric observations. The queue depths are sampled independently so inspection never holds one
 queue while waiting for the other. These observations are weakly consistent and may represent

@@ -131,8 +131,8 @@ waiting for them or interrupting a running task.
 ## Pool inspection
 
 The non-default `introspection` feature exposes `Pool::inspect()`. An inspection captures the
-pool's tracing identifier and name, an observational poisoned-state value, and the worker-group
-membership present at that moment. Groups added later appear only in later inspections.
+pool's name, an observational poisoned-state value, and the worker-group membership present at
+that moment. Groups added later appear only in later inspections.
 
 Each `PoolInspection::groups()` pass resamples participating workers, regular and urgent queue
 depths, and the cumulative number of admitted tasks. A worker participates after entering

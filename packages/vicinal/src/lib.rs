@@ -110,8 +110,8 @@
 //! # Inspecting a pool
 //!
 //! Enable the `introspection` feature to capture a pool inspection. The inspection retains the
-//! pool's identity, name and poisoned-state observation together with the worker groups that
-//! existed at capture time. A group pass samples worker participation, regular and urgent queue
+//! pool's name and poisoned-state observation together with the worker groups that existed at
+//! capture time. A group pass samples worker participation, regular and urgent queue
 //! depths, and cumulative admitted tasks. Repeating a pass preserves membership while refreshing
 //! those numeric observations. The fields of one sample are observed independently, so concurrent
 //! activity can make them represent different instants rather than one atomic snapshot. Group

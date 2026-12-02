@@ -119,9 +119,9 @@ processor count, supporting blocking workloads.
 ## Pool inspection
 
 The non-default `introspection` feature exposes observational pool snapshots through
-`Pool::inspect()`. A `PoolInspection` captures the pool identifier used by tracing, the configured
-or generated name, the current poisoned-state observation and the worker-group IDs present at
-capture time. It is a snapshot of membership and pool properties, not a worker-management API.
+`Pool::inspect()`. A `PoolInspection` captures the configured or generated name, the current
+poisoned-state observation and the worker-group IDs present at capture time. It is a snapshot of
+membership and pool properties, not a worker-management API.
 
 `PoolInspection::groups()` streams `GroupSample` values for the same captured group IDs on every
 pass. Each pass resolves groups individually and resamples the participating-worker count,

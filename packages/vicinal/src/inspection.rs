@@ -9,13 +9,12 @@ use std::iter::FusedIterator;
 use crate::worker_policy::{WorkerGroupId, WorkerGroups};
 use crate::{NEVER_POISONED, PoolInner, WorkerGroupState};
 
-/// A captured view of one pool's identity, state and worker-group membership.
+/// A captured view of one pool's name, state and worker-group membership.
 ///
 /// Membership and pool properties remain fixed for the lifetime of this value. Each
 /// [`Self::groups`] pass revisits that membership and samples fresh metrics. The inspection does
 /// not expose worker-management handles or permission to change the pool.
 pub struct PoolInspection<'a> {
-    id: u64,
     name: &'a str,
     poisoned: bool,
     /// Registry that owns the captured group state and remains borrowed by every sample.
@@ -27,19 +26,11 @@ pub struct PoolInspection<'a> {
 impl<'a> PoolInspection<'a> {
     pub(crate) fn new(inner: &'a PoolInner) -> Self {
         Self {
-            id: inner.pool_id,
             name: inner.runtime.pool_name(),
             poisoned: inner.runtime.is_poisoned(),
             groups: &inner.groups,
             group_ids: inner.groups.capture_ids(),
         }
-    }
-
-    /// Returns the pool identifier included in tracing events.
-    #[must_use]
-    #[inline]
-    pub fn id(&self) -> u64 {
-        self.id
     }
 
     /// Returns the pool name captured when this inspection was created.
@@ -85,7 +76,6 @@ impl Debug for PoolInspection<'_> {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct(type_name::<Self>())
-            .field("id", &self.id)
             .field("name", &self.name)
             .field("poisoned", &self.poisoned)
             .field("groups", &self.group_ids.len())
@@ -341,7 +331,6 @@ mod tests {
         let initial = inspection.groups().next().unwrap();
         let original_id = *route.get().unwrap();
 
-        assert_eq!(inspection.id(), pool.inner.pool_id);
         assert_eq!(inspection.name(), "inspectable");
         assert!(!inspection.is_poisoned());
         assert_eq!(initial.id(), original_id);
