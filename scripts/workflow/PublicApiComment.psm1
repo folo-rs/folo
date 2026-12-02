@@ -8,6 +8,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+Import-Module (Join-Path $PSScriptRoot '..\utility\Retry.psm1') -Force
+
 $script:PublicApiCommentMarker = '<!-- folo-public-api-diff:v1 -->'
 # These are internal input budgets, not limits advertised by cargo-public-api. The total cap
 # permits several substantial package reports in one artifact while bounding downloaded JSON.
@@ -17,6 +19,9 @@ $script:MaximumPackageOutputBytes = 2MB
 # This internal cap permits one worst-case accepted JSON report plus ZIP metadata and rejects
 # archives padded with unrelated data before the full download reaches disk.
 $script:MaximumArtifactArchiveBytes = 12MB
+# Match the existing operational allowance for one authenticated response, including headers
+# and body. This bound also applies after HttpCompletionOption::ResponseHeadersRead.
+$script:PublicApiTransferTimeout = [TimeSpan]::FromSeconds(120)
 # GitHub comment limits apply to the final body. Keep the normal rendered report below that
 # boundary and use the compact count-based fallback for exceptionally large API surfaces.
 # The 60 KiB presentation cutoff leaves about 4 KiB below the 64 KiB writer guard. The writer's
@@ -375,35 +380,48 @@ function Invoke-PublicApiGitHubJson {
         [hashtable] $Body
     )
 
+    if ($Method -ceq 'GET') {
+        $response = Invoke-GitHubApiRead -Endpoint $Endpoint
+        if ([string]::IsNullOrWhiteSpace($response.Body)) { return $null }
+        return ,(ConvertFrom-Json -InputObject $response.Body -AsHashtable -NoEnumerate)
+    }
     $arguments = @('api', $Endpoint, '--method', $Method)
     $inputJson = if ($null -ne $Body) {
         $Body | ConvertTo-Json -Depth 20 -Compress
     } else {
         $null
     }
-    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    try {
-        $PSNativeCommandUseErrorActionPreference = $false
-        $output = @(if ($null -ne $inputJson) {
-                $inputJson | & gh @arguments --input - 2>&1
-            } else {
-                & gh @arguments 2>&1
-            })
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+    $invoke = {
+        $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+        try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = @(if ($null -ne $inputJson) {
+                    $inputJson | & gh @arguments --input - 2>&1
+                } else {
+                    & gh @arguments 2>&1
+                })
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
+        }
+        if ($exitCode -ne 0) {
+            $text = $output -join "`n"
+            $failure = [InvalidOperationException]::new(
+                "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $text")
+            Add-RetryAfterRequirement -Exception $failure -Text $text
+            throw $failure
+        }
+        return ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     }
-    if ($exitCode -ne 0) {
-        throw "GitHub API request failed (exit $exitCode): $($arguments -join ' '): $($output -join "`n")"
-    }
-    $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
+    $text = & $invoke
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-    return ,($text | ConvertFrom-Json -AsHashtable -NoEnumerate)
+    $decoded = ConvertFrom-Json -InputObject $text -AsHashtable -NoEnumerate
+    return ,$decoded
 }
 
 function Get-PublicApiGitHubCollection {
-    # gh owns pagination. `--slurp` preserves page boundaries, allowing this module to flatten
-    # complete collections without a potentially non-progressing page loop.
+    # Reads one bounded page per request, following GitHub's Link header without parsing
+    # the special delimiter stream produced by `gh --paginate --slurp`.
     [CmdletBinding()]
     [OutputType([object[]])]
     param(
@@ -412,53 +430,135 @@ function Get-PublicApiGitHubCollection {
         [string] $ItemProperty
     )
 
-    $separator = if ($Endpoint.Contains('?')) { '&' } else { '?' }
-    $arguments = @(
-        'api'
-        "$Endpoint${separator}per_page=100"
-        '--method'
-        'GET'
-        '--paginate'
-        '--slurp'
-    )
-    foreach ($name in @($Field.Keys | Sort-Object)) {
-        $arguments += @('-f', "$name=$($Field[$name])")
-    }
-    $previousNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    try {
-        $PSNativeCommandUseErrorActionPreference = $false
-        $output = @(& gh @arguments 2>&1)
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $PSNativeCommandUseErrorActionPreference = $previousNativeErrorPreference
-    }
-    if ($exitCode -ne 0) {
-        throw "GitHub collection read failed (exit $exitCode): $($output -join "`n")"
-    }
-    $text = ($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
-    # -NoEnumerate preserves gh's outer --slurp array. Wrapping the result in @() here would
-    # add another array layer and make an object page look like an array page.
-    $pages = $text | ConvertFrom-Json -AsHashtable -NoEnumerate
-    return @(
-        foreach ($page in $pages) {
+    $items = [Collections.Generic.List[object]]::new()
+    $page = 1
+    while ($page -le 100) {
+        $fields = @{}
+        foreach ($name in $Field.Keys) { $fields[$name] = $Field[$name] }
+        $fields.per_page = 100
+        $fields.page = $page
+        $response = Invoke-GitHubApiRead -Endpoint $Endpoint -Field $fields
+        $pageValue = $response.Body | ConvertFrom-Json -AsHashtable -NoEnumerate
+        $pageItems = @(
             if ([string]::IsNullOrEmpty($ItemProperty)) {
-                $items = $page
+                if ($pageValue -isnot [array]) {
+                    throw "GitHub collection endpoint '$Endpoint' did not return an array."
+                }
+                $pageValue
             } else {
-                if ($page -isnot [hashtable] -or -not $page.ContainsKey($ItemProperty) -or
-                    $page[$ItemProperty] -isnot [array]) {
+                if ($pageValue -isnot [hashtable] -or
+                    -not $pageValue.ContainsKey($ItemProperty) -or
+                    $pageValue[$ItemProperty] -isnot [array]) {
                     throw "GitHub collection endpoint '$Endpoint' did not return array '$ItemProperty'."
                 }
-                $items = $page[$ItemProperty]
+                $pageValue[$ItemProperty]
             }
-            if ($items -isnot [array]) {
-                throw "GitHub collection endpoint '$Endpoint' returned a non-array page."
-            }
-            foreach ($item in $items) { $item }
-        }
-    )
+        )
+        foreach ($item in $pageItems) { $items.Add($item) }
+        $hasNext = $response.Headers -match '(?i)rel="next"'
+        if (-not $hasNext) { break }
+        $page++
+    }
+    if ($page -gt 100) { throw "GitHub collection '$Endpoint' exceeded its pagination bound." }
+    return $items.ToArray()
 }
 
 function Invoke-PublicApiBoundedGitHubDownload {
+    # Replays only the idempotent binary GET. A failed attempt removes its partial destination
+    # before the next transfer begins.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][long] $MaximumBytes
+    )
+
+    $request = @{
+        Endpoint = $Endpoint
+        Path = $Path
+        MaximumBytes = $MaximumBytes
+    }
+    return Invoke-WithRetry -Attempt 4 -DelaySeconds 3 -BackoffMultiplier 2 `
+        -MaxDelaySeconds 30 `
+        -RetryOn {
+            param($failure)
+            $status = $failure.Exception.Data['HttpStatusCode']
+            if ($null -ne $status -and
+                ($status -eq 408 -or $status -eq 429 -or $status -ge 500 -or
+                    ($status -eq 403 -and $failure.Exception.Data['RetryAfterRequired']))) {
+                return $true
+            }
+            return Test-TransientException $failure.Exception
+        } `
+        -Action { Invoke-PublicApiBoundedGitHubDownloadOnce @request }
+}
+
+function Open-PublicApiGitHubResponse {
+    # Performs the authenticated GitHub request and follows one storage redirect without
+    # forwarding authorization to the redirected host.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [string] $ApiUrl = $env:GITHUB_API_URL,
+        [string] $GitHubToken = $env:GH_TOKEN
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ApiUrl) -or
+        [string]::IsNullOrWhiteSpace($GitHubToken)) {
+        throw 'GitHub API URL and token are required for artifact download.'
+    }
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = $script:PublicApiTransferTimeout
+    $request = $null
+    $response = $null
+    try {
+        $request = [Net.Http.HttpRequestMessage]::new(
+            [Net.Http.HttpMethod]::Get, "$($ApiUrl.TrimEnd('/'))/$Endpoint")
+        $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new(
+            'Bearer', $GitHubToken)
+        $request.Headers.Accept.ParseAdd('application/vnd.github+json')
+        $request.Headers.Add('X-GitHub-Api-Version', '2022-11-28')
+        $request.Headers.UserAgent.ParseAdd('folo-public-api-publisher')
+        $response = $client.SendAsync(
+            $request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).
+            GetAwaiter().GetResult()
+        if ([int]$response.StatusCode -ge 300 -and [int]$response.StatusCode -lt 400) {
+            $location = $response.Headers.Location
+            if ($null -eq $location) {
+                throw 'GitHub artifact response omitted its redirect location.'
+            }
+            $response.Dispose()
+            $request.Dispose()
+            $location = if ($location.IsAbsoluteUri) {
+                $location
+            } else {
+                [uri]::new([uri]"$($ApiUrl.TrimEnd('/'))/", $location)
+            }
+            if ($location.Scheme -notin @('https')) {
+                throw 'GitHub artifact redirect must use HTTPS.'
+            }
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $location)
+            $request.Headers.UserAgent.ParseAdd('folo-public-api-publisher')
+            $response = $client.SendAsync(
+                $request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).
+                GetAwaiter().GetResult()
+        }
+        return [pscustomobject]@{
+            Client = $client
+            Request = $request
+            Response = $response
+        }
+    } catch {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $request) { $request.Dispose() }
+        $client.Dispose()
+        throw
+    }
+}
+
+function Invoke-PublicApiBoundedGitHubDownloadOnce {
     # Downloads GitHub binary output without a shell redirection layer. The stream copier enforces
     # the byte cap even when response metadata is absent or inaccurate, and kills a transfer that
     # crosses the trusted publisher's input budget.
@@ -466,66 +566,75 @@ function Invoke-PublicApiBoundedGitHubDownload {
     param(
         [Parameter(Mandatory)][string] $Endpoint,
         [Parameter(Mandatory)][string] $Path,
-        [Parameter(Mandatory)][long] $MaximumBytes,
-        [string] $Executable,
-        [string[]] $ArgumentList
+        [Parameter(Mandatory)][long] $MaximumBytes
     )
 
-    if (-not $PSBoundParameters.ContainsKey('Executable')) {
-        # PATH can expose multiple gh installations; preserve command lookup precedence.
-        $Executable = (Get-Command gh -CommandType Application -ErrorAction Stop |
-            Select-Object -First 1).Path
-    }
-
-    $arguments = if ($null -eq $ArgumentList) {
-        @('api', $Endpoint, '--method', 'GET')
-    } else {
-        $ArgumentList
-    }
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $Executable
-    foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
-    $start.UseShellExecute = $false
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $start
     $written = 0L
     $completed = $false
-    $started = $false
+    $opened = $null
+    $cancellation = $null
     try {
-        $started = $process.Start()
-        if (-not $started) { throw 'Could not start gh for artifact download.' }
-        $stderr = $process.StandardError.ReadToEndAsync()
-        $inputStream = $process.StandardOutput.BaseStream
-        $outputStream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $opened = Open-PublicApiGitHubResponse -Endpoint $Endpoint
+        $status = [int]$opened.Response.StatusCode
+        if ($status -lt 200 -or $status -ge 300) {
+            $detail = "HTTP/$($opened.Response.Version) $status $($opened.Response.ReasonPhrase)"
+            if ($opened.Response.Headers.RetryAfter) {
+                $retryAfter = $opened.Response.Headers.RetryAfter
+                $value = if ($retryAfter.Delta) {
+                    [int]$retryAfter.Delta.TotalSeconds
+                } else {
+                    $retryAfter.Date
+                }
+                $detail += "`nRetry-After: $value"
+            }
+            if ($opened.Response.Headers.Contains('X-RateLimit-Remaining')) {
+                $remaining = @(
+                    $opened.Response.Headers.GetValues('X-RateLimit-Remaining')
+                ) -join ', '
+                $detail += "`nX-RateLimit-Remaining: $remaining"
+            }
+            $failure = [InvalidOperationException]::new(
+                "GitHub artifact download failed: $detail")
+            $failure.Data['HttpStatusCode'] = $status
+            Add-RetryAfterRequirement -Exception $failure -Text $detail
+            throw $failure
+        }
+        $cancellation = [Threading.CancellationTokenSource]::new(
+            $script:PublicApiTransferTimeout)
+        $inputStream = $null
+        $outputStream = $null
         try {
+            $inputStream = $opened.Response.Content.ReadAsStreamAsync(
+                $cancellation.Token).GetAwaiter().GetResult()
+            $outputStream = [IO.File]::Open(
+                $Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
             $buffer = [byte[]]::new(65536)
-            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            while (($read = $inputStream.ReadAsync(
+                        $buffer, 0, $buffer.Length, $cancellation.Token).
+                    GetAwaiter().GetResult()) -gt 0) {
                 $written += $read
                 if ($written -gt $MaximumBytes) {
-                    $process.Kill($true)
                     throw "GitHub artifact download exceeded the $MaximumBytes byte limit."
                 }
-                $outputStream.Write($buffer, 0, $read)
+                $null = $outputStream.WriteAsync(
+                    $buffer, 0, $read).GetAwaiter().GetResult()
             }
+        } catch [OperationCanceledException] {
+            throw [TimeoutException]::new(
+                "GitHub artifact response body timed out after $($script:PublicApiTransferTimeout.TotalSeconds) seconds.",
+                $_.Exception)
         } finally {
-            $outputStream.Dispose()
-            $inputStream.Dispose()
-        }
-        $process.WaitForExit()
-        $errorText = $stderr.GetAwaiter().GetResult()
-        if ($process.ExitCode -ne 0) {
-            throw "GitHub artifact download failed (exit $($process.ExitCode)): $errorText"
+            if ($null -ne $outputStream) { $outputStream.Dispose() }
+            if ($null -ne $inputStream) { $inputStream.Dispose() }
         }
         $completed = $true
     } finally {
-        if ($started -and -not $process.HasExited) {
-            $process.Kill($true)
-            $process.WaitForExit()
+        if ($null -ne $opened) {
+            $opened.Response.Dispose()
+            if ($null -ne $opened.Request) { $opened.Request.Dispose() }
+            if ($null -ne $opened.Client) { $opened.Client.Dispose() }
         }
-        $process.Dispose()
+        if ($null -ne $cancellation) { $cancellation.Dispose() }
         if (-not $completed) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
     }
     return $written

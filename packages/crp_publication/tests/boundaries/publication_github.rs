@@ -1,14 +1,16 @@
 //! Real Git snapshots and loopback forge calls for tag failure and operator recovery.
 
-use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::{fs, thread};
 
 use crp_publication::publication::context::WorkflowRun;
 use crp_publication::publication::github::{Github, GithubOutcome, GithubState, reconcile_with};
 use crp_publication::publication::manifest::PublicationManifest;
 use crp_publication::publication::registry::RegistryClient;
 use serde_json::{Value, json};
-use tiny_http::{Method, Response, StatusCode};
+use tiny_http::{Header, Method, Response, StatusCode};
 
 use crate::git_fixture::Repository;
 use crate::http_fixture::HttpService;
@@ -18,6 +20,10 @@ use crate::http_fixture::HttpService;
 enum ReleaseCreation {
     Success,
     LostResponse,
+    AbsentTransient,
+    ExhaustedTransient,
+    ExcessiveRetryAfter,
+    FailedConfirmation,
     Rejected,
 }
 
@@ -201,6 +207,10 @@ fn existing_binary_tag_emits_only_incomplete_native_pairs_and_dry_run_never_crea
     for creation in [
         ReleaseCreation::Success,
         ReleaseCreation::LostResponse,
+        ReleaseCreation::AbsentTransient,
+        ReleaseCreation::ExhaustedTransient,
+        ReleaseCreation::ExcessiveRetryAfter,
+        ReleaseCreation::FailedConfirmation,
         ReleaseCreation::Rejected,
     ] {
         let repository = Repository::new();
@@ -238,12 +248,15 @@ pkg-fmt="zip"
             "binary":{"name":"tool-command","targets":["x86_64-pc-windows-msvc","x86_64-unknown-linux-gnu"]}}]
     })).unwrap()).unwrap();
         let created = Arc::new(Mutex::new(false));
+        let release_posts = Arc::new(Mutex::new(0));
         let tag_reads = Arc::new(Mutex::new(0));
         let service = HttpService::new({
             let created = Arc::clone(&created);
+            let release_posts = Arc::clone(&release_posts);
             let tag_reads = Arc::clone(&tag_reads);
             let source = source.clone();
             move |_, mut request| {
+                let mut retry_after = None;
                 let (status, body) = match request.url() {
                     "/index/to/ol/tool" => (200, json!({"name":"tool","vers":"1.0.0"})),
                     "/repos/example/releases" => (200, json!({"full_name":"example/releases"})),
@@ -261,7 +274,14 @@ pkg-fmt="zip"
                     "/repos/example/releases/releases/tags/tool-v1.0.0"
                         if !*created.lock().unwrap() =>
                     {
-                        (404, json!({}))
+                        let status = if creation == ReleaseCreation::FailedConfirmation
+                            && *release_posts.lock().unwrap() > 0
+                        {
+                            401
+                        } else {
+                            404
+                        };
+                        (status, json!({}))
                     }
                     "/repos/example/releases/releases/tags/tool-v1.0.0" => (
                         200,
@@ -269,16 +289,35 @@ pkg-fmt="zip"
                     ),
                     "/repos/example/releases/releases" => {
                         assert_eq!(request.method(), &Method::Post);
-                        assert!(!*created.lock().unwrap());
+                        let mut posts = release_posts.lock().unwrap();
+                        *posts += 1;
                         let mut body = String::new();
                         request.as_reader().read_to_string(&mut body).unwrap();
                         let body: Value = serde_json::from_str(&body).unwrap();
                         assert_eq!(body.get("tag_name").unwrap(), "tool-v1.0.0");
                         assert_eq!(body.get("target_commitish").unwrap(), &source);
-                        *created.lock().unwrap() = creation != ReleaseCreation::Rejected;
                         let status = match creation {
-                            ReleaseCreation::Success => 201,
-                            ReleaseCreation::LostResponse => 502,
+                            ReleaseCreation::AbsentTransient if *posts == 1 => {
+                                retry_after = Some("0");
+                                503
+                            }
+                            ReleaseCreation::Success | ReleaseCreation::AbsentTransient => {
+                                *created.lock().unwrap() = true;
+                                201
+                            }
+                            ReleaseCreation::LostResponse => {
+                                *created.lock().unwrap() = true;
+                                502
+                            }
+                            ReleaseCreation::ExhaustedTransient
+                            | ReleaseCreation::FailedConfirmation => {
+                                retry_after = Some("0");
+                                503
+                            }
+                            ReleaseCreation::ExcessiveRetryAfter => {
+                                retry_after = Some("61");
+                                503
+                            }
                             ReleaseCreation::Rejected => 403,
                         };
                         (
@@ -309,12 +348,12 @@ pkg-fmt="zip"
                     ),
                     path => panic!("Unexpected forge request: {path}"),
                 };
-                request
-                    .respond(
-                        Response::from_string(body.to_string())
-                            .with_status_code(StatusCode(status)),
-                    )
-                    .unwrap();
+                let mut response =
+                    Response::from_string(body.to_string()).with_status_code(StatusCode(status));
+                if let Some(retry_after) = retry_after {
+                    response.add_header(Header::from_bytes("Retry-After", retry_after).unwrap());
+                }
+                request.respond(response).unwrap();
             }
         });
         let registry = RegistryClient::with_endpoint(
@@ -372,7 +411,19 @@ pkg-fmt="zip"
             &github,
         )
         .unwrap();
-        if creation == ReleaseCreation::Rejected {
+        let expected_posts = match creation {
+            ReleaseCreation::AbsentTransient => 2,
+            ReleaseCreation::ExhaustedTransient => 3,
+            _ => 1,
+        };
+        assert_eq!(*release_posts.lock().unwrap(), expected_posts);
+        if matches!(
+            creation,
+            ReleaseCreation::ExhaustedTransient
+                | ReleaseCreation::ExcessiveRetryAfter
+                | ReleaseCreation::FailedConfirmation
+                | ReleaseCreation::Rejected
+        ) {
             assert_ne!(result.errors, Vec::<String>::new());
             assert!(result.batches.is_empty());
             assert_eq!(result.packages.first().unwrap().state, GithubState::Failed);
@@ -602,6 +653,114 @@ fn github_tag_resolution_rejects_cycles_missing_objects_and_invalid_identities()
     assert!(!format!("{privileged:?}").contains("credential-canary"));
     let context = serde_json::from_value(json!({"run_id":123,"run_attempt":1})).unwrap();
     github.report_failure(context, "failure").unwrap_err();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
+fn lost_tag_observation_is_retried_without_any_write() {
+    let reads = Arc::new(Mutex::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn({
+        let reads = Arc::clone(&reads);
+        move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "tag request closed before CRLF CRLF");
+                    request.extend_from_slice(buffer.get(..read).unwrap());
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                let request_line = request.lines().next().unwrap();
+                assert!(
+                    request_line.starts_with("GET "),
+                    "an observation retry must not write: {request_line}"
+                );
+                if request_line.starts_with("GET /repos/example/releases/git/ref/tags/") {
+                    let mut reads = reads.lock().unwrap();
+                    *reads += 1;
+                    if *reads == 1 {
+                        stream.shutdown(std::net::Shutdown::Both).unwrap();
+                        continue;
+                    }
+                    let body = json!({
+                        "object":{"type":"commit","sha":"a".repeat(40)}
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                } else if request_line.starts_with("GET /repos/example/releases ") {
+                    let body = json!({"full_name":"example/releases"}).to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                } else {
+                    panic!("Unexpected forge operation: {request_line}");
+                }
+            }
+        }
+    });
+    let github = Github::with_endpoint(
+        &endpoint,
+        "example/releases",
+        Some("fixture".to_owned()),
+        &crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+
+    assert_eq!(github.tag("tool-v1.0.0").unwrap(), Some("a".repeat(40)));
+    assert_eq!(*reads.lock().unwrap(), 2);
+    server.join().unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Uses a loopback HTTP service")]
+fn exhausted_user_rate_limit_is_not_an_installation_token() {
+    let user_reads = Arc::new(Mutex::new(0));
+    let service = HttpService::new({
+        let user_reads = Arc::clone(&user_reads);
+        move |_, request| {
+            let response = match request.url() {
+                "/repos/example/releases" => {
+                    Response::from_string(json!({"full_name":"example/releases"}).to_string())
+                }
+                "/user" => {
+                    *user_reads.lock().unwrap() += 1;
+                    Response::from_string(json!({"message":"API rate limit exceeded"}).to_string())
+                        .with_status_code(StatusCode(403))
+                        .with_header(Header::from_bytes("x-ratelimit-remaining", "0").unwrap())
+                }
+                path => panic!("Rate limit failure must stop before {path}"),
+            };
+            request.respond(response).unwrap();
+        }
+    });
+    let github = Github::with_endpoint(
+        service.url(),
+        "example/releases",
+        Some("fixture".to_owned()),
+        &crp_publication::PublicationOutput::new("1.2.3", false, Arc::new(crp_diag::Discard)),
+    )
+    .unwrap();
+    let context = serde_json::from_value(json!({"run_id":123,"run_attempt":1})).unwrap();
+
+    github.report_failure(context, "failure").unwrap_err();
+    assert_eq!(*user_reads.lock().unwrap(), 1);
 }
 
 #[test]

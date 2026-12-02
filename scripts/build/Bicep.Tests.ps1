@@ -66,4 +66,30 @@ Describe 'Bicep installation reuse' {
             }
         }
     }
+
+    Describe 'Bicep download policy' {
+        InModuleScope Bicep {
+            It 'retains structured throttling metadata from the download response' {
+                Mock Invoke-WebRequest {
+                    [pscustomobject]@{
+                        StatusCode = 403
+                        StatusDescription = 'Forbidden'
+                        Headers = @{ 'Retry-After' = '60' }
+                    }
+                }
+
+                $failure = {
+                    Save-FoloBicepDownload -Uri 'https://github.test/bicep' `
+                        -Path (Join-Path $TestDrive bicep)
+                } | Should -Throw -PassThru
+                $failure.Exception.Data['HttpStatusCode'] | Should -Be 403
+                $failure.Exception.Data['RetryAfterRequired'] | Should -BeTrue
+                $failure.Exception.Data['RetryAfterSeconds'] | Should -Be 60
+                Test-FoloBicepDownloadRetry -Failure $failure | Should -BeTrue
+                Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+                    $PassThru -and $SkipHttpErrorCheck
+                }
+            }
+        }
+    }
 }

@@ -1,19 +1,21 @@
 use std::any::type_name;
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fmt, thread};
 
-use crp_native::command::{cancelled, capture};
+use crp_native::command::{cancelled, capture, captured_output};
 use crp_native::{Native, SourceProvider};
 use ohno::AppError;
+use reqwest::StatusCode;
 
 use crate::PublicationOutput;
 use crate::publication::binaries::model::Release;
 use crate::publication::binaries::{Asset, Binary};
 
-// Retry idempotent GitHub commands briefly within their caller's deadline. Tag reconciliation
-// separately refreshes candidate source evidence between its write attempts.
+// Retry transient failures from idempotent GitHub commands briefly within their caller's
+// deadline. Tag reconciliation separately refreshes candidate source evidence between writes.
 const GITHUB_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 // Initial discovery is a short operation with a conservative allowance for slow native startup.
@@ -114,6 +116,7 @@ impl Github {
                 Err(error)
                     if !cancelled()
                         && attempt < GITHUB_ATTEMPTS
+                        && transient_process_error(&error)
                         && Native::deadline_after(RETRY_DELAY) < deadline =>
                 {
                     self.output.line(format_args!(
@@ -163,26 +166,120 @@ impl SourceProvider for Github {
             environment.push(("GH_TOKEN", token));
         }
 
-        capture(
-            OsStr::new("git"),
-            &crp_native::command::strings(&[
-                "-c",
-                "credential.helper=",
-                "-c",
-                "credential.helper=!gh auth git-credential",
-                "fetch",
-                "--no-tags",
-                &format!("https://github.com/{}.git", self.repository),
-                commit,
-            ]),
-            controller,
-            &environment,
-            self.output.diagnostics(),
-            deadline,
-        )?;
-        Ok(())
+        let arguments = crp_native::command::strings(&[
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            "fetch",
+            "--no-tags",
+            &format!("https://github.com/{}.git", self.repository),
+            commit,
+        ]);
+        for attempt in 1..=GITHUB_ATTEMPTS {
+            match capture(
+                OsStr::new("git"),
+                &arguments,
+                controller,
+                &environment,
+                self.output.diagnostics(),
+                deadline,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if !cancelled()
+                        && attempt < GITHUB_ATTEMPTS
+                        && transient_process_error(&error)
+                        && Native::deadline_after(RETRY_DELAY) < deadline =>
+                {
+                    self.output.line(format_args!(
+                        "Git source fetch attempt {attempt} failed; retrying transient request: {error}"
+                    ));
+                    thread::sleep(RETRY_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the final fetch attempt returns")
     }
 }
+
+fn transient_process_error(error: &AppError) -> bool {
+    if let Some((stdout, stderr)) = captured_output(error) {
+        return transient_process_diagnostics(&format!("{stdout}\n{stderr}"));
+    }
+    error.find_source::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::TimedOut
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+        )
+    })
+}
+
+fn transient_process_diagnostics(diagnostics: &str) -> bool {
+    let text = diagnostics.to_ascii_lowercase();
+    if let Some(status) = process_http_status(&text) {
+        return status == StatusCode::REQUEST_TIMEOUT.as_u16()
+            || StatusCode::from_u16(status).is_ok_and(|status| status.is_server_error());
+    }
+    [
+        "timed out",
+        "service unavailable",
+        "bad gateway",
+        "gateway time-out",
+        "gateway timeout",
+        "temporarily unavailable",
+        "connection reset",
+        "connection refused",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "tls handshake",
+        "unexpected eof",
+        "early eof",
+        "transfer closed with outstanding read data remaining",
+        "input/output error",
+        "i/o error",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// Extracts an explicit status from process diagnostics before considering fallback phrases.
+fn process_http_status(text: &str) -> Option<u16> {
+    const MARKER: &str = "the requested url returned error:";
+    if let Some((_, suffix)) = text.split_once(MARKER) {
+        return process_status_token(suffix.split_whitespace().next()?);
+    }
+    if let Some((_, suffix)) = text.split_once("http ") {
+        return process_status_token(suffix.split_whitespace().next()?);
+    }
+    if let Some((_, suffix)) = text.split_once("http/") {
+        let mut fields = suffix.split_whitespace();
+        let version = fields.next()?;
+        if version
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        {
+            return process_status_token(fields.next()?);
+        }
+    }
+    None
+}
+
+fn process_status_token(value: &str) -> Option<u16> {
+    value
+        .trim_end_matches(|character: char| !character.is_ascii_digit())
+        .parse()
+        .ok()
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -225,12 +322,12 @@ mod tests {
         let error = peel_tag(
             "release",
             json!({"object":{"type":"tag","sha":"a".repeat(40)}}),
-            |_| Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
+            |_| Err(io::Error::from(ErrorKind::ConnectionRefused).into()),
         )
         .unwrap_err();
         assert_eq!(
             error.find_source::<io::Error>().unwrap().kind(),
-            io::ErrorKind::ConnectionRefused
+            ErrorKind::ConnectionRefused
         );
         peel_tag("release", json!({}), |_| panic!()).unwrap_err();
     }
@@ -263,5 +360,37 @@ mod tests {
         );
         assert!(Github::upload_token(Some(" ".into()), Some("\t".into())).is_none());
         assert!(Github::upload_token(None, None).is_none());
+    }
+
+    #[test]
+    fn process_retries_preserve_permanent_command_failures() {
+        for message in [
+            "HTTP 503 Service Unavailable",
+            "HTTP 503: Service Unavailable",
+            "The requested URL returned error: 503",
+            "early EOF",
+            "transfer closed with outstanding read data remaining",
+            "connection reset by peer",
+            "unexpected EOF",
+            "Input/output error (os error 5)",
+        ] {
+            assert!(transient_process_diagnostics(message));
+        }
+        for message in [
+            "HTTP 401 Bad credentials",
+            "gh: failure (HTTP 404)",
+            "The requested URL returned error: 429",
+            "HTTP 404 Not Found",
+            "The requested URL returned error: 404",
+            "RPC failed; HTTP 403",
+            "HTTP 403 Forbidden: https://github.com/example/timeout",
+            "HTTP 422 Validation Failed",
+            "release already exists",
+        ] {
+            assert!(!transient_process_diagnostics(message));
+        }
+        assert!(transient_process_error(
+            &io::Error::from(ErrorKind::ConnectionReset).into()
+        ));
     }
 }

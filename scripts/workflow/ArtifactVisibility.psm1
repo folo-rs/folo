@@ -112,6 +112,11 @@ function Invoke-GitHubArtifactRestMethod {
                     -Message "GitHub artifact request failed with HTTP $status." `
                     -InnerException $_.Exception)
         }
+        if ($null -eq $status -and (Test-TransientException -Exception $_.Exception)) {
+            throw (Get-GitHubArtifactTransientError `
+                    -Message "GitHub artifact request failed before returning a response." `
+                    -InnerException $_.Exception)
+        }
         throw
     }
 }
@@ -459,7 +464,9 @@ function Wait-GitHubRunArtifact {
                 'ArtifactRequestTransient'
             )) {
             throw [System.InvalidOperationException]::new(
-                "$selector did not become visible after $Attempt attempts in workflow run $RunId."
+                "$selector did not become visible after $Attempt attempts in workflow run ${RunId}: " +
+                    "$($_.Exception.Message)",
+                $_.Exception
             )
         }
         throw
@@ -525,7 +532,17 @@ function Wait-GitHubArtifactArchiveRedirect {
     foreach ($id in $ArtifactIds) {
         $uri = "$($ApiUrl.AbsoluteUri.TrimEnd('/'))/repos/$Repository/actions/artifacts/$id/zip"
         for ($n = 1; $n -le $Attempt; $n++) {
-            $status = Get-GitHubArtifactArchiveStatus -Uri $uri -Headers $headers
+            try {
+                $status = Get-GitHubArtifactArchiveStatus -Uri $uri -Headers $headers
+            }
+            catch {
+                if ($n -lt $Attempt -and (Test-TransientException -Exception $_.Exception)) {
+                    Write-Warning "Archive GET for artifact $id in $Repository failed transiently: $($_.Exception.Message). Retrying in $DelaySeconds seconds."
+                    Start-Sleep -Seconds $DelaySeconds
+                    continue
+                }
+                throw
+            }
             if ($status -eq 302) { break }
 
             $detail = "Archive GET for artifact $id in $Repository returned HTTP $status " +

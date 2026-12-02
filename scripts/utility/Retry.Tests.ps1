@@ -86,6 +86,49 @@ Describe 'Invoke-WithRetry' {
             Should -Throw
         Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly
     }
+
+    It 'honors a bounded retry-after minimum carried by the failure' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 2 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterSeconds'] = 17
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 2
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly `
+            -ParameterFilter { $Seconds -eq 17 }
+    }
+
+    It 'does not replay when retry-after exceeds the retry budget' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 3 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterSeconds'] = 60
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 1
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
+
+    It 'does not replay an unavailable retry minimum' {
+        $script:calls = 0
+        {
+            Invoke-WithRetry -Attempt 3 -DelaySeconds 3 -MaxDelaySeconds 30 -Action {
+                $script:calls++
+                $failure = [InvalidOperationException]::new('HTTP 429')
+                $failure.Data['RetryAfterRequired'] = $true
+                throw $failure
+            }
+        } | Should -Throw
+        $script:calls | Should -Be 1
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
 }
 
 Describe 'Test-TransientFailure' {
@@ -97,8 +140,15 @@ Describe 'Test-TransientFailure' {
         Test-TransientFailure -Message 'GraphQL: rate limit exceeded' | Should -BeTrue
     }
 
+    It 'treats an explicit HTTP 429 as transient' {
+        Test-TransientFailure -Message 'gh: Too Many Requests (HTTP 429)' | Should -BeTrue
+        Test-TransientFailure -Message 'HTTP/2.0 429 Too Many Requests' | Should -BeTrue
+        Test-TransientFailure -Message 'HTTP/1.1 503 Service Unavailable' | Should -BeTrue
+    }
+
     It 'treats a dropped connection as transient' {
         Test-TransientFailure -Message 'error: connection reset by peer' | Should -BeTrue
+        Test-TransientFailure -Message 'The response ended prematurely.' | Should -BeTrue
     }
 
     It 'treats a runner disk I/O error as transient' {
@@ -115,5 +165,113 @@ Describe 'Test-TransientFailure' {
 
     It 'treats an empty message as non-transient' {
         Test-TransientFailure -Message '' | Should -BeFalse
+    }
+}
+
+Describe 'Test-TransientException' {
+    It 'recognizes a transient nested exception under a generic outer request error' {
+        $inner = [IO.IOException]::new('The operation was reset')
+        $inner = [InvalidOperationException]::new('connection reset by peer', $inner)
+        $outer = [InvalidOperationException]::new(
+            'An error occurred while sending the request',
+            $inner)
+        Test-TransientException -Exception $outer | Should -BeTrue
+    }
+
+    It 'recognizes a typed truncated HTTP body' {
+        $inner = [Net.Http.HttpIOException]::new(
+            [Net.Http.HttpRequestError]::ResponseEnded, 'body ended early')
+        $outer = [InvalidOperationException]::new('request failed', $inner)
+        Test-TransientException -Exception $outer | Should -BeTrue
+    }
+
+    Describe 'GitHub Retry-After metadata' {
+        It 'separates one response body from its headers' {
+            $response = Split-GitHubHttpText -Text "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"
+            $response.Headers | Should -Match 'HTTP/2.0 200 OK'
+            $response.Body | Should -BeExactly '{"ok":true}'
+        }
+
+        It 'marks HTTP dates and unknown secondary limits as unreplayable' {
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 429 Too Many Requests`nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 429 Too Many Requests`nRetry-After: 999999999999999999999999"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+            $failure = [InvalidOperationException]::new('HTTP 403')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 403 Forbidden`n`nsecondary rate limit"
+            $failure.Data['RetryAfterSeconds'] | Should -Be 60
+        }
+
+        It 'blocks exhausted primary quotas without a retry minimum' {
+            $failure = [InvalidOperationException]::new('HTTP 403')
+            Add-RetryAfterRequirement -Exception $failure `
+                -Text "HTTP/2.0 403 Forbidden`nRetry-After: 10`nX-RateLimit-Remaining: 0"
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -BeNullOrEmpty
+        }
+
+        It 'requires the bounded fallback for a versionless HTTP 429' {
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            Add-RetryAfterRequirement -Exception $failure -Text 'HTTP 429 Too Many Requests'
+            $failure.Data['HttpStatusCode'] | Should -Be 429
+            $failure.Data['RetryAfterRequired'] | Should -BeTrue
+            $failure.Data['RetryAfterSeconds'] | Should -Be 60
+        }
+    }
+
+    It 'does not classify a permanent nested exception as transient' {
+        $inner = [InvalidOperationException]::new('HTTP 404 Not Found')
+        $outer = [InvalidOperationException]::new('Request failed', $inner)
+        Test-TransientException -Exception $outer | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-GitHubApiRead' {
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
+
+    It 'does not feed successful stderr diagnostics into the response parser' {
+        $global:LASTEXITCODE = 0
+        Mock gh -ModuleName Retry {
+            $global:LASTEXITCODE = 0
+            $diagnostic = [Management.Automation.ErrorRecord]::new(
+                [InvalidOperationException]::new('diagnostic canary'),
+                'DiagnosticCanary',
+                [Management.Automation.ErrorCategory]::NotSpecified,
+                $null)
+            @(
+                $diagnostic
+                "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n[`"value`"]"
+            )
+        }
+
+        $response = Invoke-GitHubApiRead 'repos/example/repository'
+        $response.Headers | Should -Match 'HTTP/2.0 200 OK'
+        $response.Body | Should -Be '["value"]'
+    }
+
+    It 'retries a bounded secondary-limit response without relying on its message text' {
+        $script:calls = 0
+        Mock gh -ModuleName Retry {
+            $script:calls++
+            $global:LASTEXITCODE = if ($script:calls -eq 1) { 1 } else { 0 }
+            if ($script:calls -eq 1) {
+                return "HTTP/2.0 403 Forbidden`r`nRetry-After: 10`r`n`r`n{}"
+            }
+            "HTTP/2.0 200 OK`r`nContent-Type: application/json`r`n`r`n{}"
+        }
+
+        Invoke-GitHubApiRead 'repos/example/repository'
+        $script:calls | Should -Be 2
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 1 -Exactly `
+            -ParameterFilter { $Seconds -eq 10 }
     }
 }
