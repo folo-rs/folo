@@ -332,6 +332,10 @@ reuses the same graph through Standard and forwards its required token permissio
 pushes and scheduled/manual main calls select full scope; PRs combine explicit fixture/tooling
 paths with Cargo delta's transitive impact on the CLI, companion and faker consumers. Private
 CBH partitions and lower-level libraries therefore need no duplicated path/package inventory.
+The hosted calls cover the fixture's executable inputs, the Standard and canary workflow
+definitions, the actions they exercise, and their runtime configuration and verification helpers.
+Changes confined to general CI planning, helper tests or the Deep caller retain the local
+fixture preflight without allocating hosted collection runners.
 The path plan records credential eligibility separately from relevance. Forks never call Azure;
 they still execute the selected credential-free preflight. The merge queue retains its separate
 shallow graph and the same required-check context, without this runtime canary.
