@@ -306,8 +306,9 @@
 //!
 //! ## Unsupported platforms
 //!
-//! On operating systems without native support (such as macOS, BSD variants, etc.), this package
-//! provides a fallback implementation that allows code to compile and run with graceful degradation:
+//! On operating systems without native support (such as older Windows versions, macOS, BSD
+//! variants, etc.), this package provides a fallback implementation that allows code to compile
+//! and run with graceful degradation:
 //!
 //! * Processor count is determined via `std::thread::available_parallelism()`
 //! * All processors are simulated as being in a single memory region (region 0)

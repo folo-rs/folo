@@ -2,7 +2,7 @@
 name = "region_local"
 description = "Isolated variable storage per memory region, similar to `thread_local_rc!`"
 publish = true
-version = "1.0.49"
+version = "1.0.50"
 
 authors.workspace = true
 edition.workspace = true

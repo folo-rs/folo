@@ -23,8 +23,8 @@ pub(crate) enum BindingsFacade {
 }
 
 impl BindingsFacade {
-    pub(crate) const fn target() -> Self {
-        Self::Target(&BuildTargetBindings)
+    pub(crate) fn target() -> Option<Self> {
+        BuildTargetBindings::target().map(Self::Target)
     }
 
     #[cfg(test)]

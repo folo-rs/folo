@@ -27,20 +27,20 @@ azure_core = { version = "1.0.0", default-features = false }
 azure_identity = { version = "1.0.0", default-features = false }
 azure_storage_blob = { version = "1.0.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-cbh_analyze = { version = "=0.7.7", path = "packages/cbh_analyze", default-features = false }
-cbh_cli = { version = "=0.7.7", path = "packages/cbh_cli", default-features = false }
-cbh_codec = { version = "=0.7.7", path = "packages/cbh_codec", default-features = false }
-cbh_command = { version = "=0.7.7", path = "packages/cbh_command", default-features = false }
-cbh_config = { version = "=0.7.7", path = "packages/cbh_config", default-features = false }
-cbh_detect = { version = "=0.7.7", path = "packages/cbh_detect", default-features = false }
-cbh_diag = { version = "=0.7.7", path = "packages/cbh_diag", default-features = false }
-cbh_engines = { version = "=0.7.7", path = "packages/cbh_engines", default-features = false }
-cbh_git = { version = "=0.7.7", path = "packages/cbh_git", default-features = false }
-cbh_model = { version = "=0.7.7", path = "packages/cbh_model", default-features = false }
-cbh_probe = { version = "=0.7.7", path = "packages/cbh_probe", default-features = false }
-cbh_render = { version = "=0.7.7", path = "packages/cbh_render", default-features = false }
-cbh_stats = { version = "=0.7.7", path = "packages/cbh_stats", default-features = false }
-cbh_storage = { version = "=0.7.7", path = "packages/cbh_storage", default-features = false }
+cbh_analyze = { version = "=0.7.8", path = "packages/cbh_analyze", default-features = false }
+cbh_cli = { version = "=0.7.8", path = "packages/cbh_cli", default-features = false }
+cbh_codec = { version = "=0.7.8", path = "packages/cbh_codec", default-features = false }
+cbh_command = { version = "=0.7.8", path = "packages/cbh_command", default-features = false }
+cbh_config = { version = "=0.7.8", path = "packages/cbh_config", default-features = false }
+cbh_detect = { version = "=0.7.8", path = "packages/cbh_detect", default-features = false }
+cbh_diag = { version = "=0.7.8", path = "packages/cbh_diag", default-features = false }
+cbh_engines = { version = "=0.7.8", path = "packages/cbh_engines", default-features = false }
+cbh_git = { version = "=0.7.8", path = "packages/cbh_git", default-features = false }
+cbh_model = { version = "=0.7.8", path = "packages/cbh_model", default-features = false }
+cbh_probe = { version = "=0.7.8", path = "packages/cbh_probe", default-features = false }
+cbh_render = { version = "=0.7.8", path = "packages/cbh_render", default-features = false }
+cbh_stats = { version = "=0.7.8", path = "packages/cbh_stats", default-features = false }
+cbh_storage = { version = "=0.7.8", path = "packages/cbh_storage", default-features = false }
 clap = { version = "4.6.1", default-features = false, features = ["default"] }
 colored = { version = "3.1.1", default-features = false }
 command-group = { version = "5.0.1", default-features = false }
@@ -93,8 +93,8 @@ libc = { version = "0.2.186", default-features = false, features = ["std"] }
 linked = { version = "1.0.28", path = "packages/linked", default-features = false }
 linked_macros = { version = "=1.0.28", path = "packages/linked_macros", default-features = false }
 linked_macros_impl = { version = "=1.0.28", path = "packages/linked_macros_impl", default-features = false }
-many_cpus = { version = "2.4.32", path = "packages/many_cpus", default-features = false }
-many_cpus_impl = { version = "=2.4.32", path = "packages/many_cpus_impl", default-features = false }
+many_cpus = { version = "2.4.33", path = "packages/many_cpus", default-features = false }
+many_cpus_impl = { version = "=2.4.33", path = "packages/many_cpus_impl", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
 mockall = { version = "0.15.0", default-features = false }
 mutants = { version = "0.0.4", default-features = false }

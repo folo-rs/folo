@@ -290,12 +290,19 @@ impl SystemHardware {
     ///
     /// The fallback platform is a simple implementation that does not use platform-specific
     /// APIs and is useful for testing cross-platform behavior.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-test-util"))]
     #[must_use]
-    pub(crate) fn fallback() -> Self {
+    pub fn fallback() -> Self {
         use crate::pal::fallback::BUILD_TARGET_PLATFORM;
 
-        Self::from_platform(PlatformFacade::Fallback(&BUILD_TARGET_PLATFORM))
+        #[cfg(any(miri, not(any(target_os = "linux", windows))))]
+        {
+            Self::from_platform(PlatformFacade::Target(&BUILD_TARGET_PLATFORM))
+        }
+        #[cfg(all(not(miri), any(target_os = "linux", windows)))]
+        {
+            Self::from_platform(PlatformFacade::ExplicitFallback(&BUILD_TARGET_PLATFORM))
+        }
     }
 
     /// Returns the unique ID of the hardware instance this handle refers to.

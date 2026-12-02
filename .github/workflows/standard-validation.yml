@@ -54,6 +54,7 @@ jobs:
       skip_all: ${{ steps.compute.outputs.skip_all }}
       script_domains: ${{ steps.scripts.outputs.domains }}
       release_binary_smoke: ${{ steps.scripts.outputs.release_binary_smoke }}
+      windows_imports: ${{ steps.scripts.outputs.windows_imports }}
       benchmark_canary: ${{ steps.scripts.outputs.benchmark_canary }}
     steps:
       - uses: actions/checkout@v7
@@ -120,6 +121,10 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
           $smoke = Test-ReleaseBinarySmokeSelected -PlanJson $env:CHANGE_PLAN -AffectedPackageJson $env:AFFECTED_PACKAGES
           "release_binary_smoke=$($smoke.ToString().ToLowerInvariant())" |
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+          $windowsImports = Test-WindowsImportCheckSelected -PlanJson $env:CHANGE_PLAN `
+            -AffectedPackageJson $env:AFFECTED_PACKAGES
+          "windows_imports=$($windowsImports.ToString().ToLowerInvariant())" |
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
           $canary = Get-ValidationCanarySelection -PlanJson $env:CHANGE_PLAN -AffectedPackageJson $env:AFFECTED_PACKAGES -Verbose
           "check_fixture=$(ConvertTo-Json -InputObject $canary.check_fixture -Compress)" |
@@ -479,6 +484,34 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           just package="${{ needs.prepare.outputs.packages }}" check-external-types
 
+  # Selected independently from Cargo skip scope because the checker also protects its own
+  # workflow and PowerShell inputs. Affected many_cpus packages select the final PE inspection,
+  # while unrelated Cargo changes do not build the representative executable.
+  # Ref: .github/workflows/implementation.md#standard-validation-structure.
+  verify-windows-imports:
+    needs: [prepare]
+    if: needs.prepare.outputs.windows_imports == 'true'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup environment
+        id: setup
+        uses: ./.github/actions/setup-environment
+        with:
+          save-build-cache: "true"
+
+      - name: Verify Windows release imports
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          just verify-windows-imports
+
   # Azure Blob storage backend tests against the Azurite emulator.
   #
   # The Azure backend's network paths self-skip when no
@@ -704,6 +737,7 @@ jobs:
       - test-x64
       - test-azurite
       - test-azure
+      - verify-windows-imports
     # The dependency fan-in needs only checkout, PowerShell and a repository-local module.
     # Ref: .github/workflows/design.md#lightweight-workflow-jobs.
     runs-on: ubuntu-slim
@@ -753,6 +787,7 @@ jobs:
       - test-azurite
       - test-azure
       - coverage-notify
+      - verify-windows-imports
     # Scheduled callers use their own combined standard/deep failure reporter, not a second issue.
     # Ref: .github/workflows/implementation.md#scheduled-standard-validation.
     if: failure() && github.event_name == 'push' && github.repository == 'folo-rs/folo' && github.ref == 'refs/heads/main'

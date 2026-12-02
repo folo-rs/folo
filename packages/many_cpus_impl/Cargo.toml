@@ -2,7 +2,7 @@
 name = "many_cpus_impl"
 description = "Implementation crate for many_cpus - do not reference directly"
 publish = true
-version = "2.4.32"
+version = "2.4.33"
 
 authors.workspace = true
 edition.workspace = true
@@ -41,6 +41,8 @@ doc = false
 # See docs/impl-crate-split.md for the `test-util` vs `private-test-util`
 # distinction.
 test-util = []
+# Exposes fallback construction only to this implementation crate's integration tests.
+private-test-util = []
 
 [dependencies]
 cpulist = { workspace = true }
@@ -60,6 +62,7 @@ folo_ffi = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -103,6 +106,10 @@ harness = false
 [[bench]]
 name = "many_cpus_processor_set_builder"
 harness = false
+
+[[test]]
+name = "many_cpus_fallback_hardware"
+required-features = ["private-test-util"]
 
 [lints]
 workspace = true

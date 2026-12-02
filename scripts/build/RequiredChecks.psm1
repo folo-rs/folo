@@ -113,6 +113,13 @@ function Get-RequiredCheckFailure {
         if ($needs.prepare.outputs.release_binary_smoke -cne $expectedSmoke) {
             throw 'The release binary smoke selection does not match the plan and Cargo delta.'
         }
+        $windowsImports = Test-WindowsImportCheckSelected -PlanJson $planJson `
+            -AffectedPackageJson $needs.prepare.outputs.packages_json
+        $expectedWindowsImports = if ($windowsImports) { 'true' } else { 'false' }
+        if ($needs.prepare.outputs.windows_imports -cne $expectedWindowsImports) {
+            throw 'The Windows import check selection does not match the plan and Cargo delta.'
+        }
+        $selection['verify-windows-imports'] = $windowsImports
         # This platform matrix owns the selected release binary smoke step.
         # Ref: .github/workflows/implementation.md#release-binary-batches.
         if ($smoke) { $selection['clippy-dev-docs'] = $true }

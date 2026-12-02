@@ -101,6 +101,31 @@ verify-caller-fixture:
     Import-Module ./scripts/bench-history/CallerFixture.psm1 -Force
     Assert-CallerFixture -Workspace "{{justfile_directory()}}"
 
+# Validates that many_cpus uses runtime resolution instead of statically importing CPU-set APIs
+# that older Windows cannot load. Ref: .github/workflows/implementation.md#standard-validation-structure.
+[group('quality')]
+[script]
+verify-windows-imports PACKAGES=package:
+    #Requires -Version 7.6
+
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = "Stop"
+    $PSNativeCommandUseErrorActionPreference = $true
+
+    if (-not $IsWindows) {
+        return
+    }
+
+    $selectedPackages = @("{{ PACKAGES }}" -split '\s+' | Where-Object { $_ })
+    $selectedManyCpusPackages = @(
+        $selectedPackages | Where-Object { $_ -cin @('many_cpus', 'many_cpus_impl') }
+    )
+    if ($selectedPackages.Count -gt 0 -and $selectedManyCpusPackages.Count -eq 0) {
+        return
+    }
+
+    & "{{justfile_directory()}}/scripts/build/Assert-ManyCpusWindowsImports.ps1"
+
 # Statically analyzes repository scripts and the packaged Azure deployment bundle with PSScriptAnalyzer
 # (installed and version-pinned by `just install-tools`). It runs the built-in rule set filtered by
 # the curated PSScriptAnalyzerSettings.psd1 PLUS the repo-local custom rules in
@@ -293,6 +318,7 @@ validate-local:
     just package="{{ package }}" check release
     just package="{{ package }}" clippy release
     just package="{{ package }}" build release
+    just package="{{ package }}" verify-windows-imports
 
 # Run explicit deep checks without rerunning shallow checks.
 # Ref: .github/workflows/design.md#shallow-and-deep-validation.

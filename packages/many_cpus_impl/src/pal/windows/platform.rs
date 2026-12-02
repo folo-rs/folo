@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::mem::offset_of;
 use std::num::NonZero;
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use folo_ffi::NativeBuffer;
 use itertools::Itertools;
@@ -25,8 +25,12 @@ use crate::{EfficiencyClass, MemoryRegionId, ProcessorId, RelativeSpeed};
 
 /// Singleton instance of `BuildTargetPlatform`, used by public API types
 /// to hook up to the correct PAL implementation.
-pub static BUILD_TARGET_PLATFORM: BuildTargetPlatform =
-    BuildTargetPlatform::new(BindingsFacade::target());
+pub static BUILD_TARGET_PLATFORM: LazyLock<BuildTargetPlatform> = LazyLock::new(|| {
+    BuildTargetPlatform::new(
+        BindingsFacade::target()
+            .expect("native Windows platform is initialized only after capability selection"),
+    )
+});
 
 const PROCESSOR_GROUP_MAX_SIZE: usize = 64;
 
@@ -918,7 +922,10 @@ mod tests {
 
     #[test]
     fn constructors_execute_at_runtime() {
-        let bindings = black_box(BindingsFacade::target());
+        let bindings = black_box(
+            BindingsFacade::target()
+                .expect("tests run on a Windows version that supports the native PAL"),
+        );
         let platform = black_box(BuildTargetPlatform::new(bindings));
 
         assert!(matches!(platform.bindings, BindingsFacade::Target(_)));

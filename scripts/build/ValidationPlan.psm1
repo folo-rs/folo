@@ -36,6 +36,7 @@ function Get-ValidationPlan {
     $bicep = $Full.IsPresent
     $releaseBinarySmoke = $Full.IsPresent
     $canary = $Full.IsPresent
+    $windowsImports = $Full.IsPresent
     if ($Full) { $domains.UnionWith([string[]] $script:ScriptDomains) }
 
     foreach ($path in $ChangedPath) {
@@ -51,6 +52,7 @@ function Get-ValidationPlan {
             $bicep = $true
             $releaseBinarySmoke = $true
             $canary = $true
+            $windowsImports = $true
             $domains.UnionWith([string[]] $script:ScriptDomains)
             Write-Verbose "'$path' changes shared validation machinery; selecting all tooling checks."
             continue
@@ -74,6 +76,18 @@ function Get-ValidationPlan {
             $path -cin @('.github/actionlint.yaml', '.github/actionlint.yml')) {
             $workflows = $true
             Write-Verbose "'$path' is workflow/lint configuration; selecting workflow lint."
+        }
+        if ($path -ceq '.github/workflows/standard-validation.yml' -or
+            $path -ceq 'justfiles/just_quality.just' -or
+            $path -cin @(
+                'scripts/build/Assert-ManyCpusWindowsImports.ps1',
+                'scripts/build/WindowsImports.psm1',
+                'scripts/build/WindowsImports.Tests.ps1',
+                'scripts/build/CargoExecutable.psm1',
+                'scripts/build/CargoExecutable.Tests.ps1'
+            )) {
+            $windowsImports = $true
+            Write-Verbose "'$path' owns the Windows many_cpus import guard; selecting that check."
         }
         if ($path -cin @('.github/workflows/public-api-diff.yml', '.github/workflows/public-api-diff-publish.yml')) {
             $null = $domains.Add('build')
@@ -178,6 +192,7 @@ function Get-ValidationPlan {
         script_analysis = $analysis
         bicep = $bicep
         release_binary_smoke = $releaseBinarySmoke
+        windows_imports = $windowsImports
         benchmark_canary = $canary
         benchmark_canary_trusted = $CanaryTrusted
         script_domains = @($domains | Sort-Object)
@@ -193,6 +208,7 @@ function Read-ValidationPlan {
     if ($plan -isnot [hashtable] -or $plan.workflows -isnot [bool] -or
         $plan.script_analysis -isnot [bool] -or $plan.bicep -isnot [bool] -or
         $plan.release_binary_smoke -isnot [bool] -or
+        $plan.windows_imports -isnot [bool] -or
         $plan.benchmark_canary -isnot [bool] -or $plan.benchmark_canary_trusted -isnot [bool]) {
         throw 'Validation plan must contain explicit tooling and canary scope/trust decisions.'
     }
@@ -256,6 +272,23 @@ function Test-ReleaseBinarySmokeSelected {
     $packages = @(Read-ValidationAffectedPackage -Json $AffectedPackageJson)
     return $plan.release_binary_smoke -or @($packages | Where-Object {
         $_ -ceq 'cargo-release-plan'
+    }).Count -gt 0
+}
+
+function Test-WindowsImportCheckSelected {
+    # The check selects from its tooling inputs and from the affected public/private Windows
+    # package pair. Other Cargo scopes do not need a many_cpus release artifact inspection.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $PlanJson,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $AffectedPackageJson
+    )
+
+    $plan = Read-ValidationPlan -Json $PlanJson
+    $packages = @(Read-ValidationAffectedPackage -Json $AffectedPackageJson)
+    return $plan.windows_imports -or @($packages | Where-Object {
+        $_ -cin @('many_cpus', 'many_cpus_impl')
     }).Count -gt 0
 }
 
@@ -396,4 +429,4 @@ function Get-ValidationWorkflowPlan {
 
 Export-ModuleMember -Function Get-ValidationPlan, Read-ValidationPlan, Read-ScriptDomain,
     Get-ValidationScriptDomain, Get-ScriptTestPath, Get-ValidationWorkflowPlan,
-    Test-ReleaseBinarySmokeSelected, Get-ValidationCanarySelection
+    Test-ReleaseBinarySmokeSelected, Test-WindowsImportCheckSelected, Get-ValidationCanarySelection
