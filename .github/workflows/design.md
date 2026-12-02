@@ -144,7 +144,8 @@ publishable libraries from the event's merge base to its frozen head and records
 package-level failures rather than hiding them. The producer runs on Linux, so the comment
 labels its simplified output as Linux-target coverage and does not imply that APIs gated to
 other platforms or filtered implementation details are unchanged. The rendered comment
-includes its merge-base commit so readers can assess how target advances affect freshness.
+uses a `diff` fence for API output coloring and includes its merge-base commit so readers can
+assess how target advances affect freshness.
 
 A separate `workflow_run` workflow is the only comment writer. GitHub runs it from the
 trusted default branch, not from the completed run's head. Before writing, its PowerShell

@@ -306,7 +306,7 @@ function ConvertTo-PublicApiComment {
             $lines.Add('')
             $lines.Add("### ``$($package.name)``")
             $lines.Add('')
-            $lines.Add($fence + 'text')
+            $lines.Add($fence + 'diff')
             $lines.Add($text)
             $lines.Add($fence)
         }
