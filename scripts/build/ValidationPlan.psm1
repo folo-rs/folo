@@ -41,18 +41,17 @@ function Get-ValidationPlan {
     if ($Full) { $domains.UnionWith([string[]] $script:ScriptDomains) }
 
     foreach ($path in $ChangedPath) {
-        # Reserve hosted collection for inputs to the actual caller, fixture or verification jobs.
-        # Shared CI machinery still exercises the credential-free preflight below.
+        # Select by ownership, not a manifest of individual helpers. Pester suites in these
+        # directories exercise the tooling locally; the hosted caller never executes them.
         # Ref: .github/workflows/implementation.md#reusable-workflow-canary.
+        $bootstrap = $path -cin @('justfile', 'justfiles/just_setup.just', 'constants.env', 'rust-toolchain.toml') -or
+            $path -cmatch '^\.github/actions/setup-environment/'
+        $runtimeScript = $path -cmatch '^scripts/(bench-history|setup|utility)/.+\.ps(m1|1)$' -and
+            $path -cnotmatch '\.Tests\.ps1$'
         if (($path -cmatch '^\.github/fixtures/bench-history-caller/' -and $path -cnotmatch '\.md$') -or
-            $path -cmatch '^\.github/actions/(artifact-download|bench-history-setup|setup-environment)/' -or
-            $path -cin @('.github/workflows/benchmark-action-canary.yml', '.github/workflows/standard-validation.yml',
-                'scripts/bench-history/Assert-BackfillCanary.ps1', 'scripts/bench-history/Assert-BackfillNoWorkCanary.ps1',
-                'scripts/bench-history/HistoryCanary.psm1', 'scripts/workflow/ArtifactVisibility.psm1',
-                'scripts/utility/Constants.psm1', 'scripts/utility/Retry.psm1', 'scripts/build/RequiredChecks.psm1',
-                'justfile', 'justfiles/just_setup.just', 'scripts/setup/install-just.ps1',
-                'scripts/setup/CargoTools.psm1', 'scripts/setup/RustToolchain.psm1',
-                'constants.env', 'rust-toolchain.toml', '.cargo/config', '.cargo/config.toml')) {
+            $runtimeScript -or $bootstrap -or $path -cmatch '^\.cargo/config(\.toml)?$' -or
+            $path -cmatch '^\.github/actions/(artifact-download|bench-history-setup)/' -or
+            $path -cin @('.github/workflows/benchmark-action-canary.yml', '.github/workflows/standard-validation.yml')) {
             $canary = $true
             $null = $domains.Add('bench-history')
             Write-Verbose "'$path' affects hosted benchmark collection or verification."
@@ -60,10 +59,9 @@ function Get-ValidationPlan {
 
         # These inputs define selection or the shared invocation environment. Changes to the
         # planner and fan-in exercise the local checks, including their own tests.
-        $shared = $path -cin @('justfile', 'constants.env', 'rust-toolchain.toml', '.gitattributes', '.gitconfig', '.gitignore') -or
+        $shared = $bootstrap -or $path -cin @('.gitattributes', '.gitconfig', '.gitignore') -or
             $path -cmatch '^scripts/(build/(ValidationPlan|RequiredChecks|Delta)(\.Tests\.ps1|\.psm1)|setup/.+|utility/.+)$' -or
-            $path -cmatch '^justfiles/just_(setup|testing)\.just$' -or
-            $path -cmatch '^\.github/actions/setup-environment/'
+            $path -ceq 'justfiles/just_testing.just'
         if ($shared) {
             $workflows = $true
             $analysis = $true
@@ -131,6 +129,7 @@ function Get-ValidationPlan {
         if ($path -cmatch '^scripts/') {
             if ($path -cmatch '\.ps(m1|d1|1)$') { $analysis = $true }
             if ($path -ceq 'scripts/workflow/ArtifactVisibility.psm1') {
+                $canary = $true
                 $null = $domains.Add('bench-history')
                 Write-Verbose "'$path' owns benchmark artifact handoff behavior; selecting that domain's tests."
             } elseif ($path -cin @(

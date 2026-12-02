@@ -181,7 +181,8 @@ Describe 'Caller integration selection' {
         '.github/fixtures/bench-history-caller/Cargo.lock',
         '.github/fixtures/bench-history-caller/packages/workflow_canary/benches/synthetic.rs',
         '.github/workflows/benchmark-action-canary.yml', '.github/workflows/standard-validation.yml',
-        'scripts/bench-history/Assert-BackfillCanary.ps1', '.github/actions/bench-history-setup/action.yml',
+        'scripts/bench-history/NewVerifier.ps1', 'scripts/setup/NewInstaller.ps1', 'scripts/utility/NewHelper.psm1',
+        '.github/actions/bench-history-setup/action.yml',
         '.cargo/config.toml', 'constants.env', '.github/actions/setup-environment/action.yml'
     ) {
         $plan = ConvertTo-PlanJson (Get-ValidationPlan -ChangedPath @($_) -CanaryTrusted $true)
@@ -192,7 +193,7 @@ Describe 'Caller integration selection' {
     }
 
     It 'checks the fixture without hosted collection for <_>' -ForEach @(
-        '.github/workflows/deep-validation.yml', 'scripts/bench-history/CallerFixture.psm1',
+        '.github/workflows/deep-validation.yml', 'scripts/setup/NewInstaller.Tests.ps1',
         'scripts/bench-history/BackfillCanary.Tests.ps1', '.github/fixtures/bench-history-caller/README.md',
         'delta.toml', 'justfiles/just_quality.just', 'scripts/build/Delta.psm1', '.gitignore'
     ) {
