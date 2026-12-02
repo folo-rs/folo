@@ -1,17 +1,18 @@
 //! Exchanges GitHub OIDC assertions for per-upload crates.io credentials and revokes them.
 
 use std::any::type_name;
-use std::env;
 use std::fmt::{self, Debug, Formatter};
 use std::time::Duration;
+use std::{env, thread};
 
 use ohno::AppError;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use reqwest::{StatusCode, Url};
+use reqwest::{StatusCode, Url, retry};
 use serde::{Deserialize, Serialize};
 
 use crate::PublicationOutput;
+use crate::publication::github::retry::{RetryDecision, response_retry, transport_retry};
 
 /// Verifies caller identity setup without constructing or uploading a package.
 // Ambient identity and production HTTP selection are exercised by executable failure tests;
@@ -65,18 +66,77 @@ impl ActionsIdentity {
     // The HTTP exchange and credential-body decoding are covered by publication_identity.
     #[cfg_attr(test, mutants::skip)]
     fn token(&self, client: &Client) -> Result<String, AppError> {
+        self.token_with_wait(client, thread::sleep)
+    }
+
+    #[cfg_attr(test, mutants::skip)] // The real HTTP boundary is exercised by publication_identity.
+    fn token_with_wait(
+        &self,
+        client: &Client,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<String, AppError> {
         let url = audience_url(&self.request_url)?;
-        let response = client
-            .get(url)
-            .bearer_auth(&self.request_token)
-            .send()
-            .map_err(|error| {
-                IdentityTransport::caused_by("GitHub OIDC request", error.without_url())
-            })?;
-        successful(response.status(), "GitHub OIDC request")?;
+        let response = (|| {
+            const ATTEMPTS: usize = 3;
+            const DELAY: Duration = Duration::from_secs(5);
+            let mut previous_delay = None;
+            for attempt in 1..=ATTEMPTS {
+                let response = match client
+                    .get(url.clone())
+                    .bearer_auth(&self.request_token)
+                    .send()
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if let RetryDecision::Wait(delay) = transport_retry(&error, DELAY)
+                            && attempt < ATTEMPTS
+                        {
+                            wait(delay);
+                            previous_delay = Some(delay);
+                            continue;
+                        }
+                        return Err(IdentityTransport::caused_by(
+                            "GitHub OIDC request",
+                            error.without_url(),
+                        )
+                        .into());
+                    }
+                };
+                let status = response.status();
+                let headers = response.headers().clone();
+                let (body, body_error) = match response.bytes() {
+                    Ok(body) => (body.to_vec(), None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                let retry = response_retry(
+                    status,
+                    &headers,
+                    &body,
+                    DELAY,
+                    previous_delay,
+                    body_error.is_some(),
+                );
+                if let RetryDecision::Wait(delay) = retry
+                    && attempt < ATTEMPTS
+                {
+                    wait(delay);
+                    previous_delay = Some(delay);
+                    continue;
+                }
+                if let Some(error) = body_error {
+                    return Err(IdentityTransport::caused_by(
+                        "GitHub OIDC request",
+                        error.without_url(),
+                    )
+                    .into());
+                }
+                return Ok::<_, AppError>(IdentityHttpResponse { status, body });
+            }
+            unreachable!("the final identity request returns")
+        })()?;
+        successful(response.status, "GitHub OIDC request")?;
         // Deserializer diagnostics can echo malformed values from a credential-bearing body.
-        let token: OidcResponse = response
-            .json()
+        let token: OidcResponse = serde_json::from_slice(&response.body)
             .map_err(|_sensitive_body| MalformedIdentityResponse::new("GitHub OIDC response"))?;
         require_credential(token.value, "GitHub OIDC response")
     }
@@ -112,6 +172,7 @@ impl TrustedPublisher {
         let client = Client::builder()
             .timeout(IDENTITY_REQUEST_TIMEOUT)
             .redirect(Policy::none())
+            .retry(retry::never())
             .user_agent(output.user_agent())
             .build()
             .map_err(|error| IdentityTransport::caused_by("credential client setup", error))?;
@@ -163,6 +224,12 @@ struct OidcResponse {
     value: String,
 }
 
+/// A complete OIDC response whose body has left the credential-bearing transport.
+struct IdentityHttpResponse {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
 /// The registry accepts the freshly minted GitHub assertion in this exchange body.
 #[derive(Serialize)]
 struct ExchangeRequest<'a> {
@@ -180,7 +247,6 @@ const TOKEN_ENDPOINT: &str = "https://crates.io/api/v1/trusted_publishing/tokens
 // A deliberately short operational allowance for assertion/token exchange and revocation.
 // These control operations carry no package upload; failure should leave room for cleanup.
 const IDENTITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn required_environment(
     name: &'static str,
     value: Result<String, env::VarError>,

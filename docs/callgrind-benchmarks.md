@@ -221,8 +221,7 @@ root-level items, including imports, re-exports, and the `main!` invocation.
     target_os = "linux",
     expect(
         clippy::missing_docs_in_private_items,
-        unused_qualifications,
-        reason = "These lints originate in Gungraun macro expansion and cannot be addressed in \
+        reason = "This lint originates in Gungraun macro expansion and cannot be addressed in \
           this benchmark."
     )
 )]
@@ -397,7 +396,7 @@ Install once:
 
 ```bash
 sudo apt install -y valgrind
-cargo install gungraun-runner --version 0.20.0 --locked
+cargo install gungraun-runner --version 0.20.1 --locked
 ```
 
 The `gungraun-runner` version must match the `gungraun` library version

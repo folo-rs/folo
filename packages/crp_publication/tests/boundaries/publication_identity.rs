@@ -1,11 +1,11 @@
 //! GitHub assertion exchange and crates.io credential revocation against a local service.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crp_publication::PublicationOutput;
 use crp_publication::publication::identity::{ActionsIdentity, TrustedPublisher};
 use serde_json::json;
-use tiny_http::{Method, Response};
+use tiny_http::{Header, Method, Response, StatusCode};
 
 use crate::http_fixture::HttpService;
 use crate::identity_fixture::IdentityService;
@@ -41,6 +41,56 @@ fn rejected_exchange_does_not_echo_identity_response_bodies() {
         .unwrap_err();
     assert!(!error.to_string().contains("credential-canary"));
     assert_eq!(service.operations(), ["identity", "exchange"]);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Uses loopback identity responses and the real HTTP client"
+)]
+fn identity_throttling_retries_only_bounded_server_minimums() {
+    for excessive in [false, true] {
+        let reads = Arc::new(Mutex::new(0));
+        let service = HttpService::new({
+            let reads = Arc::clone(&reads);
+            move |_, request| {
+                let response = if request.method() == &Method::Get {
+                    let mut reads = reads.lock().unwrap();
+                    *reads += 1;
+                    if excessive || *reads == 1 {
+                        Response::from_string(json!({"message":"secondary rate limit"}).to_string())
+                            .with_status_code(StatusCode(429))
+                            .with_header(
+                                Header::from_bytes(
+                                    "Retry-After",
+                                    if excessive { "61" } else { "0" },
+                                )
+                                .unwrap(),
+                            )
+                    } else {
+                        Response::from_string(json!({"value":"jwt-credential-canary"}).to_string())
+                    }
+                } else {
+                    assert_eq!(request.method(), &Method::Post);
+                    Response::from_string(json!({"token":"registry-credential-canary"}).to_string())
+                };
+                request.respond(response).unwrap();
+            }
+        });
+        let identity: ActionsIdentity = serde_json::from_value(json!({
+            "request_url":format!("{}/identity",service.url()),
+            "request_token":"identity-credential-canary"
+        }))
+        .unwrap();
+        let result = publisher(&format!("{}/tokens", service.url())).exchange(&identity);
+        if excessive {
+            result.unwrap_err();
+            assert_eq!(*reads.lock().unwrap(), 1);
+        } else {
+            assert_eq!(result.unwrap(), "registry-credential-canary");
+            assert_eq!(*reads.lock().unwrap(), 2);
+        }
+    }
 }
 
 #[test]

@@ -17,11 +17,11 @@ include = ["src/**/*"]
 
 [workspace.dependencies]
 all_the_time = { version = "0.6.12", path = "packages/all_the_time", default-features = false }
-alloc_tracker = { version = "0.7.13", path = "packages/alloc_tracker", default-features = false }
+alloc_tracker = { version = "0.7.14", path = "packages/alloc_tracker", default-features = false }
 anyspawn = { version = "0.11.0", default-features = false }
 arc-swap = { version = "1.7.0", default-features = false }
 async-trait = { version = "0.1.89", default-features = false }
-awaiter_set = { version = "0.1.18", path = "packages/awaiter_set", default-features = false }
+awaiter_set = { version = "0.1.19", path = "packages/awaiter_set", default-features = false }
 axum = { version = "0.8.0", default-features = false }
 azure_core = { version = "1.0.0", default-features = false }
 azure_identity = { version = "1.0.0", default-features = false }
@@ -49,11 +49,11 @@ cpulist = { version = "1.1.14", path = "packages/cpulist", default-features = fa
 criterion = { version = "0.8.2", default-features = false, features = ["async"] }
 # Exact requirements declare the application's version group; update component versions/pins together.
 # Ref: docs/impl-crate-split.md, cargo-release-plan and its private components.
-crp_diag = { version = "=0.9.2", path = "packages/crp_diag", default-features = false }
-crp_native = { version = "=0.9.2", path = "packages/crp_native", default-features = false }
-crp_publication = { version = "=0.9.2", path = "packages/crp_publication", default-features = false }
-crp_versioning = { version = "=0.9.2", path = "packages/crp_versioning", default-features = false }
-crp_workspace = { version = "=0.9.2", path = "packages/crp_workspace", default-features = false }
+crp_diag = { version = "=0.9.3", path = "packages/crp_diag", default-features = false }
+crp_native = { version = "=0.9.3", path = "packages/crp_native", default-features = false }
+crp_publication = { version = "=0.9.3", path = "packages/crp_publication", default-features = false }
+crp_versioning = { version = "=0.9.3", path = "packages/crp_versioning", default-features = false }
+crp_workspace = { version = "=0.9.3", path = "packages/crp_workspace", default-features = false }
 ctor = { version = "1.0.8", default-features = false, features = ["std"] }
 ctrlc = { version = "3.5.0", default-features = false }
 deranged = { version = "0.5.2", default-features = false }
@@ -62,9 +62,9 @@ dunce = { version = "1.0.5", default-features = false }
 event-listener = { version = "5.4.0", default-features = false, features = [
     "std",
 ] }
-events_once = { version = "0.5.44", path = "packages/events_once", default-features = false }
+events_once = { version = "0.5.45", path = "packages/events_once", default-features = false }
 fake_headers = { version = "0.0.5", default-features = false }
-fast_time = { version = "0.1.35", path = "packages/fast_time", default-features = false }
+fast_time = { version = "0.1.36", path = "packages/fast_time", default-features = false }
 flate2 = { version = "1.1.10", default-features = false }
 foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
 folo_ffi = { version = "0.1.19", path = "packages/folo_ffi", default-features = false }
@@ -80,7 +80,7 @@ futures-core = { version = "0.3.32", default-features = false, features = ["std"
 # and the installed runner causes `*_cg` benches to fail at runtime with VersionMismatch.
 # Pinned with `=` to prevent `cargo update` from drifting Cargo.lock away from the installed
 # runner version. When bumping, update all three locations together.
-gungraun = { version = "=0.20.0", default-features = false }
+gungraun = { version = "=0.20.1", default-features = false }
 hash_hasher = { version = "2.0.0", default-features = false }
 hashbrown = { version = "0.17.1", default-features = false }
 http = { version = "1.2.0", default-features = false, features = ["std"] }
@@ -90,18 +90,18 @@ itertools = { version = "0.15.0", default-features = false, features = [
 ] }
 jiff = { version = "1.0.0", default-features = false, features = ["std"] }
 libc = { version = "0.2.186", default-features = false, features = ["std"] }
-linked = { version = "1.0.27", path = "packages/linked", default-features = false }
-linked_macros = { version = "=1.0.27", path = "packages/linked_macros", default-features = false }
-linked_macros_impl = { version = "=1.0.27", path = "packages/linked_macros_impl", default-features = false }
+linked = { version = "1.0.28", path = "packages/linked", default-features = false }
+linked_macros = { version = "=1.0.28", path = "packages/linked_macros", default-features = false }
+linked_macros_impl = { version = "=1.0.28", path = "packages/linked_macros_impl", default-features = false }
 many_cpus = { version = "2.4.31", path = "packages/many_cpus", default-features = false }
 many_cpus_impl = { version = "=2.4.31", path = "packages/many_cpus_impl", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
 mockall = { version = "0.15.0", default-features = false }
 mutants = { version = "0.0.4", default-features = false }
 new_zealand = { version = "1.0.13", path = "packages/new_zealand", default-features = false }
-nm = { version = "0.1.56", path = "packages/nm", default-features = false }
-nm_impl = { version = "=0.1.56", path = "packages/nm_impl", default-features = false }
-nm_otel_impl = { version = "=0.8.2", path = "packages/nm_otel_impl", default-features = false }
+nm = { version = "0.1.57", path = "packages/nm", default-features = false }
+nm_impl = { version = "=0.1.57", path = "packages/nm_impl", default-features = false }
+nm_otel_impl = { version = "=0.8.3", path = "packages/nm_otel_impl", default-features = false }
 nonempty = { version = "0.12.0", default-features = false, features = ["std"] }
 num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"] }

@@ -9,8 +9,8 @@ use std::{env, io, thread};
 use crp_diag::Verbose;
 use crp_workspace::command::run_capture;
 use ohno::AppError;
-use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
+use reqwest::{StatusCode, redirect, retry};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
@@ -97,6 +97,8 @@ impl RegistryClient {
         let client = Client::builder()
             .timeout(REGISTRY_QUERY_TIMEOUT)
             .user_agent(output.user_agent())
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
             .build()
             .map_err(RegistryQueryError::caused_by)?;
         Ok(Self {
@@ -153,32 +155,28 @@ impl RegistryClient {
     // HTTP request/response I/O is covered by publication_registry. Retry, status interpretation
     // and streamed decoding remain independently unit-testable.
     #[cfg_attr(test, mutants::skip)]
-    fn versions<T>(
+    fn versions<T: Clone>(
         &self,
         name: &str,
         wait: impl FnMut(Duration),
         initial: T,
-        fold: impl FnMut(T, &RegistryVersion) -> Result<T, AppError>,
+        mut fold: impl FnMut(T, &RegistryVersion) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let url = format!("{}/{}", self.endpoint, index_path(name)?);
-        let response = query_with_retry(
-            || {
-                self.client
-                    .get(&url)
-                    .send()
-                    .map_err(RegistryQueryError::caused_by)
-                    .map_err(Into::into)
-            },
+        query_with_retry(
+            || self.client.get(&url).send().map_err(registry_send_error),
             Response::status,
+            |response| {
+                index_response(response.status(), initial.clone(), |initial| {
+                    let response = response
+                        .error_for_status()
+                        .map_err(RegistryQueryError::caused_by)?;
+                    fold_index(BufReader::new(response), name, initial, &mut fold)
+                })
+            },
             wait,
             &self.output,
-        )?;
-        index_response(response.status(), initial, |initial| {
-            let response = response
-                .error_for_status()
-                .map_err(RegistryQueryError::caused_by)?;
-            fold_index(BufReader::new(response), name, initial, fold)
-        })
+        )
     }
 }
 
@@ -189,6 +187,8 @@ fn index_response<T>(
 ) -> Result<T, AppError> {
     if status == StatusCode::NOT_FOUND {
         Ok(initial)
+    } else if !status.is_success() {
+        Err(RegistryStatusError::new(status).into())
     } else {
         read(initial)
     }
@@ -254,9 +254,13 @@ fn fold_index<T>(
     let mut line = String::new();
     loop {
         line.clear();
-        let read = input
-            .read_line(&mut line)
-            .map_err(RegistryQueryError::caused_by)?;
+        let read = input.read_line(&mut line).map_err(|error| -> AppError {
+            if error.kind() == io::ErrorKind::InvalidData {
+                RegistryQueryError::caused_by(error).into()
+            } else {
+                RegistryTransportError::caused_by(error).into()
+            }
+        })?;
         if read == 0 {
             return Ok(result);
         }
@@ -329,9 +333,10 @@ fn latest_version(entries: Vec<RegistryVersion>) -> Result<Option<Version>, AppE
         .try_fold(None, |selected, entry| latest_observation(selected, &entry))
 }
 
-fn query_with_retry<T>(
-    mut query: impl FnMut() -> Result<T, AppError>,
-    status: impl Fn(&T) -> StatusCode,
+fn query_with_retry<Q, T>(
+    mut query: impl FnMut() -> Result<Q, AppError>,
+    status: impl Fn(&Q) -> StatusCode,
+    mut consume: impl FnMut(Q) -> Result<T, AppError>,
     mut wait: impl FnMut(Duration),
     diagnostics: &PublicationOutput,
 ) -> Result<T, AppError> {
@@ -342,12 +347,22 @@ fn query_with_retry<T>(
     const RETRY_DELAY: Duration = Duration::from_secs(5);
     for attempt in 1..=ATTEMPTS {
         let result = query();
-        let retry = match &result {
+        let (result, retry) = match result {
             Ok(response) => {
-                status(response) == StatusCode::TOO_MANY_REQUESTS
-                    || status(response).is_server_error()
+                let status = status(&response);
+                let transient_status = status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error();
+                let result = consume(response);
+                let transport = result
+                    .as_ref()
+                    .is_err_and(|error| error.find_source::<RegistryTransportError>().is_some());
+                (result, transient_status || transport)
             }
-            Err(_) => true,
+            Err(error) => {
+                let retry = error.find_source::<RegistryTransportError>().is_some();
+                (Err(error), retry)
+            }
         };
         if !retry || attempt == ATTEMPTS {
             return result;
@@ -361,9 +376,18 @@ fn query_with_retry<T>(
                 "Registry query attempt {attempt} returned a transient status; retrying."
             ));
         }
+
         wait(RETRY_DELAY);
     }
     unreachable!("the last registry-query attempt returns")
+}
+
+fn registry_send_error(error: reqwest::Error) -> AppError {
+    if error.is_builder() {
+        RegistryQueryError::caused_by(error).into()
+    } else {
+        RegistryTransportError::caused_by(error).into()
+    }
 }
 
 /// Cargo-index evidence; REST visibility alone does not establish dependency availability.
@@ -772,6 +796,18 @@ struct UnsupportedCargo {
 #[display("cannot determine exact crates.io version availability")]
 struct RegistryQueryError;
 
+/// Carries a non-success sparse-index status without decoding an unrelated body.
+#[ohno::error]
+#[display("crates.io index returned HTTP {status}")]
+struct RegistryStatusError {
+    status: StatusCode,
+}
+
+/// Distinguishes retryable transport faults from semantic index response defects.
+#[ohno::error]
+#[display("crates.io index transport could not complete")]
+struct RegistryTransportError;
+
 #[ohno::error]
 #[display("registry index response does not identify requested package {package}")]
 struct RegistryPackageMismatch {
@@ -829,6 +865,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_is_not_a_transient_registry_transport_failure() {
+        let input = [0xff, b'\n'];
+        let error = fold_index(&input[..], "tool", false, |_, _| Ok(true)).unwrap_err();
+        assert!(error.find_source::<RegistryQueryError>().is_some());
+        assert!(error.find_source::<RegistryTransportError>().is_none());
+    }
+
+    #[test]
     fn only_not_found_bypasses_response_validation() {
         assert_eq!(
             index_response(StatusCode::NOT_FOUND, "absent", |_| {
@@ -836,6 +880,12 @@ mod tests {
             })
             .unwrap(),
             "absent"
+        );
+        assert!(
+            index_response(StatusCode::FOUND, "redirected", |_| Ok("read"))
+                .unwrap_err()
+                .find_source::<RegistryStatusError>()
+                .is_some()
         );
         assert_eq!(
             index_response(StatusCode::OK, "initial", |initial| {
@@ -845,11 +895,8 @@ mod tests {
             .unwrap(),
             "observed"
         );
-        let error = index_response(StatusCode::FORBIDDEN, false, |_| {
-            Err(RegistryQueryError::new().into())
-        })
-        .unwrap_err();
-        assert!(error.find_source::<RegistryQueryError>().is_some());
+        let error = index_response(StatusCode::FORBIDDEN, false, |_| Ok(true)).unwrap_err();
+        assert!(error.find_source::<RegistryStatusError>().is_some());
     }
 
     fn pending_outcome(dry_run: bool) -> RegistryOutcome {
@@ -1188,6 +1235,7 @@ mod tests {
         let result = query_with_retry(
             || Ok(responses.next().unwrap()),
             |status| *status,
+            Ok,
             |_| waits += 1,
             &PublicationOutput::new("1.2.3", false, std::sync::Arc::new(crp_diag::Discard)),
         )
@@ -1197,6 +1245,7 @@ mod tests {
         query_with_retry(
             || Ok(StatusCode::FORBIDDEN),
             |status| *status,
+            Ok,
             |_| panic!("deterministic status must not retry"),
             &PublicationOutput::new("1.2.3", false, std::sync::Arc::new(crp_diag::Discard)),
         )
@@ -1208,12 +1257,43 @@ mod tests {
                 Ok(StatusCode::SERVICE_UNAVAILABLE)
             },
             |status| *status,
+            Ok,
             |_| {},
             &PublicationOutput::new("1.2.3", false, std::sync::Arc::new(crp_diag::Discard)),
         )
         .unwrap();
         assert_eq!(result, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let result = query_with_retry(
+            || -> Result<StatusCode, AppError> {
+                attempts += 1;
+                Err(RegistryTransportError::caused_by(io::Error::from(
+                    io::ErrorKind::ConnectionReset,
+                ))
+                .into())
+            },
+            |status| *status,
+            Ok,
+            |_| {},
+            &PublicationOutput::new("1.2.3", false, std::sync::Arc::new(crp_diag::Discard)),
+        );
+        result.unwrap_err();
+        assert_eq!(attempts, 3);
+        let mut attempts = 0;
+        query_with_retry(
+            || -> Result<StatusCode, AppError> {
+                attempts += 1;
+                Err(RegistryQueryError::new().into())
+            },
+            |status| *status,
+            Ok,
+            |_| panic!("invalid registry data must not retry"),
+            &PublicationOutput::new("1.2.3", false, std::sync::Arc::new(crp_diag::Discard)),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
     }
 
     #[test]

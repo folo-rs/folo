@@ -10,6 +10,37 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\workflow\PublicApiComment.psm1') -Force
+    if (-not ('FoloTests.PublicApiPartialFailureStream' -as [type])) {
+        Add-Type -TypeDefinition @'
+namespace FoloTests
+{
+    public sealed class PublicApiPartialFailureStream : System.IO.MemoryStream
+    {
+        private bool _read;
+
+        public PublicApiPartialFailureStream(byte[] content)
+            : base(content, false)
+        {
+        }
+
+        public override System.Threading.Tasks.Task<int> ReadAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            System.Threading.CancellationToken cancellationToken)
+        {
+            if (_read)
+            {
+                return System.Threading.Tasks.Task.FromException<int>(
+                    new System.IO.IOException("connection reset by peer"));
+            }
+            _read = true;
+            return base.ReadAsync(buffer, offset, count, cancellationToken);
+        }
+    }
+}
+'@
+    }
 
     function Get-PublicApiReport {
         param([hashtable] $Override = @{})
@@ -25,6 +56,7 @@ BeforeAll {
             run_attempt = 1
             packages = @()
         }
+
         foreach ($name in $Override.Keys) {
             $report[$name] = $Override[$name]
         }
@@ -497,10 +529,75 @@ Describe 'Public API comment reconciliation' {
 }
 
 Describe 'Public API GitHub collection' {
-    It 'flattens paginated comment arrays without inventing another page boundary' {
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
+
+    It 'decodes a GitHub read but does not retry a write' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            [pscustomobject]@{ Headers = ''; Body = '{"number":42}' }
+        }
+
+        $value = InModuleScope PublicApiComment {
+            Invoke-PublicApiGitHubJson 'repos/example/repository/pulls/42'
+        }
+        $value.number | Should -Be 42
+        Should -Invoke Invoke-GitHubApiRead -ModuleName PublicApiComment -Times 1 -Exactly
+
         Mock gh -ModuleName PublicApiComment {
-            $global:LASTEXITCODE = 0
-            return '[[{"id":1}],[{"id":2},{"id":3}]]'
+            $global:LASTEXITCODE = 1
+            return 'HTTP 503 Service Unavailable'
+        }
+        {
+            InModuleScope PublicApiComment {
+                Invoke-PublicApiGitHubJson 'repos/example/repository/issues/42/comments' `
+                    -Method POST -Body @{ body = 'report' }
+            }
+        } | Should -Throw
+        Should -Invoke gh -ModuleName PublicApiComment -Times 1 -Exactly -ParameterFilter {
+            $args -contains 'POST'
+        }
+    }
+
+    It 'does not replay a collection read whose Retry-After exceeds the budget' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            $failure = [InvalidOperationException]::new('HTTP 429')
+            $failure.Data['RetryAfterRequired'] = $true
+            $failure.Data['RetryAfterSeconds'] = 60
+            throw $failure
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Get-PublicApiGitHubCollection `
+                    'repos/example/repository/actions/runs/42/artifacts' `
+                    -ItemProperty artifacts
+            }
+        } | Should -Throw
+        Should -Invoke Invoke-GitHubApiRead -ModuleName PublicApiComment -Times 1 -Exactly
+        Should -Invoke Start-Sleep -ModuleName Retry -Times 0 -Exactly
+    }
+
+    It 'rejects an object where a root collection array is required' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            [pscustomobject]@{ Headers = ''; Body = '{"id":1}' }
+        }
+
+        {
+            InModuleScope PublicApiComment {
+                Get-PublicApiGitHubCollection `
+                    'repos/example/repository/issues/42/comments'
+            }
+        } | Should -Throw '*did not return an array*'
+    }
+
+    It 'flattens paginated comment arrays without inventing another page boundary' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            if ([int]$Field.page -eq 1) {
+                [pscustomobject]@{ Headers = 'Link: <next>; rel="next"'; Body = '[{"id":1}]' }
+            } else {
+                [pscustomobject]@{ Headers = ''; Body = '[{"id":2},{"id":3}]' }
+            }
         }
 
         $comments = InModuleScope PublicApiComment {
@@ -510,16 +607,28 @@ Describe 'Public API GitHub collection' {
         @($comments.id) | Should -Be @(1, 2, 3)
     }
 
-    It 'extracts an artifact array from each slurped object page' {
-        Mock gh -ModuleName PublicApiComment {
-            $global:LASTEXITCODE = 0
-            return @'
-[
-  {"artifacts":[{"id":1,"name":"first"}]},
-  {"artifacts":[]},
-  {"artifacts":[{"id":2,"name":"second"}]}
-]
-'@
+    It 'extracts an artifact array from each GitHub page' {
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            switch ([int]$Field.page) {
+                1 {
+                    [pscustomobject]@{
+                        Headers = 'Link: <next>; rel="next"'
+                        Body = '{"artifacts":[{"id":1,"name":"first"}]}'
+                    }
+                }
+                2 {
+                    [pscustomobject]@{
+                        Headers = 'Link: <next>; rel="next"'
+                        Body = '{"artifacts":[]}'
+                    }
+                }
+                3 {
+                    [pscustomobject]@{
+                        Headers = ''
+                        Body = '{"artifacts":[{"id":2,"name":"second"}]}'
+                    }
+                }
+            }
         }
 
         $artifacts = InModuleScope PublicApiComment {
@@ -532,28 +641,19 @@ Describe 'Public API GitHub collection' {
     }
 
     It 'resolves a fork pull request from trusted head identity' {
-        Mock gh -ModuleName PublicApiComment {
-            $script:resolvedApiArguments = @($args)
-            $global:LASTEXITCODE = 0
-            return @'
-[[{
-  "number": 42,
-  "state": "open",
-  "head": {
-    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "repo": { "full_name": "contributor/repository" }
-  }
-}]]
-'@
+        Mock Invoke-GitHubApiRead -ModuleName PublicApiComment {
+            $script:resolvedApiField = $Field
+            [pscustomobject]@{
+                Headers = ''
+                Body = '[{"number":42,"state":"open","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"contributor/repository"}}}]'
+            }
         }
 
         $number = Resolve-PublicApiPullRequest -Repository example/repository `
             -HeadRepository contributor/repository -HeadBranch feature -HeadSha ('a' * 40)
 
         $number | Should -Be 42
-        $script:resolvedApiArguments | Should -Contain '--method'
-        $script:resolvedApiArguments | Should -Contain 'GET'
-        $script:resolvedApiArguments | Should -Contain 'head=contributor:feature'
+        $script:resolvedApiField.head | Should -BeExactly 'contributor:feature'
     }
 
     It 'rejects an older producer run for the same live head' {
@@ -628,92 +728,228 @@ Describe 'Public API GitHub collection' {
 }
 
 Describe 'Public API artifact archive staging' {
-    It 'streams a bounded binary download using the first discovered gh application' {
-        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
-            Select-Object -First 1).Path
-        $output = Join-Path $TestDrive 'discovered-binary-output.bin'
-        $bytes = [byte[]] @(0, 1, 2, 255)
-        $expression = '$s = [Console]::OpenStandardOutput(); ' +
-            '$b = [byte[]]@(0, 1, 2, 255); $s.Write($b, 0, $b.Length); $s.Flush()'
+    BeforeEach {
+        Mock Start-Sleep -ModuleName Retry { }
+    }
 
-        $written = InModuleScope PublicApiComment -Parameters @{
-            GhPath = $executable
-            Expression = $expression
+    It 'retries a transient binary GET after removing the failed transfer' {
+        $output = Join-Path $TestDrive 'partial-output.bin'
+        $expected = [byte[]] @(6, 7)
+        InModuleScope PublicApiComment -Parameters @{
             Output = $output
-            MaximumBytes = $bytes.Length
+            Expected = $expected
         } {
-            # Multiple PATH matches must select the first executable, not stringify the collection.
-            Mock Get-Command {
-                [pscustomobject]@{ Path = $GhPath; Source = $GhPath }
-                [pscustomobject]@{ Path = 'missing-gh'; Source = 'missing-gh' }
-            } -ParameterFilter { $Name -eq 'gh' -and $CommandType -eq 'Application' }
-
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = [Net.Http.HttpResponseMessage]::new(200)
+                if ($script:openAttempts -eq 1) {
+                    $stream = [FoloTests.PublicApiPartialFailureStream]::new(
+                        [byte[]] @(1))
+                    $response.Content = [Net.Http.StreamContent]::new($stream)
+                } else {
+                    $response.Content = [Net.Http.ByteArrayContent]::new($Expected)
+                }
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
             Invoke-PublicApiBoundedGitHubDownload `
                 -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
-                -Path $Output -MaximumBytes $MaximumBytes -ArgumentList @(
-                    '-NoProfile', '-NonInteractive', '-Command', $Expression)
-
-            Should -Invoke Get-Command -Times 1 -Exactly `
-                -ParameterFilter { $Name -eq 'gh' -and $CommandType -eq 'Application' }
+                -Path $Output -MaximumBytes $Expected.Length | Should -Be $Expected.Length
+            $script:openAttempts | Should -Be 2
         }
+        [IO.File]::ReadAllBytes($output) | Should -Be $expected
+    }
 
-        $written | Should -Be $bytes.Length
+    It 'retries an HTTP 500 through the real download wrapper' {
+        $output = Join-Path $TestDrive 'server-error-output.bin'
+        $bytes = [byte[]] @(1, 2, 3)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    [Net.Http.HttpResponseMessage]::new(500)
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $content = if ($script:openAttempts -eq 1) {
+                    [byte[]] @(0)
+                } else {
+                    [byte[]] @(1, 2, 3)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new($content)
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
         [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'honors an in-budget HTTP 429 through the real download wrapper' {
+        $output = Join-Path $TestDrive 'throttle-success-output.bin'
+        $bytes = [byte[]] @(4, 5)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    $response = [Net.Http.HttpResponseMessage]::new(429)
+                    $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                    $response
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $content = if ($script:openAttempts -eq 1) {
+                    [byte[]] @(0)
+                } else {
+                    [byte[]] @(4, 5)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new($content)
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'honors Retry-After on a secondary-limit HTTP 403' {
+        $output = Join-Path $TestDrive 'secondary-limit-output.bin'
+        $bytes = [byte[]] @(8, 9)
+        InModuleScope PublicApiComment -Parameters @{ Output = $output; Bytes = $bytes } {
+            $script:openAttempts = 0
+            Mock Open-PublicApiGitHubResponse {
+                $script:openAttempts++
+                $response = if ($script:openAttempts -eq 1) {
+                    $response = [Net.Http.HttpResponseMessage]::new(403)
+                    $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                    $response
+                } else {
+                    [Net.Http.HttpResponseMessage]::new(200)
+                }
+                $response.Content = [Net.Http.ByteArrayContent]::new(
+                    $(if ($script:openAttempts -eq 1) { [byte[]] @(0) } else { $Bytes }))
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            Invoke-PublicApiBoundedGitHubDownload `
+                -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                -Path $Output -MaximumBytes 100 | Should -Be $Bytes.Length
+            $script:openAttempts | Should -Be 2
+        }
+        [IO.File]::ReadAllBytes($output) | Should -Be $bytes
+    }
+
+    It 'does not replay a binary GET whose Retry-After exceeds the budget' {
+        $output = Join-Path $TestDrive 'throttled-output.bin'
+        InModuleScope PublicApiComment -Parameters @{ Output = $output } {
+            Mock Open-PublicApiGitHubResponse {
+                $response = [Net.Http.HttpResponseMessage]::new(429)
+                $response.Content = [Net.Http.ByteArrayContent]::new(
+                    [Text.Encoding]::UTF8.GetBytes('{}'))
+                $response.Headers.TryAddWithoutValidation('Retry-After', '60') | Out-Null
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            {
+                Invoke-PublicApiBoundedGitHubDownload `
+                    -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                    -Path $Output -MaximumBytes 1024
+            } | Should -Throw
+            Should -Invoke Open-PublicApiGitHubResponse -Times 1 -Exactly
+        }
+        Test-Path -LiteralPath $output | Should -BeFalse
+    }
+
+    It 'does not replay a short Retry-After when the primary quota is exhausted' {
+        $output = Join-Path $TestDrive 'primary-quota-output.bin'
+        InModuleScope PublicApiComment -Parameters @{ Output = $output } {
+            Mock Open-PublicApiGitHubResponse {
+                $response = [Net.Http.HttpResponseMessage]::new(429)
+                $response.Headers.TryAddWithoutValidation('Retry-After', '1') | Out-Null
+                $response.Headers.TryAddWithoutValidation(
+                    'X-RateLimit-Remaining', '0') | Out-Null
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
+            {
+                Invoke-PublicApiBoundedGitHubDownload `
+                    -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                    -Path $Output -MaximumBytes 100
+            } | Should -Throw
+            Should -Invoke Open-PublicApiGitHubResponse -Times 1 -Exactly
+        }
+        Test-Path -LiteralPath $output | Should -BeFalse
     }
 
     It 'streams a bounded binary download successfully' {
-        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
-            Select-Object -First 1).Path
         $output = Join-Path $TestDrive 'binary-output.bin'
         $bytes = [byte[]] @(0, 1, 2, 255)
-        $expression = '$s = [Console]::OpenStandardOutput(); ' +
-            '$b = [byte[]]@(0, 1, 2, 255); $s.Write($b, 0, $b.Length); $s.Flush()'
 
         $written = InModuleScope PublicApiComment -Parameters @{
-            Executable = $executable
-            Expression = $expression
+            Bytes = $bytes
             Output = $output
             MaximumBytes = $bytes.Length
         } {
+            Mock Open-PublicApiGitHubResponse {
+                $response = [Net.Http.HttpResponseMessage]::new(200)
+                $response.Content = [Net.Http.ByteArrayContent]::new($Bytes)
+                [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+            }
             Invoke-PublicApiBoundedGitHubDownload `
                 -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
-                -Path $Output -MaximumBytes $MaximumBytes `
-                -Executable $Executable -ArgumentList @(
-                    '-NoProfile', '-NonInteractive', '-Command', $Expression)
+                -Path $Output -MaximumBytes $MaximumBytes
         }
 
         $written | Should -Be $bytes.Length
         [IO.File]::ReadAllBytes($output) | Should -Be $bytes
     }
 
+    It 'times out a response body after headers have arrived' {
+        $output = Join-Path $TestDrive 'body-timeout-output.bin'
+        InModuleScope PublicApiComment -Parameters @{ Output = $output } {
+            $previousTimeout = $script:PublicApiTransferTimeout
+            try {
+                $script:PublicApiTransferTimeout = [TimeSpan]::Zero
+                Mock Open-PublicApiGitHubResponse {
+                    $response = [Net.Http.HttpResponseMessage]::new(200)
+                    $response.Content = [Net.Http.ByteArrayContent]::new([byte[]] @(1, 2))
+                    [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+                }
+                $failure = {
+                    Invoke-PublicApiBoundedGitHubDownloadOnce `
+                        -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
+                        -Path $Output -MaximumBytes 100
+                } | Should -Throw -PassThru
+                $failure.Exception | Should -BeOfType [TimeoutException]
+            } finally {
+                $script:PublicApiTransferTimeout = $previousTimeout
+            }
+        }
+        Test-Path -LiteralPath $output | Should -BeFalse
+    }
+
     It 'terminates an over-budget transfer and removes its partial output' {
-        $executable = (Get-Command pwsh -CommandType Application -ErrorAction Stop |
-            Select-Object -First 1).Path
         $output = Join-Path $TestDrive 'oversized-output.bin'
-        $pidPath = Join-Path $TestDrive 'fake-gh.pid'
-        $pidLiteral = $pidPath | ConvertTo-Json -Compress
-        $expression = "[IO.File]::WriteAllText($pidLiteral, " +
-            "[string][Diagnostics.Process]::GetCurrentProcess().Id); " +
-            '$s = [Console]::OpenStandardOutput(); $b = [byte[]]::new(4096); ' +
-            '$s.Write($b, 0, $b.Length); $s.Flush(); [Threading.Thread]::Sleep(30000)'
 
         {
             InModuleScope PublicApiComment -Parameters @{
-                Executable = $executable
-                Expression = $expression
                 Output = $output
             } {
+                Mock Open-PublicApiGitHubResponse {
+                    $response = [Net.Http.HttpResponseMessage]::new(200)
+                    $response.Content = [Net.Http.ByteArrayContent]::new([byte[]]::new(4096))
+                    [pscustomobject]@{ Client = $null; Request = $null; Response = $response }
+                }
                 Invoke-PublicApiBoundedGitHubDownload `
                     -Endpoint 'repos/example/repository/actions/artifacts/1/zip' `
-                    -Path $Output -MaximumBytes 1024 `
-                    -Executable $Executable -ArgumentList @(
-                        '-NoProfile', '-NonInteractive', '-Command', $Expression)
+                    -Path $Output -MaximumBytes 1024
             }
         } | Should -Throw '*exceeded the 1024 byte limit*'
 
         Test-Path -LiteralPath $output | Should -BeFalse
-        $pidValue = [int](Get-Content -LiteralPath $pidPath -Raw)
-        Get-Process -Id $pidValue -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }
 
     It 'extracts exactly the expected JSON without decompressing other entries' {

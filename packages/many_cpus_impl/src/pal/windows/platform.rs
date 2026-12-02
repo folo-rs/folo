@@ -2330,7 +2330,6 @@ mod tests {
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
 
-
         {
             assert_eq!(
                 f64_diff_abs(max_processor_time, 4.0, PROCESSOR_TIME_CLOSE_ENOUGH),
@@ -2358,7 +2357,6 @@ mod tests {
         // This will internally call "get all processors" to identify the total count,
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
-
 
         {
             assert_eq!(
@@ -2394,7 +2392,6 @@ mod tests {
         // This will internally call "get all processors" to identify the total count,
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
-
 
         {
             assert_eq!(
@@ -2434,7 +2431,6 @@ mod tests {
         // This will internally call "get all processors" to identify the total count,
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
-
 
         {
             assert_eq!(
@@ -2482,7 +2478,6 @@ mod tests {
         // This will internally call "get all processors" to identify the total count,
         // so our simulation will correctly exercise the mocked simulation calls.
         let max_processor_time = platform.max_processor_time();
-
 
         {
             assert_eq!(

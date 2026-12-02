@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "alloc_tracker"
-version = "0.7.13"
+version = "0.7.14"
 dependencies = [
  "all_the_time",
  "criterion",
@@ -230,7 +230,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awaiter_set"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "criterion",
  "futures",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-release-plan"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "clap",
  "crp_diag",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "crp_diag"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "mutants",
  "static_assertions",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "crp_native"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "command-group",
  "criterion",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "crp_publication"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "crp-publication-test-helper",
  "crp_diag",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "crp_versioning"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "criterion",
  "crp_diag",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "crp_workspace"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "criterion",
  "crp_diag",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "events"
-version = "0.7.21"
+version = "0.7.22"
 dependencies = [
  "alloc_tracker",
  "awaiter_set",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "events_once"
-version = "0.5.44"
+version = "0.5.45"
 dependencies = [
  "criterion",
  "futures",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "fast_time"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "criterion",
  "gungraun",
@@ -1655,7 +1655,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "future_deque"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "all_the_time",
  "alloc_tracker",
@@ -1826,15 +1826,16 @@ dependencies = [
 
 [[package]]
 name = "gungraun"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c041375e48b8ef7cd2d0e70715598154af627c1a551e41c35fdb4a2b3910831a"
+checksum = "567eb0538f181f11abc51c5f57ade9e14cfbb1177443da39ac8eafb4e66e4cab"
 dependencies = [
  "bincode-next",
  "derive_more",
  "gungraun-common",
  "gungraun-macros",
  "gungraun-runner",
+ "nix 0.32.0",
 ]
 
 [[package]]
@@ -1845,9 +1846,9 @@ checksum = "bc270ba55639babb5806b62d4bfbc35e15ca15791e3ec00c7b92b39c62a9d8eb"
 
 [[package]]
 name = "gungraun-macros"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08472a9e996a98a5b4274dd342fb32ebe1a5cfeb2662b6578d0c7bf1dd203129"
+checksum = "92fff1f80eb96bbc641fcc020ebb2dcd8b646ea1583e5356535ca8779621d854"
 dependencies = [
  "derive_more",
  "proc-macro-error3",
@@ -1861,9 +1862,9 @@ dependencies = [
 
 [[package]]
 name = "gungraun-runner"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e1460377fe936c3efbe8e27c422b745fa54ebaea81ffe4a53a6f17c7a478683"
+checksum = "ddce5549f1001ba4682a8cb0ae27e49d61327c746db6934f3386a03154cd125f"
 dependencies = [
  "either-or-both",
  "serde",
@@ -2152,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "infinity_pool"
-version = "0.8.35"
+version = "0.8.36"
 dependencies = [
  "alloc_tracker",
  "criterion",
@@ -2336,7 +2337,7 @@ checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linked"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "criterion",
  "gungraun",
@@ -2355,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "linked_macros"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "linked_macros_impl",
  "proc-macro2",
@@ -2363,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "linked_macros_impl"
-version = "1.0.27"
+version = "1.0.28"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2602,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "nm"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "nm_impl",
  "static_assertions",
@@ -2611,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "nm_impl"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "criterion",
  "fast_time",
@@ -2628,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nm",
  "nm_otel_impl",
@@ -2641,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel_impl"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "alloc_tracker",
  "criterion",
