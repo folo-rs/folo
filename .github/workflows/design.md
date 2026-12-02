@@ -46,7 +46,8 @@ GitHub-hosted workflows do not invoke AI. Final approval and merge remain human.
 without affected-package or tooling-input selection. It reuses Standard validation rather than
 maintaining a separate copy of its checks.
 Deep validation covers ordinary Miri, many-seed Miri, mutation testing and careful checks.
-It also runs release-profile Clippy and builds (`build-release`),
+It also runs dependency vulnerability auditing (`audit`),
+release-profile Clippy and builds (`build-release`),
 example execution (`run-examples`),
 dependency default-feature policy checks (`default-features-check`), feature-powerset
 compilation (`hack`), unused-dependency checks (`machete`) and ARM64 tests and benchmark
