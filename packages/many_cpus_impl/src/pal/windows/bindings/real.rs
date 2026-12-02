@@ -68,9 +68,8 @@ impl BuildTargetBindings {
     /// The probe runs before native topology discovery starts. The cached result also keeps
     /// repeated facade construction from retrying unavailable entry points or topology queries.
     pub(crate) fn supports_native_platform() -> bool {
-        *NATIVE_PLATFORM_SUPPORTED.get_or_init(|| {
-            cpu_set_functions().is_some() && supports_numa_node_ex()
-        })
+        *NATIVE_PLATFORM_SUPPORTED
+            .get_or_init(|| cpu_set_functions().is_some() && supports_numa_node_ex())
     }
 }
 
@@ -198,13 +197,8 @@ impl Bindings for BuildTargetBindings {
 
         // SAFETY: The runtime capability probe verified the entry point. `masks` is readable for
         // `mask_count` elements for the duration of the call.
-        let result = unsafe {
-            (functions.set_thread_selected)(
-                current_thread,
-                masks.as_ptr(),
-                mask_count,
-            )
-        };
+        let result =
+            unsafe { (functions.set_thread_selected)(current_thread, masks.as_ptr(), mask_count) };
         result
             .ok()
             .expect("platform refused to accept a new current thread processor affinity");
@@ -357,14 +351,15 @@ impl Bindings for BuildTargetBindings {
 
 /// Returns cached CPU-set entry points after native support has been selected.
 fn required_cpu_set_functions() -> &'static CpuSetFunctions {
-    cpu_set_functions().expect(
-        "native Windows PAL is used only after the CPU-set capability probe succeeded",
-    )
+    cpu_set_functions()
+        .expect("native Windows PAL is used only after the CPU-set capability probe succeeded")
 }
 
 /// Returns dynamically loaded CPU-set entry points, caching both success and failure once.
 fn cpu_set_functions() -> Option<&'static CpuSetFunctions> {
-    CPU_SET_FUNCTIONS.get_or_init(load_cpu_set_functions).as_ref()
+    CPU_SET_FUNCTIONS
+        .get_or_init(load_cpu_set_functions)
+        .as_ref()
 }
 
 /// Loads the CPU-set APIs without creating static imports in the executable import table.
@@ -372,8 +367,7 @@ fn load_cpu_set_functions() -> Option<CpuSetFunctions> {
     // SAFETY: `w!` provides a NUL-terminated UTF-16 string with static lifetime.
     let module = unsafe { GetModuleHandleW(w!("kernel32.dll")) }.ok()?;
 
-    let get_process_default_cpu_set_masks =
-        load_get_process_default_cpu_set_masks(module)?;
+    let get_process_default_cpu_set_masks = load_get_process_default_cpu_set_masks(module)?;
     let get_thread_selected_cpu_set_masks = load_get_thread_selected_cpu_set_masks(module)?;
     let set_thread_selected_cpu_set_masks = load_set_thread_selected_cpu_set_masks(module)?;
 
@@ -390,17 +384,12 @@ fn load_get_process_default_cpu_set_masks(
 ) -> Option<GetProcessDefaultCpuSetMasksFn> {
     // SAFETY: `module` is a live `kernel32.dll` module handle and `s!` supplies a NUL-terminated
     // procedure name with static lifetime.
-    let function = unsafe {
-        GetProcAddress(module, s!("GetProcessDefaultCpuSetMasks"))
-    }?;
+    let function = unsafe { GetProcAddress(module, s!("GetProcessDefaultCpuSetMasks")) }?;
 
     // SAFETY: We verify the documented `GetProcessDefaultCpuSetMasks` entry point from
     // `kernel32.dll`, whose system ABI matches `GetProcessDefaultCpuSetMasksFn`.
     Some(unsafe {
-        transmute::<
-            unsafe extern "system" fn() -> isize,
-            GetProcessDefaultCpuSetMasksFn,
-        >(function)
+        transmute::<unsafe extern "system" fn() -> isize, GetProcessDefaultCpuSetMasksFn>(function)
     })
 }
 
@@ -441,11 +430,7 @@ fn supports_numa_node_ex() -> bool {
     // SAFETY: `required_length` remains valid for writes throughout the call. The null output
     // buffer requests a required-size probe as documented by `GetLogicalProcessorInformationEx`.
     let result = unsafe {
-        GetLogicalProcessorInformationEx(
-            RelationNumaNodeEx,
-            None,
-            &raw mut required_length,
-        )
+        GetLogicalProcessorInformationEx(RelationNumaNodeEx, None, &raw mut required_length)
     };
 
     matches!(
