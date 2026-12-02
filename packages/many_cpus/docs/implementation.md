@@ -13,15 +13,16 @@ platform's own document rather than here:
 
 ## Windows runtime selection
 
-The Windows implementation probes the required CPU-set functions and multi-group NUMA topology
-query when the real hardware singleton is initialized. The process caches the probe result and
-chooses either the native Windows PAL or the existing fallback PAL before either implementation
-enumerates topology. This keeps old Windows compatibility inside one binary and avoids
-capability-dependent imports of CPU-set functions from the executable's import table. Repeated
-hardware access reuses the selected platform and does not repeat availability checks.
+The Windows implementation probes the required CPU-set functions and `RelationNumaNodeEx` query
+when the real hardware singleton is initialized. `RelationNumaNodeEx` is the Windows processor
+relationship query that lets one NUMA node describe affinity masks across multiple processor
+groups. The process caches the probe result and chooses either the native Windows PAL or the
+existing fallback PAL before either implementation enumerates topology. This keeps old Windows
+compatibility inside one binary and avoids capability-dependent imports of CPU-set functions from
+the executable's import table. Repeated hardware access reuses the selected platform and does not
+repeat availability checks.
 
-The `ExplicitFallback` facade variant is compiled in tests and on every Windows build. Under Miri,
-the PAL selection instead makes the fallback implementation the primary `Target`, so that
-configuration also contains an unused `ExplicitFallback` variant. Keeping the broader guard avoids
-conditional complexity in the facade without changing Miri selection: `PlatformFacade::target()`
-still resolves to `Target`, which is already the fallback implementation.
+The `ExplicitFallback` facade variant is compiled in tests and for native non-Miri Windows builds,
+where it can be selected beside the native PAL. Under Miri, the PAL selector instead makes the
+fallback implementation the primary `Target`. `PlatformFacade::target()` therefore continues to
+resolve to `Target`, which is already the fallback implementation in that configuration.

@@ -290,9 +290,9 @@ impl SystemHardware {
     ///
     /// The fallback platform is a simple implementation that does not use platform-specific
     /// APIs and is useful for testing cross-platform behavior.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-test-util"))]
     #[must_use]
-    pub(crate) fn fallback() -> Self {
+    pub fn fallback() -> Self {
         use crate::pal::fallback::BUILD_TARGET_PLATFORM;
 
         Self::from_platform(PlatformFacade::ExplicitFallback(&BUILD_TARGET_PLATFORM))

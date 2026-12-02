@@ -147,16 +147,18 @@ Describe 'Planned tooling results' {
         $script:plan = @{
             workflows = $false; script_analysis = $false; bicep = $false; script_domains = @()
             release_binary_smoke = $false
+            windows_imports = $false
             benchmark_canary = $false; benchmark_canary_trusted = $true
         }
         $script:needs = @{
             prepare = @{ result = 'success'; outputs = @{
                     packages_json = '[]'; script_domains = '[]'; benchmark_canary = 'false'
-                    release_binary_smoke = 'false'
+                    release_binary_smoke = 'false'; windows_imports = 'false'
                 } }
             'test-scripts' = @{ result = 'skipped' }
             'validate-workflows' = @{ result = 'skipped' }
             'benchmark-canary' = @{ result = 'skipped' }
+            'verify-windows-imports' = @{ result = 'skipped' }
         }
         function Assert-PlannedResult {
             $needs.prepare.outputs.plan = ConvertTo-Json -InputObject $plan -Compress
@@ -211,6 +213,19 @@ Describe 'Planned tooling results' {
         { Assert-PlannedResult } | Should -Not -Throw
     }
 
+    It 'requires the Windows import job when tooling or many_cpus selects it' {
+        $plan.windows_imports = $true
+        { Assert-PlannedResult } | Should -Throw
+        $needs.prepare.outputs.windows_imports = 'true'
+        { Assert-PlannedResult } | Should -Throw
+        $needs['verify-windows-imports'].result = 'success'
+        { Assert-PlannedResult } | Should -Not -Throw
+        $plan.windows_imports = $false
+        $needs.prepare.outputs.windows_imports = 'true'
+        $needs.prepare.outputs.packages_json = '["many_cpus_impl"]'
+        { Assert-PlannedResult } | Should -Not -Throw
+    }
+
     It 'rejects a lost release binary smoke selection for <_>' -ForEach @('cargo-release-plan') {
         $needs.prepare.outputs.packages_json = ConvertTo-Json -InputObject @($_) -Compress
         $needs.prepare.outputs.script_domains = '["release"]'
@@ -244,7 +259,7 @@ Describe 'Planned tooling results' {
     }
 
     It 'rejects omitted conditional jobs even for a no-work plan' -ForEach @(
-        'test-scripts', 'validate-workflows', 'benchmark-canary'
+        'test-scripts', 'validate-workflows', 'benchmark-canary', 'verify-windows-imports'
     ) {
         $needs.Remove($_)
         { Assert-PlannedResult } | Should -Throw
@@ -258,7 +273,8 @@ Describe 'Planned tooling results' {
     }
 
     It 'rejects absent preparation output <_>' -ForEach @(
-        'plan', 'packages_json', 'script_domains', 'release_binary_smoke', 'benchmark_canary'
+        'plan', 'packages_json', 'script_domains', 'release_binary_smoke', 'windows_imports',
+        'benchmark_canary'
     ) {
         $needs.prepare.outputs.plan = ConvertTo-Json -InputObject $plan -Compress
         $needs.prepare.outputs.Remove($_)

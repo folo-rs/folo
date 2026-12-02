@@ -41,6 +41,8 @@ doc = false
 # See docs/impl-crate-split.md for the `test-util` vs `private-test-util`
 # distinction.
 test-util = []
+# Exposes fallback construction only to this implementation crate's integration tests.
+private-test-util = []
 
 [dependencies]
 cpulist = { workspace = true }
@@ -104,6 +106,10 @@ harness = false
 [[bench]]
 name = "many_cpus_processor_set_builder"
 harness = false
+
+[[test]]
+name = "many_cpus_fallback_hardware"
+required-features = ["private-test-util"]
 
 [lints]
 workspace = true

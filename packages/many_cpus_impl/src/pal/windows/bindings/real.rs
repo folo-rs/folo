@@ -26,6 +26,16 @@ use windows::core::{BOOL, HRESULT, PCWSTR, Result, s, w};
 
 use crate::pal::windows::Bindings;
 
+/// FFI bindings that target the real operating system that the build is targeting.
+///
+/// You would only use different bindings in PAL unit tests that need to use mock bindings.
+/// Even then, whenever possible, unit tests should use real bindings for maximum realism.
+#[derive(Debug)]
+pub(crate) struct BuildTargetBindings {
+    /// Capability-proven entry points used by every native CPU-set operation.
+    cpu_set_functions: &'static CpuSetFunctions,
+}
+
 /// Signature of the native process-default CPU-set query.
 type GetProcessDefaultCpuSetMasksFn =
     unsafe extern "system" fn(HANDLE, *mut GROUP_AFFINITY, u16, *mut u16) -> BOOL;
@@ -52,24 +62,83 @@ struct CpuSetFunctions {
 /// Stores the one-time CPU-set loader result, including a cached unavailable state.
 static CPU_SET_FUNCTIONS: OnceLock<Option<CpuSetFunctions>> = OnceLock::new();
 
-/// Stores the complete native capability decision used to select the Windows PAL.
-static NATIVE_PLATFORM_SUPPORTED: OnceLock<bool> = OnceLock::new();
+/// Stores individual entry-point availability after the dynamic CPU-set loader runs once.
+static CPU_SET_AVAILABILITY: OnceLock<[bool; 3]> = OnceLock::new();
 
-/// FFI bindings that target the real operating system that the build is targeting.
-///
-/// You would only use different bindings in PAL unit tests that need to use mock bindings.
-/// Even then, whenever possible, unit tests should use real bindings for maximum realism.
-#[derive(Debug, Default)]
-pub(crate) struct BuildTargetBindings;
+/// Stores the native binding instance after the capability probe proves its invariants.
+static BUILD_TARGET_BINDINGS: OnceLock<BuildTargetBindings> = OnceLock::new();
+
+/// Stores the complete one-time capability probe used to select the Windows PAL.
+static NATIVE_CAPABILITIES: OnceLock<NativeCapabilityProbe> = OnceLock::new();
+
+/// Results of probing capabilities required by the native Windows PAL.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeCapabilityProbe {
+    /// Whether the process-default CPU-set query is available.
+    process_default_cpu_set_masks: bool,
+
+    /// Whether the selected-thread CPU-set query is available.
+    thread_selected_cpu_set_masks: bool,
+
+    /// Whether the selected-thread CPU-set update is available.
+    set_thread_selected_cpu_set_masks: bool,
+
+    /// Whether the multi-group NUMA topology relationship is available.
+    numa_node_ex: bool,
+}
 
 impl BuildTargetBindings {
+    /// Returns native bindings only after every required capability has been proved available.
+    pub(crate) fn target() -> Option<&'static Self> {
+        if !Self::supports_native_platform() {
+            return None;
+        }
+
+        let cpu_set_functions = cpu_set_functions()?;
+        Some(BUILD_TARGET_BINDINGS.get_or_init(|| Self { cpu_set_functions }))
+    }
+
     /// Selects native Windows support after probing all required capabilities exactly once.
     ///
     /// The probe runs before native topology discovery starts. The cached result also keeps
     /// repeated facade construction from retrying unavailable entry points or topology queries.
     pub(crate) fn supports_native_platform() -> bool {
-        *NATIVE_PLATFORM_SUPPORTED
-            .get_or_init(|| cpu_set_functions().is_some() && supports_numa_node_ex())
+        Self::native_capabilities().supports_native_platform()
+    }
+
+    /// Reports the individual results of the one-time native Windows capability probe.
+    pub(crate) fn native_capabilities() -> NativeCapabilityProbe {
+        *NATIVE_CAPABILITIES.get_or_init(|| {
+            let cpu_set_availability = cpu_set_availability();
+
+            NativeCapabilityProbe {
+                process_default_cpu_set_masks: cpu_set_availability[0],
+                thread_selected_cpu_set_masks: cpu_set_availability[1],
+                set_thread_selected_cpu_set_masks: cpu_set_availability[2],
+                numa_node_ex: supports_numa_node_ex(),
+            }
+        })
+    }
+}
+
+impl NativeCapabilityProbe {
+    /// Returns whether all capabilities required by the native Windows PAL are available.
+    pub(crate) const fn supports_native_platform(self) -> bool {
+        self.process_default_cpu_set_masks
+            && self.thread_selected_cpu_set_masks
+            && self.set_thread_selected_cpu_set_masks
+            && self.numa_node_ex
+    }
+
+    /// Constructs capability results supplied by selection tests.
+    #[cfg(test)]
+    pub(crate) const fn test(capabilities: [bool; 4]) -> Self {
+        Self {
+            process_default_cpu_set_masks: capabilities[0],
+            thread_selected_cpu_set_masks: capabilities[1],
+            set_thread_selected_cpu_set_masks: capabilities[2],
+            numa_node_ex: capabilities[3],
+        }
     }
 }
 
@@ -117,7 +186,7 @@ impl Bindings for BuildTargetBindings {
     fn get_current_process_default_cpu_set_masks(&self) -> Vec<GROUP_AFFINITY> {
         // SAFETY: No safety requirements. Does not require closing the handle.
         let current_process = unsafe { GetCurrentProcess() };
-        let functions = required_cpu_set_functions();
+        let functions = self.cpu_set_functions;
 
         // TODO: We should cache this, asking this info from the OS can be expensive.
         // TODO: Should we kick this upstream? Though rather annoying low level API for that...
@@ -127,7 +196,7 @@ impl Bindings for BuildTargetBindings {
         let mut buffer = vec![GROUP_AFFINITY::default(); max_group_count as usize];
 
         let buffer_capacity = u16::try_from(buffer.len())
-            .expect("Windows cannot expose more processor groups than a CPU-set mask count holds");
+            .expect("processor group count is u16 so a same-sized buffer must fit");
 
         // How many masks from our buffer were actually used. NB! This can be 0 if there is no
         // default CPU set mask applied to the process (which implies all processors are available).
@@ -154,7 +223,7 @@ impl Bindings for BuildTargetBindings {
     fn get_current_thread_cpu_set_masks(&self) -> Vec<GROUP_AFFINITY> {
         // SAFETY: No safety requirements. Does not require closing the handle.
         let current_thread = unsafe { GetCurrentThread() };
-        let functions = required_cpu_set_functions();
+        let functions = self.cpu_set_functions;
 
         // TODO: We should cache this, asking this info from the OS can be expensive.
         // TODO: Should we kick this upstream? Though rather annoying low level API for that...
@@ -164,7 +233,7 @@ impl Bindings for BuildTargetBindings {
         let mut buffer = vec![GROUP_AFFINITY::default(); max_group_count as usize];
 
         let buffer_capacity = u16::try_from(buffer.len())
-            .expect("Windows cannot expose more processor groups than a CPU-set mask count holds");
+            .expect("processor group count is u16 so a same-sized buffer must fit");
 
         // How many masks from our buffer were actually used. NB! This can be 0 if there is no
         // default CPU set mask applied to the process (which implies all processors are available).
@@ -191,9 +260,9 @@ impl Bindings for BuildTargetBindings {
     fn set_current_thread_cpu_set_masks(&self, masks: &[GROUP_AFFINITY]) {
         // SAFETY: No safety requirements. Does not require closing the handle.
         let current_thread = unsafe { GetCurrentThread() };
-        let functions = required_cpu_set_functions();
+        let functions = self.cpu_set_functions;
         let mask_count = u16::try_from(masks.len())
-            .expect("Windows cannot accept more processor groups than a CPU-set mask count holds");
+            .expect("pinning constructs one mask per u16 processor group index");
 
         // SAFETY: The runtime capability probe verified the entry point. `masks` is readable for
         // `mask_count` elements for the duration of the call.
@@ -349,12 +418,6 @@ impl Bindings for BuildTargetBindings {
     }
 }
 
-/// Returns cached CPU-set entry points after native support has been selected.
-fn required_cpu_set_functions() -> &'static CpuSetFunctions {
-    cpu_set_functions()
-        .expect("native Windows PAL is used only after the CPU-set capability probe succeeded")
-}
-
 /// Returns dynamically loaded CPU-set entry points, caching both success and failure once.
 fn cpu_set_functions() -> Option<&'static CpuSetFunctions> {
     CPU_SET_FUNCTIONS
@@ -362,19 +425,35 @@ fn cpu_set_functions() -> Option<&'static CpuSetFunctions> {
         .as_ref()
 }
 
+/// Returns the one-time availability result for each required CPU-set entry point.
+fn cpu_set_availability() -> &'static [bool; 3] {
+    // This initializes the function table and its availability record together.
+    _ = cpu_set_functions();
+    CPU_SET_AVAILABILITY.get_or_init(|| [false; 3])
+}
+
 /// Loads the CPU-set APIs without creating static imports in the executable import table.
 fn load_cpu_set_functions() -> Option<CpuSetFunctions> {
+    // `kernel32.dll` is already loaded by this executable because the process calls its Win32
+    // entry points through the static import table. It cannot be unloaded for the process
+    // lifetime, so addresses resolved from it remain callable after this function returns.
+    //
     // SAFETY: `w!` provides a NUL-terminated UTF-16 string with static lifetime.
     let module = unsafe { GetModuleHandleW(w!("kernel32.dll")) }.ok()?;
 
-    let get_process_default_cpu_set_masks = load_get_process_default_cpu_set_masks(module)?;
-    let get_thread_selected_cpu_set_masks = load_get_thread_selected_cpu_set_masks(module)?;
-    let set_thread_selected_cpu_set_masks = load_set_thread_selected_cpu_set_masks(module)?;
+    let get_process_default_cpu_set_masks = load_get_process_default_cpu_set_masks(module);
+    let get_thread_selected_cpu_set_masks = load_get_thread_selected_cpu_set_masks(module);
+    let set_thread_selected_cpu_set_masks = load_set_thread_selected_cpu_set_masks(module);
+    _ = CPU_SET_AVAILABILITY.set([
+        get_process_default_cpu_set_masks.is_some(),
+        get_thread_selected_cpu_set_masks.is_some(),
+        set_thread_selected_cpu_set_masks.is_some(),
+    ]);
 
     Some(CpuSetFunctions {
-        get_process_default: get_process_default_cpu_set_masks,
-        get_thread_selected: get_thread_selected_cpu_set_masks,
-        set_thread_selected: set_thread_selected_cpu_set_masks,
+        get_process_default: get_process_default_cpu_set_masks?,
+        get_thread_selected: get_thread_selected_cpu_set_masks?,
+        set_thread_selected: set_thread_selected_cpu_set_masks?,
     })
 }
 
@@ -386,8 +465,9 @@ fn load_get_process_default_cpu_set_masks(
     // procedure name with static lifetime.
     let function = unsafe { GetProcAddress(module, s!("GetProcessDefaultCpuSetMasks")) }?;
 
-    // SAFETY: We verify the documented `GetProcessDefaultCpuSetMasks` entry point from
-    // `kernel32.dll`, whose system ABI matches `GetProcessDefaultCpuSetMasksFn`.
+    // SAFETY: The named Windows API has the documented system ABI represented by
+    // `GetProcessDefaultCpuSetMasksFn`. `kernel32.dll` remains loaded for the process lifetime, as
+    // established in `load_cpu_set_functions`, so the returned address remains callable.
     Some(unsafe {
         transmute::<unsafe extern "system" fn() -> isize, GetProcessDefaultCpuSetMasksFn>(function)
     })
@@ -401,8 +481,9 @@ fn load_get_thread_selected_cpu_set_masks(
     // procedure name with static lifetime.
     let function = unsafe { GetProcAddress(module, s!("GetThreadSelectedCpuSetMasks")) }?;
 
-    // SAFETY: We verify the documented `GetThreadSelectedCpuSetMasks` entry point from
-    // `kernel32.dll`, whose system ABI matches `GetThreadSelectedCpuSetMasksFn`.
+    // SAFETY: The named Windows API has the documented system ABI represented by
+    // `GetThreadSelectedCpuSetMasksFn`. `kernel32.dll` remains loaded for the process lifetime, as
+    // established in `load_cpu_set_functions`, so the returned address remains callable.
     Some(unsafe {
         transmute::<unsafe extern "system" fn() -> isize, GetThreadSelectedCpuSetMasksFn>(function)
     })
@@ -416,8 +497,9 @@ fn load_set_thread_selected_cpu_set_masks(
     // procedure name with static lifetime.
     let function = unsafe { GetProcAddress(module, s!("SetThreadSelectedCpuSetMasks")) }?;
 
-    // SAFETY: We verify the documented `SetThreadSelectedCpuSetMasks` entry point from
-    // `kernel32.dll`, whose system ABI matches `SetThreadSelectedCpuSetMasksFn`.
+    // SAFETY: The named Windows API has the documented system ABI represented by
+    // `SetThreadSelectedCpuSetMasksFn`. `kernel32.dll` remains loaded for the process lifetime, as
+    // established in `load_cpu_set_functions`, so the returned address remains callable.
     Some(unsafe {
         transmute::<unsafe extern "system" fn() -> isize, SetThreadSelectedCpuSetMasksFn>(function)
     })

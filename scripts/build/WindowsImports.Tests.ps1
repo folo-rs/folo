@@ -1,8 +1,8 @@
 #Requires -Version 7.6
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
-# Protects the PE-import policy used by the Windows Standard validation step from accepting the
-# unchanged static-import shape or rejecting a valid dynamic resolver.
+# Protects the PE-import policy used by Windows Standard validation from accepting represented
+# forbidden CPU-set imports or rejecting the permitted dynamic resolver imports.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -12,7 +12,7 @@ BeforeAll {
 }
 
 Describe 'Windows PE import policy' {
-    It 'rejects unchanged static <Name> import' -ForEach @(
+    It 'rejects represented static <Name> import' -ForEach @(
         @{ Name = 'GetProcessDefaultCpuSetMasks' },
         @{ Name = 'GetThreadSelectedCpuSetMasks' },
         @{ Name = 'SetThreadSelectedCpuSetMasks' }
@@ -35,8 +35,8 @@ Describe 'Windows PE import policy' {
             'File Type: EXECUTABLE IMAGE',
             'Section contains the following imports:',
             '    KERNEL32.dll',
-            '        GetProcAddress',
-            '        GetModuleHandleW'
+            '        0 GetProcAddress',
+            '        0 GetModuleHandleW'
         )
 
         { Assert-NoForbiddenWindowsImport -DumpbinOutput $output } |

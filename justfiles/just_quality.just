@@ -105,12 +105,22 @@ verify-caller-fixture:
 # that older Windows cannot load. Ref: .github/workflows/implementation.md#standard-validation-structure.
 [group('quality')]
 [script]
-verify-windows-imports:
+verify-windows-imports PACKAGES="{{ package }}":
+    #Requires -Version 7.6
+
     Set-StrictMode -Version Latest
     $ErrorActionPreference = "Stop"
     $PSNativeCommandUseErrorActionPreference = $true
 
     if (-not $IsWindows) {
+        return
+    }
+
+    $selectedPackages = @("{{ PACKAGES }}" -split '\s+' | Where-Object { $_ })
+    $selectedManyCpusPackages = @(
+        $selectedPackages | Where-Object { $_ -cin @('many_cpus', 'many_cpus_impl') }
+    )
+    if ($selectedPackages.Count -gt 0 -and $selectedManyCpusPackages.Count -eq 0) {
         return
     }
 
@@ -308,7 +318,7 @@ validate-local:
     just package="{{ package }}" check release
     just package="{{ package }}" clippy release
     just package="{{ package }}" build release
-    just verify-windows-imports
+    just package="{{ package }}" verify-windows-imports
 
 # Run explicit deep checks without rerunning shallow checks.
 # Ref: .github/workflows/design.md#shallow-and-deep-validation.

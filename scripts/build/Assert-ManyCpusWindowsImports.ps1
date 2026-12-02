@@ -1,8 +1,8 @@
 #Requires -Version 7.6
 
-# Standard validation calls this thin boundary after many_cpus test compilation. It builds the
-# release example that exercises topology and pinning, then delegates PE import policy to the
-# Pester-tested WindowsImports module.
+# Standard validation calls this thin boundary after many_cpus test compilation. It forwards the
+# optional artifact and tool overrides to the Pester-tested WindowsImports module, which owns the
+# release example build and PE import policy.
 [CmdletBinding()]
 param(
     [AllowNull()]

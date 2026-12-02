@@ -1,11 +1,14 @@
 #Requires -Version 7.6
 
-# Validates many_cpus release executables for Standard validation. The module owns Visual Studio
-# tool discovery, PE import inspection and the exact symbol policy; the thin entry point builds the
-# representative topology-and-pinning example and forwards its artifact to this boundary.
+# Validates many_cpus release executables for Standard validation. The module owns the
+# representative example build, Cargo artifact resolution, Visual Studio tool discovery, PE import
+# inspection and the exact symbol policy; the thin entry point forwards caller inputs to this
+# boundary.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+
+Import-Module (Join-Path $PSScriptRoot 'CargoExecutable.psm1') -Force
 
 $script:ForbiddenCpuSetImports = @(
     'GetProcessDefaultCpuSetMasks',
@@ -112,16 +115,20 @@ function Invoke-WindowsImportValidation {
     }
 
     if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
+        $targetName = 'many_cpus_spawn_on_inherited_processors'
+
         Push-Location -LiteralPath $RepositoryRoot
         try {
-            & cargo build -p many_cpus --example many_cpus_spawn_on_selected_processors `
-                --release --all-features --locked
+            $cargoMessage = @(
+                & cargo build -p many_cpus --example $targetName `
+                    --release --all-features --locked --message-format=json
+            )
         } finally {
             Pop-Location
         }
 
-        $ExecutablePath = Join-Path $RepositoryRoot `
-            'target\release\examples\many_cpus_spawn_on_selected_processors.exe'
+        $ExecutablePath = Resolve-CargoExecutable -CargoMessage $cargoMessage `
+            -TargetName $targetName
     }
 
     $executable = Get-Item -LiteralPath $ExecutablePath -ErrorAction Stop

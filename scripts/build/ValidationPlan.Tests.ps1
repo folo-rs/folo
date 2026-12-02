@@ -255,13 +255,46 @@ Describe 'Caller integration selection' {
     }
 
     It 'rejects absent or malformed canary selection fields' -ForEach @(
-        'benchmark_canary', 'benchmark_canary_trusted'
+        'benchmark_canary', 'benchmark_canary_trusted', 'windows_imports'
     ) {
         $plan = Get-ValidationPlan -ChangedPath @()
         $plan.Remove($_)
         { Read-ValidationPlan -Json (ConvertTo-PlanJson $plan) } | Should -Throw
         $plan[$_] = 'false'
         { Read-ValidationPlan -Json (ConvertTo-PlanJson $plan) } | Should -Throw
+    }
+}
+
+Describe 'Windows import check selection' {
+    It 'selects check tooling inputs independently of Cargo scope' -ForEach @(
+        '.github/workflows/standard-validation.yml',
+        'justfiles/just_quality.just',
+        'scripts/build/Assert-ManyCpusWindowsImports.ps1',
+        'scripts/build/WindowsImports.psm1',
+        'scripts/build/WindowsImports.Tests.ps1',
+        'scripts/build/CargoExecutable.psm1',
+        'scripts/build/CargoExecutable.Tests.ps1'
+    ) {
+        $plan = ConvertTo-PlanJson (Get-ValidationPlan -ChangedPath @($_))
+        Test-WindowsImportCheckSelected -PlanJson $plan -AffectedPackageJson '[]' | Should -BeTrue
+    }
+
+    It 'selects affected many_cpus packages and no unrelated package' {
+        $plan = ConvertTo-PlanJson (Get-ValidationPlan -ChangedPath @('Cargo.lock'))
+        foreach ($packageName in @('many_cpus', 'many_cpus_impl')) {
+            Test-WindowsImportCheckSelected -PlanJson $plan `
+                -AffectedPackageJson (ConvertTo-Json -InputObject @($packageName) -Compress) |
+                Should -BeTrue
+        }
+        Test-WindowsImportCheckSelected -PlanJson $plan `
+            -AffectedPackageJson '["events_once"]' | Should -BeFalse
+    }
+
+    It 'runs for a full main validation' {
+        $plan = Get-ValidationWorkflowPlan -EventName 'push' -EventData @{} `
+            -Ref 'refs/heads/main' -Repository 'folo-rs/folo'
+        Test-WindowsImportCheckSelected -PlanJson (ConvertTo-PlanJson $plan) `
+            -AffectedPackageJson '[]' | Should -BeTrue
     }
 }
 
