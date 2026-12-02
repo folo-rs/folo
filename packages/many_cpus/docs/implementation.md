@@ -19,3 +19,9 @@ chooses either the native Windows PAL or the existing fallback PAL before either
 enumerates topology. This keeps old Windows compatibility inside one binary and avoids
 capability-dependent imports of CPU-set functions from the executable's import table. Repeated
 hardware access reuses the selected platform and does not repeat availability checks.
+
+The `ExplicitFallback` facade variant is compiled in tests and on every Windows build. Under Miri,
+the PAL selection instead makes the fallback implementation the primary `Target`, so that
+configuration also contains an unused `ExplicitFallback` variant. Keeping the broader guard avoids
+conditional complexity in the facade without changing Miri selection: `PlatformFacade::target()`
+still resolves to `Target`, which is already the fallback implementation.

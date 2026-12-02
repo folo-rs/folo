@@ -295,7 +295,7 @@ impl SystemHardware {
     pub(crate) fn fallback() -> Self {
         use crate::pal::fallback::BUILD_TARGET_PLATFORM;
 
-        Self::from_platform(PlatformFacade::Fallback(&BUILD_TARGET_PLATFORM))
+        Self::from_platform(PlatformFacade::ExplicitFallback(&BUILD_TARGET_PLATFORM))
     }
 
     /// Returns the unique ID of the hardware instance this handle refers to.

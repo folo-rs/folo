@@ -6,16 +6,23 @@ use derive_more::derive::Display;
 
 #[cfg(any(test, feature = "test-util"))]
 use crate::fake::platform::FakeProcessor;
-#[cfg(any(test, all(windows, not(miri))))]
+#[cfg(any(test, windows))]
 use crate::pal::fallback::ProcessorImpl as FallbackProcessor;
 use crate::pal::{AbstractProcessor, ProcessorImpl};
 
+/// Dispatches processor operations to the selected PAL implementation.
+///
+/// `Target` is the build-selected primary implementation; on unsupported platforms and under
+/// Miri, that implementation is itself the fallback PAL. `ExplicitFallback` keeps fallback
+/// processors distinguishable when a native Windows target selects that PAL at runtime.
 #[derive(Clone, Display)]
 pub(crate) enum ProcessorFacade {
+    /// A processor from the build-selected primary PAL, which may be native or fallback.
     Target(ProcessorImpl),
 
-    #[cfg(any(test, all(windows, not(miri))))]
-    Fallback(FallbackProcessor),
+    /// A processor from the explicitly selected fallback PAL.
+    #[cfg(any(test, windows))]
+    ExplicitFallback(FallbackProcessor),
 
     /// Fake processor for the public test-util feature.
     #[cfg(any(test, feature = "test-util"))]
@@ -29,8 +36,8 @@ impl ProcessorFacade {
     pub(crate) fn as_target(&self) -> &ProcessorImpl {
         match self {
             Self::Target(p) => p,
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(_) => panic!("attempted to dereference facade into wrong type"),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(_) => panic!("attempted to dereference facade into wrong type"),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(_) => panic!("attempted to dereference facade into wrong type"),
         }
@@ -47,8 +54,8 @@ impl AbstractProcessor for ProcessorFacade {
     fn id(&self) -> crate::ProcessorId {
         match self {
             Self::Target(p) => p.id(),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(p) => p.id(),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(p) => p.id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.id(),
         }
@@ -57,8 +64,8 @@ impl AbstractProcessor for ProcessorFacade {
     fn memory_region_id(&self) -> crate::MemoryRegionId {
         match self {
             Self::Target(p) => p.memory_region_id(),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(p) => p.memory_region_id(),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(p) => p.memory_region_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.memory_region_id(),
         }
@@ -67,8 +74,8 @@ impl AbstractProcessor for ProcessorFacade {
     fn efficiency_class(&self) -> crate::EfficiencyClass {
         match self {
             Self::Target(p) => p.efficiency_class(),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(p) => p.efficiency_class(),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(p) => p.efficiency_class(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.efficiency_class(),
         }
@@ -77,8 +84,8 @@ impl AbstractProcessor for ProcessorFacade {
     fn relative_speed(&self) -> crate::RelativeSpeed {
         match self {
             Self::Target(p) => p.relative_speed(),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(p) => p.relative_speed(),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(p) => p.relative_speed(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.relative_speed(),
         }
@@ -87,8 +94,8 @@ impl AbstractProcessor for ProcessorFacade {
     fn model(&self) -> Option<&str> {
         match self {
             Self::Target(p) => p.model(),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(p) => p.model(),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(p) => p.model(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.model(),
         }
@@ -113,8 +120,8 @@ impl Debug for ProcessorFacade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Target(inner) => inner.fmt(f),
-            #[cfg(any(test, all(windows, not(miri))))]
-            Self::Fallback(inner) => inner.fmt(f),
+            #[cfg(any(test, windows))]
+            Self::ExplicitFallback(inner) => inner.fmt(f),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(inner) => inner.fmt(f),
         }
