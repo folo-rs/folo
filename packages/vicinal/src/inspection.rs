@@ -43,9 +43,11 @@ impl<'a> PoolInspection<'a> {
     }
 
     /// Returns the pool name captured when this inspection was created.
+    ///
+    /// The returned value remains borrowed from the pool after this inspection is dropped.
     #[must_use]
     #[inline]
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &'a str {
         self.name
     }
 

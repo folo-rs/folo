@@ -45,9 +45,11 @@ fn public_inspection_sample_outlives_its_capture() {
         let inspection = pool.inspect();
         assert_eq!(inspection.name(), "public-inspection");
         assert!(!inspection.is_poisoned());
-        inspection.groups().next().unwrap()
+        (inspection.name(), inspection.groups().next().unwrap())
     };
+    let (name, captured) = captured;
 
+    assert_eq!(name, "public-inspection");
     assert_eq!(format!("{}", captured.description()), "public");
     assert_eq!(captured.worker_count(), 0);
     assert_eq!(captured.regular_queue_len(), 0);
