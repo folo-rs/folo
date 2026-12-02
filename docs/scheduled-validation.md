@@ -47,7 +47,8 @@ The local shallow and deep validation commands retain their separate meanings.
 **[Deep validation](../.github/workflows/deep-validation.yml)** reuses the complete standard
 workflow, including its full package, tooling and platform scope, and runs the complete
 Miri platform matrix, many-seed Miri cases, mutation shards, careful checks,
-release-profile Clippy, release builds, example execution, dependency default-feature policy checks,
+dependency vulnerability auditing, release-profile Clippy, release builds, example execution,
+dependency default-feature policy checks,
 feature-powerset compilation, unused-dependency checks and ARM64 tests with benchmark
 smoke checks on main approximately every five days at 18:00 UTC, or on manual dispatch.
 The day-of-month cron step restarts each month, so gaps can be shorter at month boundaries.
