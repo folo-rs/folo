@@ -163,8 +163,8 @@ impl PoolInner {
             // finish an admitted task before introspection can record the admission.
             #[cfg(any(test, feature = "introspection"))]
             state.record_task_admitted();
-            state.wake_event.notify(1.additional());
             drop(queue);
+            state.wake_event.notify(1.additional());
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();
