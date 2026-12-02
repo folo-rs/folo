@@ -296,16 +296,12 @@ selected mutant still undergo the configured build and, when the build succeeds,
 test phases. Build-cost measurements do not replace complete selected-mutant
 accounting or prove a hosted job budget.
 
-### Coverage status policy
+### Coverage reporting policy
 
-Codecov requires at least 95% coverage for both the overall project and the
-changed lines in a pull request. These are fixed targets, not comparisons against
-the base commit, so a decrease that still meets the target does not fail the check.
-This allows practical coverage gaps while retaining a meaningful coverage floor.
-The PR comment remains advisory and reports coverage changes independently of
-whether the checks pass.
+Codecov reports project and changed-line coverage in advisory pull request
+comments without creating GitHub checks or enforcing a target percentage.
 
-The policy lives in `codecov.yml`. Statuses and comments are posted only after all
+The policy lives in `codecov.yml`. Comments are posted only after all
 coverage-producing jobs finish, so they reflect the complete set of reports.
 
 For Codecov verification-key import failures, follow the

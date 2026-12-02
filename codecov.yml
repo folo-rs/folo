@@ -9,43 +9,36 @@
 # plus the conditional azure upload). The `test-azure` job uploads no coverage,
 # so it does not factor in here.
 #
-# By default Codecov re-computes and re-posts its commit status / PR comment after
-# every upload it receives. With several uploads trickling in, an early upload
-# gives Codecov an incomplete view and it posts a misleading "coverage decreased"
-# status simply because the remaining uploads have not arrived yet.
+# By default Codecov re-computes and re-posts its PR comment after every upload it
+# receives. With several uploads trickling in, an early upload gives Codecov an
+# incomplete view and it reports a misleading "coverage decreased" result simply
+# because the remaining uploads have not arrived yet.
 #
 # `manual_trigger` is Codecov's documented mechanism for pipelines that upload a
-# variable number of reports per commit: Codecov sends NO coverage status or PR
-# comment until it is explicitly told the pipeline is done, via the CLI
+# variable number of reports per commit: Codecov sends no PR comment until it is
+# explicitly told the pipeline is done, via the CLI
 # `send-notifications` command. The `coverage-notify` job in standard-validation.yml issues
-# that command once, after every coverage-producing job has finished, so the status
-# is computed from the complete set of uploads. Because the count is variable, this
+# that command once, after every coverage-producing job has finished, so the comment
+# uses the complete set of uploads. Because the count is variable, this
 # is preferable to `after_n_builds`, which would need a hardcoded upload count that
 # the conditional `test-azurite` upload would break.
 #
-# `wait_for_ci` / `require_ci_to_pass` are disabled so that the coverage status is
+# `wait_for_ci` / `require_ci_to_pass` are disabled so that the PR comment is
 # posted as soon as `send-notifications` fires (i.e. once coverage data is complete)
-# instead of additionally waiting on unrelated slow jobs such as `mutants`. Coverage
-# is an independent signal; the other jobs gate merges through their own checks.
+# instead of additionally waiting on unrelated slow jobs such as `mutants`.
 codecov:
   require_ci_to_pass: false
   notify:
     manual_trigger: true
     wait_for_ci: false
 
-# Fixed targets allow practical coverage gaps without making normal changes fail
-# merely because coverage decreased. The PR comment remains advisory.
-# Ref: docs/build-and-tooling.md#coverage-status-policy.
+# Coverage is informational: Codecov reports it in PR comments without creating
+# merge-blocking GitHub checks. The repository does not define a target percentage.
+# Ref: docs/build-and-tooling.md#coverage-reporting-policy.
 coverage:
   status:
-    project:
-      default:
-        target: 95%
-        threshold: 0%
-    patch:
-      default:
-        target: 95%
-        threshold: 0%
+    project: false
+    patch: false
 
 # `cargo-bench-history-figures` is unpublished book-generation infrastructure: it renders the
 # data-pipeline appendix's figures and tables. Its correctness is guaranteed by freshness and
