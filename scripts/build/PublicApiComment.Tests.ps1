@@ -184,11 +184,11 @@ Describe 'Public API comment rendering' {
         $body = ConvertTo-PublicApiComment -Artifact $artifact -RunId 123 -RunAttempt 2 `
             -Conclusion success
 
-        $block = [regex]::Match($body, '(?m)^(`{3,})text\r?\n(?s:.*?)\r?\n\1$')
+        $block = [regex]::Match($body, '(?m)^(`{3,})diff\r?\n(?s:.*?)\r?\n\1$')
         $block.Success | Should -BeTrue
         $block.Groups[1].Value.Length | Should -BeGreaterThan 4
         $block.Groups[0].Value | Should -Be (
-            $block.Groups[1].Value + "text`n" + $toolOutput + "`n" + $block.Groups[1].Value)
+            $block.Groups[1].Value + "diff`n" + $toolOutput + "`n" + $block.Groups[1].Value)
         $body | Should -Match '/actions/runs/123/attempts/2'
         $body | Should -Match '\*\*Target: Linux\.\*\*'
     }
