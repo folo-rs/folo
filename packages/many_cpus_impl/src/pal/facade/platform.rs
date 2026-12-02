@@ -6,9 +6,13 @@ use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-util"))]
 use crate::fake::FakePlatform;
-#[cfg(all(windows, not(miri)))]
+#[cfg(any(all(windows, not(miri)), all(feature = "private-test-util", not(miri))))]
 use crate::pal::fallback;
-#[cfg(any(test, all(windows, not(miri))))]
+#[cfg(any(
+    test,
+    all(feature = "private-test-util", not(miri)),
+    all(windows, not(miri))
+))]
 use crate::pal::fallback::BuildTargetPlatform as ExplicitFallbackPlatform;
 #[cfg(all(windows, not(miri)))]
 use crate::pal::windows::{BuildTargetBindings, NativeCapabilityProbe};
@@ -25,7 +29,11 @@ pub(crate) enum PlatformFacade {
     Target(&'static BuildTargetPlatform),
 
     /// The fallback PAL selected explicitly beside a native build-target PAL.
-    #[cfg(any(test, all(windows, not(miri))))]
+    #[cfg(any(
+        test,
+        all(feature = "private-test-util", not(miri)),
+        all(windows, not(miri))
+    ))]
     ExplicitFallback(&'static ExplicitFallbackPlatform),
 
     /// Fake hardware for the public test-util feature.
@@ -73,7 +81,11 @@ impl Platform for PlatformFacade {
     fn get_all_processors(&self) -> nonempty::NonEmpty<ProcessorFacade> {
         match self {
             Self::Target(p) => p.get_all_processors(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.get_all_processors(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.get_all_processors(),
@@ -86,7 +98,11 @@ impl Platform for PlatformFacade {
     {
         match self {
             Self::Target(p) => p.pin_current_thread_to(processors),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.pin_current_thread_to(processors),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.pin_current_thread_to(processors),
@@ -96,7 +112,11 @@ impl Platform for PlatformFacade {
     fn current_processor_id(&self) -> crate::ProcessorId {
         match self {
             Self::Target(p) => p.current_processor_id(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.current_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.current_processor_id(),
@@ -106,7 +126,11 @@ impl Platform for PlatformFacade {
     fn max_processor_id(&self) -> crate::ProcessorId {
         match self {
             Self::Target(p) => p.max_processor_id(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.max_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_processor_id(),
@@ -116,7 +140,11 @@ impl Platform for PlatformFacade {
     fn max_memory_region_id(&self) -> crate::MemoryRegionId {
         match self {
             Self::Target(p) => p.max_memory_region_id(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.max_memory_region_id(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_memory_region_id(),
@@ -126,7 +154,11 @@ impl Platform for PlatformFacade {
     fn current_thread_processors(&self) -> nonempty::NonEmpty<crate::ProcessorId> {
         match self {
             Self::Target(p) => p.current_thread_processors(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.current_thread_processors(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.current_thread_processors(),
@@ -136,7 +168,11 @@ impl Platform for PlatformFacade {
     fn max_processor_time(&self) -> f64 {
         match self {
             Self::Target(p) => p.max_processor_time(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.max_processor_time(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.max_processor_time(),
@@ -146,7 +182,11 @@ impl Platform for PlatformFacade {
     fn active_processor_count(&self) -> usize {
         match self {
             Self::Target(p) => p.active_processor_count(),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(p) => p.active_processor_count(),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(p) => p.active_processor_count(),
@@ -165,7 +205,11 @@ impl Debug for PlatformFacade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Target(inner) => inner.fmt(f),
-            #[cfg(any(test, all(windows, not(miri))))]
+            #[cfg(any(
+                test,
+                all(feature = "private-test-util", not(miri)),
+                all(windows, not(miri))
+            ))]
             Self::ExplicitFallback(inner) => inner.fmt(f),
             #[cfg(any(test, feature = "test-util"))]
             Self::Fake(inner) => inner.fmt(f),

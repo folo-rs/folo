@@ -105,7 +105,7 @@ verify-caller-fixture:
 # that older Windows cannot load. Ref: .github/workflows/implementation.md#standard-validation-structure.
 [group('quality')]
 [script]
-verify-windows-imports PACKAGES="{{ package }}":
+verify-windows-imports PACKAGES=package:
     #Requires -Version 7.6
 
     Set-StrictMode -Version Latest

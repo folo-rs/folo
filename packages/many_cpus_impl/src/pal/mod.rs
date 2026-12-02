@@ -26,5 +26,11 @@ std::cfg_select! {
 // However, we only glob-import it when it is the primary implementation (i.e. on unsupported
 // platforms or under Miri). On supported build targets, it must be accessed via the explicit path
 // `fallback::` to avoid ambiguity with the platform-specific implementation.
-#[cfg(any(test, miri, windows, not(any(target_os = "linux", windows))))]
+#[cfg(any(
+    test,
+    miri,
+    windows,
+    feature = "private-test-util",
+    not(any(target_os = "linux", windows))
+))]
 pub(crate) mod fallback;

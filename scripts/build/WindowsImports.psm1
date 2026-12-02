@@ -121,7 +121,7 @@ function Invoke-WindowsImportValidation {
         try {
             $cargoMessage = @(
                 & cargo build -p many_cpus --example $targetName `
-                    --release --all-features --locked --message-format=json
+                    --release --all-features --locked --message-format=json-render-diagnostics
             )
         } finally {
             Pop-Location
