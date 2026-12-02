@@ -107,12 +107,11 @@ when investigating an invocation that ignores the setting. Do not include creden
 
 Require the intended Codecov operation's success, not just a green step: advisory
 test-result uploads can report success despite uploader errors. For notification
-release, confirm the expected Codecov statuses appear; a failed release can leave them
-absent even when `required-checks` passes.
+release, confirm the expected Codecov pull request comment appears; a failed release
+can leave it absent even when `required-checks` passes.
 
 ### Safeguards
 
 Keep `fail_ci_if_error: true` on required uploads and notification release, together
-with the coverage targets and complete-upload notification gate. Do not use
-`continue-on-error`, relaxed coverage targets or general retry wrappers to conceal
-download, authentication, report or upload failures.
+with the complete-upload notification gate. Do not use `continue-on-error` or
+general retry wrappers to conceal download, authentication, report or upload failures.
