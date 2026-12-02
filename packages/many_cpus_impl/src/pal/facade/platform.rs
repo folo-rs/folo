@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 #[cfg(any(test, feature = "test-util"))]
 use crate::fake::FakePlatform;
-#[cfg(any(all(windows, not(miri)), all(feature = "private-test-util", not(miri))))]
+#[cfg(all(windows, not(miri)))]
 use crate::pal::fallback;
 #[cfg(any(
-    test,
-    all(feature = "private-test-util", not(miri)),
-    all(windows, not(miri))
+    all(windows, not(miri)),
+    all(target_os = "linux", not(miri), test),
+    all(target_os = "linux", not(miri), feature = "private-test-util")
 ))]
 use crate::pal::fallback::BuildTargetPlatform as ExplicitFallbackPlatform;
 #[cfg(all(windows, not(miri)))]
@@ -30,9 +30,9 @@ pub(crate) enum PlatformFacade {
 
     /// The fallback PAL selected explicitly beside a native build-target PAL.
     #[cfg(any(
-        test,
-        all(feature = "private-test-util", not(miri)),
-        all(windows, not(miri))
+        all(windows, not(miri)),
+        all(target_os = "linux", not(miri), test),
+        all(target_os = "linux", not(miri), feature = "private-test-util")
     ))]
     ExplicitFallback(&'static ExplicitFallbackPlatform),
 
@@ -82,9 +82,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.get_all_processors(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.get_all_processors(),
             #[cfg(any(test, feature = "test-util"))]
@@ -99,9 +99,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.pin_current_thread_to(processors),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.pin_current_thread_to(processors),
             #[cfg(any(test, feature = "test-util"))]
@@ -113,9 +113,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.current_processor_id(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.current_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
@@ -127,9 +127,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.max_processor_id(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.max_processor_id(),
             #[cfg(any(test, feature = "test-util"))]
@@ -141,9 +141,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.max_memory_region_id(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.max_memory_region_id(),
             #[cfg(any(test, feature = "test-util"))]
@@ -155,9 +155,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.current_thread_processors(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.current_thread_processors(),
             #[cfg(any(test, feature = "test-util"))]
@@ -169,9 +169,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.max_processor_time(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.max_processor_time(),
             #[cfg(any(test, feature = "test-util"))]
@@ -183,9 +183,9 @@ impl Platform for PlatformFacade {
         match self {
             Self::Target(p) => p.active_processor_count(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.active_processor_count(),
             #[cfg(any(test, feature = "test-util"))]
@@ -206,9 +206,9 @@ impl Debug for PlatformFacade {
         match self {
             Self::Target(inner) => inner.fmt(f),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(inner) => inner.fmt(f),
             #[cfg(any(test, feature = "test-util"))]

@@ -62,17 +62,17 @@ impl BuildTargetPlatform {
                 )]
                 let id = id as ProcessorId;
                 #[cfg(any(
-                    test,
-                    all(feature = "private-test-util", not(miri)),
-                    all(windows, not(miri))
+                    all(windows, not(miri)),
+                    all(target_os = "linux", not(miri), test),
+                    all(target_os = "linux", not(miri), feature = "private-test-util")
                 ))]
                 {
                     ProcessorFacade::ExplicitFallback(ProcessorImpl::new(id))
                 }
                 #[cfg(not(any(
-                    test,
-                    all(feature = "private-test-util", not(miri)),
-                    all(windows, not(miri))
+                    all(windows, not(miri)),
+                    all(target_os = "linux", not(miri), test),
+                    all(target_os = "linux", not(miri), feature = "private-test-util")
                 )))]
                 {
                     ProcessorFacade::Target(ProcessorImpl::new(id))

@@ -7,9 +7,9 @@ use derive_more::derive::Display;
 #[cfg(any(test, feature = "test-util"))]
 use crate::fake::platform::FakeProcessor;
 #[cfg(any(
-    test,
-    all(feature = "private-test-util", not(miri)),
-    all(windows, not(miri))
+    all(windows, not(miri)),
+    all(target_os = "linux", not(miri), test),
+    all(target_os = "linux", not(miri), feature = "private-test-util")
 ))]
 use crate::pal::fallback::ProcessorImpl as FallbackProcessor;
 use crate::pal::{AbstractProcessor, ProcessorImpl};
@@ -26,9 +26,9 @@ pub(crate) enum ProcessorFacade {
 
     /// A processor from the explicitly selected fallback PAL.
     #[cfg(any(
-        test,
-        all(feature = "private-test-util", not(miri)),
-        all(windows, not(miri))
+        all(windows, not(miri)),
+        all(target_os = "linux", not(miri), test),
+        all(target_os = "linux", not(miri), feature = "private-test-util")
     ))]
     ExplicitFallback(FallbackProcessor),
 
@@ -45,9 +45,9 @@ impl ProcessorFacade {
         match self {
             Self::Target(p) => p,
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(_) => panic!(
                 "native Windows platform received a processor from the explicit fallback PAL; processor enumeration and pinning must use the same selected PAL"
@@ -69,9 +69,9 @@ impl AbstractProcessor for ProcessorFacade {
         match self {
             Self::Target(p) => p.id(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.id(),
             #[cfg(any(test, feature = "test-util"))]
@@ -83,9 +83,9 @@ impl AbstractProcessor for ProcessorFacade {
         match self {
             Self::Target(p) => p.memory_region_id(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.memory_region_id(),
             #[cfg(any(test, feature = "test-util"))]
@@ -97,9 +97,9 @@ impl AbstractProcessor for ProcessorFacade {
         match self {
             Self::Target(p) => p.efficiency_class(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.efficiency_class(),
             #[cfg(any(test, feature = "test-util"))]
@@ -111,9 +111,9 @@ impl AbstractProcessor for ProcessorFacade {
         match self {
             Self::Target(p) => p.relative_speed(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.relative_speed(),
             #[cfg(any(test, feature = "test-util"))]
@@ -125,9 +125,9 @@ impl AbstractProcessor for ProcessorFacade {
         match self {
             Self::Target(p) => p.model(),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(p) => p.model(),
             #[cfg(any(test, feature = "test-util"))]
@@ -155,9 +155,9 @@ impl Debug for ProcessorFacade {
         match self {
             Self::Target(inner) => inner.fmt(f),
             #[cfg(any(
-                test,
-                all(feature = "private-test-util", not(miri)),
-                all(windows, not(miri))
+                all(windows, not(miri)),
+                all(target_os = "linux", not(miri), test),
+                all(target_os = "linux", not(miri), feature = "private-test-util")
             ))]
             Self::ExplicitFallback(inner) => inner.fmt(f),
             #[cfg(any(test, feature = "test-util"))]
