@@ -246,7 +246,7 @@ Checks apply according to package, tool and platform support. Our quality practi
 * ✅ **Behavioral testing** - Unit tests, integration tests, doctests and example execution
 * ✅ **Memory safety checks** - Miri, including many-seed runs, and `cargo-careful` exercise supported tests
 * ✅ **Mutation testing** - `cargo-mutants` checks whether tests detect changes to program behavior
-* ✅ **Coverage requirements** - `cargo-llvm-cov` measures coverage, with Codecov targets for both the project and changed lines
+* ✅ **Coverage reporting** - `cargo-llvm-cov` measures coverage, with advisory Codecov pull request comments
 * ✅ **Wall-clock benchmarks** - [Criterion][criterion] benchmarks measure hot paths, with `par_bench` for multithreaded scenarios and smoke checks for benchmark execution
 * ✅ **Callgrind benchmarks** - Selected hot paths measure instruction counts and simulated cache behavior under Valgrind/Callgrind. See [docs/callgrind-benchmarks.md](docs/callgrind-benchmarks.md)
 * ✅ **Zero warnings policy** - Compiler and Clippy warnings are rejected, with extensive workspace lint rules

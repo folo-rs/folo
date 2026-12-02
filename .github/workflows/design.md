@@ -517,7 +517,8 @@ conditional; when no coverage landed at all, it releases nothing.
 Codecov operations trust the upstream action and HTTPS CLI distribution without
 additional signature or checksum verification. This avoids intermittent verification-key
 import failures across coverage uploads, test-result uploads and notification release.
-Required operations still fail on uploader errors, and coverage targets remain enforced.
+Required operations still fail on uploader errors. Coverage produces advisory PR
+comments without creating GitHub checks or defining a target percentage.
 See the [Codecov triage guidance](../../docs/triage.md#codecov-verification-key-import-failures)
 for the tracked failure and troubleshooting.
 

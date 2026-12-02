@@ -398,7 +398,7 @@ jobs:
     # that carry no instrumented code, which leaves nothing to upload and nothing for the coverage
     # notification gate to release. The matrix legs measure the same scope and write this output in
     # completion order, so the last one to finish decides. Were platform-gated code ever to make
-    # them disagree, the worst case is a commit whose coverage status goes unreleased - never one
+    # them disagree, the worst case is a commit whose coverage comment goes unreleased - never one
     # released off an incomplete set of uploads.
     outputs:
       coverage_report: ${{ steps.coverage.outputs.report }}
@@ -669,7 +669,7 @@ jobs:
   # `test-x64` matrix, plus a conditional `azure`-flagged upload from `test-azurite`
   # when cargo-bench-history is affected. The per-commit upload count is therefore
   # variable. codecov.yml sets `codecov.notify.manual_trigger: true`, so Codecov posts
-  # NO coverage status or PR comment until this job runs the CLI `send-notifications`
+  # no PR comment until this job runs the CLI `send-notifications`
   # command - which it does only after every coverage-producing job has finished. That
   # way Codecov computes the status from the complete set of uploads instead of
   # reporting a misleadingly low figure off a partial set (see codecov.yml for the
@@ -683,14 +683,14 @@ jobs:
   # either succeeded (its azure upload landed) or been skipped (cargo-bench-history not
   # affected, so no azure upload was expected). If `test-x64` failed, or `test-azurite`
   # ran and failed, an expected upload is missing and the build is already red - so we do
-  # NOT release a status off an incomplete set, which would post the very "coverage
-  # decreased" result this gate exists to prevent. A `skip_all` run uploads no coverage at
+  # NOT release a comment off an incomplete set, which would report a misleading
+  # coverage decrease. A `skip_all` run uploads no coverage at
   # all, so `test-x64` is skipped and this job does not run - and so does a run whose scope
   # holds no instrumented code, where `test-x64` succeeds but produces no report to upload.
   #
   # Like the upload jobs, this runs for fork PRs too: the token is empty there and the
   # action falls back to tokenless notification (this is a public repository), so
-  # external-contributor PRs get the same gated, complete-data coverage status.
+  # external-contributor PRs get the same gated, complete-data coverage comment.
   coverage-notify:
     needs: [test-x64, test-azurite]
     if: >-

@@ -52,8 +52,8 @@ to dismiss an observed problem, cancel workflows or weaken validation.
 
 For Codecov verification-key import failures, follow the
 [workflow policy and troubleshooting in the Triage guide](triage.md#codecov-verification-key-import-failures).
-Skipping uploader executable verification does not relax coverage targets or authorize
-treating a failed upload as passed.
+Skipping uploader executable verification does not authorize treating a failed
+upload as passed.
 
 ### Queue attempts and release freshness
 
