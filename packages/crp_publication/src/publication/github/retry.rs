@@ -68,17 +68,8 @@ pub(crate) fn response_retry(
 }
 
 /// Classifies a transport failure that has no response metadata.
-// Reqwest's timeout/connect/request/body causes require real I/O and belong to HTTP boundary
-// tests. This function-level exclusion also omits decode predicates, whose in-memory coverage
-// remains in the write-retry tests; keep the surrounding response/write decisions enabled.
-#[cfg_attr(test, mutants::skip)]
 pub(crate) fn transport_retry(error: &reqwest::Error, fallback: Duration) -> RetryDecision {
-    if error.is_timeout()
-        || error.is_connect()
-        || error.is_request()
-        || error.is_body()
-        || error.is_decode()
-    {
+    if io_transport_error(error) || error.is_decode() {
         RetryDecision::Wait(fallback)
     } else {
         RetryDecision::None
@@ -98,6 +89,14 @@ pub(crate) fn rate_limited(status: StatusCode, headers: &HeaderMap, body: &[u8])
         || status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN
             && (headers.contains_key(RETRY_AFTER) || secondary_rate_limit(body)))
+}
+
+/// Isolates opaque reqwest causes that need real I/O to construct.
+// HTTP boundary tests own these predicates; decode classification and retry decisions
+// remain in library mutation testing. See docs/implementation.md, testing boundaries.
+#[cfg_attr(test, mutants::skip)]
+fn io_transport_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
 fn secondary_rate_limit(body: &[u8]) -> bool {

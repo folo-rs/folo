@@ -97,9 +97,9 @@ environment, files, services or clocks. Native adapters are individually exclude
 mutation testing and exercised by the publication boundary and executable integration suites.
 Response-status and process-diagnostic retry decisions use in-memory observations. Reqwest's
 opaque timeout/connect/request/body causes belong to HTTP boundary tests. Their classifier is
-excluded from library mutation testing; this function-level exclusion also covers decode
-predicates. In-memory reqwest responses still exercise decode/status error forwarding through
-the write-retry policy, which remains in the mutation scope.
+isolated in a helper excluded from library mutation testing. Decode classification and retry
+decisions remain in the mutation scope. In-memory reqwest responses exercise decode/status
+error forwarding through the transport and write-retry policies.
 Timing-only delay adapters are excluded without wall-clock assertions; retry decisions assert
 the requested delays in process. Receipt selection rejects duplicate attempts and obtains the
 newest eligible attempt from that same ordered inventory, without a separate tie-breaking state.
