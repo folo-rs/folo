@@ -127,7 +127,6 @@ impl WorkerGroups {
     ///
     /// Inspection callers retain these copied IDs and resolve them later against this same
     /// append-only registry.
-    #[cfg(any(test, feature = "introspection"))]
     pub(crate) fn capture_ids(&self) -> Vec<WorkerGroupId> {
         // Registry poison is an internal invariant failure: the guard covers append-only handle
         // retention or copy-only ID observation and never invokes policy code.

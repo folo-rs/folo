@@ -22,23 +22,20 @@ It pairs its own identity with the address of the exact state it retains, then r
 the new handle before exposing the ID. The runtime has no role in routing identity.
 The public APIs do not expose mutable queue or registry state.
 
-Introspection captures the registry's group identities by copying every ID once while holding the
-append-only registry lock. `PoolInspection` retains that vector, the pool name and poison
-observation, and a shared registry borrow. It never snapshots `WorkerGroup` records or handles.
-Every `groups()` pass
-streams the captured IDs, resolves one state at a time and returns a `GroupSample` after copying its
-numeric observations. The queue depths are sampled independently so inspection never holds one
-queue while waiting for the other. These observations are weakly consistent and may represent
-different instants under concurrent activity. Queue locks are released before the sample can
-expose the policy-provided description to caller formatting code. Repeated passes revisit the same
-IDs but do not reuse metric values.
+`Pool::name()` and `Pool::is_poisoned()` read directly from `PoolRuntime` without locking the
+group registry or allocating. `Pool::inspect_groups()` captures the registry's group identities by
+copying every ID once while holding the append-only registry lock, returning an iterator that owns
+that vector and borrows the registry. It never snapshots `WorkerGroup` records or handles.
+Iterating streams the captured IDs, resolves one state at a time and returns a `GroupSample` after
+copying its numeric observations. The queue depths are sampled independently so inspection never
+holds one queue while waiting for the other. These observations are weakly consistent and may
+represent different instants under concurrent activity. Queue locks are released before the sample
+can expose the policy-provided description to caller formatting code.
 
-With `introspection` enabled, each group stores a relaxed cumulative admission counter. Successful
-queue insertion increments it after enqueueing; unsuccessful shutdown rejection does not. The
-counter, increment and reads use `cfg(any(test, feature = "introspection"))`, so disabled
-production builds neither allocate its storage nor execute task-path counter work. Unit tests use
-the same observation path as feature-enabled consumers. Poison-state inspection calls only the
-runtime's observational predicate and cannot transfer or report the retained failure payload.
+Each group stores a relaxed cumulative admission counter. Successful queue insertion increments it
+while holding the queue mutex before releasing the lock and notifying workers; unsuccessful
+shutdown rejection does not. Poison-state inspection calls only the runtime's observational
+predicate and cannot transfer or report the retained failure payload.
 
 For binding-time startup, a policy borrows the group to synchronously reserve a
 `vicinal::worker_policy::Worker`, then moves only that reserved value into the policy-owned
@@ -299,10 +296,10 @@ while retaining results for manual inspection. They have no Callgrind counterpar
 The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and
 64 groups.
 Pool binding and output-buffer reservation remain outside measurement. Separate cases time
-inspection capture, a fresh full numeric export and a full export including on-demand
+group-membership capture, a fresh full numeric export and a full export including on-demand
 descriptions. The description case reuses a pre-sized buffer whose per-group capacity covers the
 longest fixed fixture row plus headroom for formatted identifiers and numeric fields. Every
-iteration consumes and drops its inspection.
+iteration consumes and drops its iterator.
 
 Each wall-clock batch also records the inspecting thread's processor time with `all_the_time`
 and allocated bytes and allocation count with `alloc_tracker`. All trackers use thread spans over

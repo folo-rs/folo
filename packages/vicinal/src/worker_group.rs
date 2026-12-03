@@ -14,9 +14,7 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Condvar;
 #[cfg(test)]
 use std::sync::OnceLock;
-#[cfg(any(test, feature = "introspection"))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -614,7 +612,6 @@ pub(crate) struct WorkerGroupState {
 
     pub(crate) task_pool: Mutex<MultiPool>,
     pub(crate) result_channel_pool: EventLake,
-    #[cfg(any(test, feature = "introspection"))]
     pub(crate) admitted_tasks: AtomicU64,
 
     next_worker_index: AtomicU32,
@@ -657,7 +654,6 @@ impl WorkerGroupState {
             update_revision: AtomicUsize::new(0),
             task_pool: Mutex::new(MultiPool::new()),
             result_channel_pool: EventLake::new(),
-            #[cfg(any(test, feature = "introspection"))]
             admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
@@ -690,7 +686,6 @@ impl WorkerGroupState {
         self.wake_event.notify(usize::MAX);
     }
 
-    #[cfg(any(test, feature = "introspection"))]
     pub(crate) fn record_task_admitted(&self) {
         // This is a value-only monotonic observation counter; no other state is published
         // through it, so Relaxed is sufficient.
@@ -710,7 +705,6 @@ impl WorkerGroupState {
         drop(progress);
     }
 
-    #[cfg(any(test, feature = "introspection"))]
     pub(crate) fn admitted_tasks(&self) -> u64 {
         // Pair with record_task_admitted(): inspection reads only the counter value.
         self.admitted_tasks.load(Ordering::Relaxed)

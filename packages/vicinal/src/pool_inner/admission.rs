@@ -160,8 +160,7 @@ impl PoolInner {
                     .expect("the queue branch is the only consumer of this prepared task"),
             );
             // Keep the queue locked until the observation is published so a worker cannot
-            // finish an admitted task before introspection can record the admission.
-            #[cfg(any(test, feature = "introspection"))]
+            // finish an admitted task before inspection can record the admission.
             state.record_task_admitted();
             drop(queue);
             state.wake_event.notify(1.additional());

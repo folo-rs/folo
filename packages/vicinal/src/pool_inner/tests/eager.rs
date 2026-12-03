@@ -93,8 +93,7 @@ fn assert_ready(kind: PolicyKind) {
         masks.sort();
         assert_eq!(masks, expected);
         assert_eq!(threads.len(), expected.len());
-        let inspection = pool.inspect();
-        let samples = inspection.groups().collect::<Vec<_>>();
+        let samples = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(samples.len(), group_count);
         assert_eq!(affinity(&hardware), BTreeSet::from([1]));
         assert!(!INITIALIZED.get());
@@ -116,8 +115,7 @@ fn assert_ready(kind: PolicyKind) {
             assert!(threads.contains(&worker));
         }
         assert_eq!(
-            pool.inspect()
-                .groups()
+            pool.inspect_groups()
                 .map(|sample| sample.worker_count())
                 .sum::<usize>(),
             expected.len()
@@ -202,14 +200,13 @@ fn assert_expansion(kind: PolicyKind) {
                 }
                 PolicyKind::System => 1,
             };
-            let groups = pool.inspect().groups().collect::<Vec<_>>();
+            let groups = pool.inspect_groups().collect::<Vec<_>>();
             assert_eq!(groups.len(), expected_count);
             assert!(groups.iter().all(|sample| sample.worker_count() == 1));
             assert_eq!(initialized.load(Ordering::Relaxed), expected_count);
         }
         assert_eq!(
-            pool.inspect()
-                .groups()
+            pool.inspect_groups()
                 .map(|sample| sample.admitted_tasks())
                 .sum::<u64>(),
             4
@@ -250,7 +247,7 @@ fn eager_setters_replace_configuration_without_starting_workers() {
         assert_eq!(initialized.load(Ordering::Relaxed), 0);
         let pool = builder.build().unwrap();
         assert_eq!(initialized.load(Ordering::Relaxed), 1);
-        let samples = pool.inspect().groups().collect::<Vec<_>>();
+        let samples = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(samples.len(), 1);
         let [sample] = samples.as_slice() else {
             panic!("the eager selection creates one group")
@@ -344,7 +341,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
         let inner = Arc::clone(&pool.inner);
         let scheduler = pool.scheduler();
         let state = inner.groups.sole_state();
-        let sample = pool.inspect().groups().next().unwrap();
+        let sample = pool.inspect_groups().next().unwrap();
         assert_eq!(sample.worker_count(), 2);
         assert_eq!(sample.admitted_tasks(), 0);
         assert_eq!(sample.regular_queue_len(), 0);
@@ -385,7 +382,7 @@ fn eager_initializers_overlap_across_groups() {
             .build()
             .unwrap();
         assert_eq!(initialized.load(Ordering::Relaxed), 2);
-        let samples = pool.inspect().groups().collect::<Vec<_>>();
+        let samples = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(samples.len(), 2);
         assert!(samples.iter().all(|sample| sample.worker_count() == 1));
     });

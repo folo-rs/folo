@@ -65,7 +65,7 @@ fn assert_lazy_initialization(kind: PolicyKind) {
             .unwrap();
 
         let scheduler = pool.scheduler();
-        assert_eq!(pool.inspect().groups().count(), 0);
+        assert_eq!(pool.inspect_groups().count(), 0);
         assert_eq!(
             observations.try_recv().unwrap_err(),
             mpsc::TryRecvError::Empty
@@ -154,7 +154,7 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
             .unwrap();
 
         let task = pool.scheduler().spawn(|| assert!(INITIALIZED.get()));
-        let sample = pool.inspect().groups().next().unwrap();
+        let sample = pool.inspect_groups().next().unwrap();
         assert_eq!(sample.regular_queue_len(), 1);
         assert_eq!(sample.admitted_tasks(), 1);
 
@@ -205,8 +205,7 @@ fn admission_is_observable_after_worker_completion_before_submission_returns() {
             TryRecvError::Empty
         );
 
-        let inspection = pool.inspect();
-        let sample = inspection.groups().next().unwrap();
+        let sample = pool.inspect_groups().next().unwrap();
         assert_eq!(sample.regular_queue_len(), 0);
         assert_eq!(sample.urgent_queue_len(), 0);
         assert_eq!(sample.admitted_tasks(), 1);

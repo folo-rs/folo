@@ -120,9 +120,9 @@ fn inspection_capture(
 ) {
     inspection_benchmark(group, allocs, times, group_count, "capture", |iterations| {
         for _ in 0..iterations {
-            let inspection = pool.inspect();
-            black_box(&inspection);
-            drop(inspection);
+            let groups = pool.inspect_groups();
+            black_box(&groups);
+            drop(groups);
         }
     });
 }
@@ -137,15 +137,13 @@ fn inspection_numeric(
 ) {
     inspection_benchmark(group, allocs, times, group_count, "numeric", |iterations| {
         for _ in 0..iterations {
-            let inspection = pool.inspect();
-            for sample in inspection.groups() {
+            for sample in pool.inspect_groups() {
                 black_box(sample.id());
                 black_box(sample.worker_count());
                 black_box(sample.regular_queue_len());
                 black_box(sample.urgent_queue_len());
                 black_box(sample.admitted_tasks());
             }
-            drop(inspection);
         }
     });
 }
@@ -170,8 +168,7 @@ fn inspection_descriptions(
         |iterations| {
             for _ in 0..iterations {
                 output.clear();
-                let inspection = pool.inspect();
-                for sample in inspection.groups() {
+                for sample in pool.inspect_groups() {
                     writeln!(
                         output,
                         "{:?}|{}|{}|{}|{}|{}",
@@ -185,7 +182,6 @@ fn inspection_descriptions(
                     .unwrap();
                 }
                 black_box(output.as_str());
-                drop(inspection);
             }
         },
     );

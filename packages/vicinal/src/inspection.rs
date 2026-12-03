@@ -9,78 +9,15 @@ use std::iter::FusedIterator;
 use crate::worker_policy::{WorkerGroupId, WorkerGroups};
 use crate::{NEVER_POISONED, PoolInner, WorkerGroupState};
 
-/// A captured view of one pool's name, state and worker-group membership.
-///
-/// Membership and pool properties remain fixed for the lifetime of this value. Each
-/// [`Self::groups`] pass revisits that membership and samples fresh metrics. The inspection does
-/// not expose worker-management handles or permission to change the pool.
-pub struct PoolInspection<'a> {
-    name: &'a str,
-    poisoned: bool,
-    /// Registry that owns the captured group state and remains borrowed by every sample.
-    groups: &'a WorkerGroups,
-    /// Fixed membership copied while the registry was locked during inspection capture.
-    group_ids: Vec<WorkerGroupId>,
-}
-
-impl<'a> PoolInspection<'a> {
-    pub(crate) fn new(inner: &'a PoolInner) -> Self {
-        Self {
-            name: inner.runtime.pool_name(),
-            poisoned: inner.runtime.is_poisoned(),
-            groups: &inner.groups,
-            group_ids: inner.groups.capture_ids(),
-        }
-    }
-
-    /// Returns the pool name captured when this inspection was created.
-    ///
-    /// The returned value remains borrowed from the pool after this inspection is dropped.
-    #[must_use]
-    #[inline]
-    pub fn name(&self) -> &'a str {
-        self.name
-    }
-
-    /// Returns whether this pool was poisoned when inspection started.
-    ///
-    /// This is an observation only. Inspecting a poisoned pool does not claim or report its
-    /// original infrastructure failure.
-    #[must_use]
-    #[inline]
-    pub fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// Streams a fresh metric sample for each captured worker group.
-    ///
-    /// Groups added after [`Pool::inspect`][crate::Pool::inspect] are not included. Repeated
-    /// passes cover the same captured group IDs, while each yielded sample contains current
-    /// numeric observations. The samples borrow pool-owned state, so callers may retain them
-    /// after dropping this inspection while the pool remains alive.
-    ///
-    /// Metrics within one sample are observed independently. Concurrent activity may make the
-    /// values represent different instants rather than one atomic snapshot.
-    pub fn groups(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = GroupSample<'a>> + ExactSizeIterator + FusedIterator + '_
-    {
-        let groups = self.groups;
-        self.group_ids
-            .iter()
-            .map(move |id| GroupSample::capture(groups, *id))
-    }
-}
-
-impl Debug for PoolInspection<'_> {
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        f.debug_struct(type_name::<Self>())
-            .field("name", &self.name)
-            .field("poisoned", &self.poisoned)
-            .field("groups", &self.group_ids.len())
-            .finish_non_exhaustive()
-    }
+/// Captures the current group membership and streams a fresh sample for each group.
+pub(crate) fn inspect_groups(
+    inner: &PoolInner,
+) -> impl DoubleEndedIterator<Item = GroupSample<'_>> + ExactSizeIterator + FusedIterator {
+    let groups = &inner.groups;
+    groups
+        .capture_ids()
+        .into_iter()
+        .map(move |id| GroupSample::capture(groups, id))
 }
 
 /// An immutable observation of one captured worker group.
@@ -219,20 +156,12 @@ mod tests {
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
 
     assert_impl_all!(
-        PoolInspection<'static>: Send,
-        Sync,
-        Unpin,
-        UnwindSafe,
-        RefUnwindSafe
-    );
-    assert_impl_all!(
         GroupSample<'static>: Send,
         Sync,
         Unpin,
         UnwindSafe,
         RefUnwindSafe
     );
-    assert_not_impl_any!(PoolInspection<'static>: Copy);
     assert_not_impl_any!(GroupSample<'static>: Copy);
 
     /// Creates an observable group without starting a worker.
@@ -312,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn inspection_keeps_membership_while_refreshing_metrics() {
+    fn inspect_groups_captures_membership_and_samples_fresh_metrics() {
         let groups = Arc::new(OnceLock::new());
         let route = Arc::new(OnceLock::new());
         let pool = Pool::builder()
@@ -327,12 +256,12 @@ mod tests {
             })
             .build()
             .unwrap();
-        let inspection = pool.inspect();
-        let initial = inspection.groups().next().unwrap();
+        let initial = pool.inspect_groups().next().unwrap();
+        let deferred = pool.inspect_groups();
         let original_id = *route.get().unwrap();
 
-        assert_eq!(inspection.name(), "inspectable");
-        assert!(!inspection.is_poisoned());
+        assert_eq!(pool.name(), "inspectable");
+        assert!(!pool.is_poisoned());
         assert_eq!(initial.id(), original_id);
         assert_eq!(initial.worker_count(), 0);
         assert_eq!(initial.regular_queue_len(), 0);
@@ -343,12 +272,12 @@ mod tests {
         pool.scheduler().spawn_and_forget(|| ());
         pool.scheduler().spawn_urgent_and_forget(|| ());
 
-        let refreshed = inspection.groups().collect::<Vec<_>>();
+        let refreshed = deferred.collect::<Vec<_>>();
         assert_eq!(refreshed.len(), 1);
         let refreshed = refreshed
             .iter()
             .find(|sample| sample.id() == original_id)
-            .expect("the captured group remains in later passes");
+            .expect("the captured group remains in the deferred iterator");
         assert_eq!(refreshed.id(), initial.id());
         assert_eq!(refreshed.worker_count(), 0);
         assert_eq!(refreshed.regular_queue_len(), 1);
@@ -358,8 +287,7 @@ mod tests {
         assert_eq!(initial.urgent_queue_len(), 0);
         assert_eq!(initial.admitted_tasks(), 0);
 
-        let current_inspection = pool.inspect();
-        let current = current_inspection.groups().collect::<Vec<_>>();
+        let current = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(current.len(), 2);
         assert_eq!(
             current.iter().map(GroupSample::id).collect::<HashSet<_>>(),
@@ -382,8 +310,7 @@ mod tests {
             })
             .build()
             .unwrap();
-        let inspection = pool.inspect();
-        let first_pass = inspection.groups().collect::<Vec<_>>();
+        let first_pass = pool.inspect_groups().collect::<Vec<_>>();
         let expected_ids = ids.get().unwrap();
 
         assert_eq!(first_pass.len(), expected_ids.len());
@@ -439,14 +366,12 @@ mod tests {
             .worker_policy(NoWorkerPolicy { groups, route })
             .build()
             .unwrap();
-        let healthy = pool.inspect();
-        assert!(!healthy.is_poisoned());
+        assert!(!pool.is_poisoned());
         pool.inner
             .runtime
             .fail(crate::PanicFailures::new(Box::new(OriginalFailure)));
 
-        assert!(!healthy.is_poisoned());
-        assert!(pool.inspect().is_poisoned());
+        assert!(pool.is_poisoned());
         assert!(
             pool.inner
                 .runtime
@@ -472,10 +397,7 @@ mod tests {
             })
             .build()
             .unwrap();
-        let sample = {
-            let inspection = pool.inspect();
-            inspection.groups().next().unwrap()
-        };
+        let sample = pool.inspect_groups().next().unwrap();
         let mut output = LockProbe {
             groups: groups.get().unwrap(),
             id: sample.id(),
@@ -527,12 +449,12 @@ mod tests {
 
                 for _ in 0..TASKS_PER_PRODUCER {
                     barrier.wait();
-                    assert!(pool.inspect().groups().next().is_some());
+                    assert!(pool.inspect_groups().next().is_some());
                     barrier.wait();
                 }
             });
 
-            let sample = pool.inspect().groups().next().unwrap();
+            let sample = pool.inspect_groups().next().unwrap();
             assert_eq!(
                 sample.admitted_tasks(),
                 PRODUCER_COUNT
@@ -578,10 +500,9 @@ mod tests {
             .worker_policy(NoWorkerPolicy { groups, route })
             .build()
             .unwrap();
-        let inspection = pool.inspect();
 
-        assert_unwind_safe(inspection.groups());
-        let sample = inspection.groups().next().unwrap();
+        assert_unwind_safe(pool.inspect_groups());
+        let sample = pool.inspect_groups().next().unwrap();
         assert_unwind_safe(sample.description());
     }
 }

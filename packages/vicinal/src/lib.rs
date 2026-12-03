@@ -109,18 +109,17 @@
 //!
 //! # Inspecting a pool
 //!
-//! Enable the `introspection` feature to capture a pool inspection. The inspection retains the
-//! pool's name and poisoned-state observation together with the worker groups that existed at
-//! capture time. A group pass samples worker participation, regular and urgent queue
-//! depths, and cumulative admitted tasks. Repeating a pass preserves membership while refreshing
-//! those numeric observations. The fields of one sample are observed independently, so concurrent
-//! activity can make them represent different instants rather than one atomic snapshot. Group
-//! descriptions format only when the caller formats them, so their text can remain dynamic and is
-//! never used as an identity.
+//! [`Pool::name`] and [`Pool::is_poisoned`] report the pool's name and observational
+//! poisoned state directly. Call [`Pool::inspect_groups`] to capture the worker-group
+//! membership present at that moment and stream a [`GroupSample`] for each captured group.
+//! Each sample captures worker participation, regular and urgent queue depths, and cumulative
+//! admitted tasks. The fields of one sample are observed independently, so concurrent activity
+//! can make them represent different instants rather than one atomic snapshot. Group
+//! descriptions format only when the caller formats them, so their text can remain dynamic and
+//! is never used as an identity.
 //!
 //! Inspections are observational. They do not start or manage workers, admit work or change
-//! poisoning and failure ownership. The feature is disabled by default; its optional admission
-//! counter and read path are absent from disabled production builds.
+//! poisoning and failure ownership.
 //!
 //! # Choosing a processor set
 //!
@@ -156,7 +155,6 @@ mod build_error;
 mod built_in_worker_policy;
 mod constants;
 mod group_id;
-#[cfg(any(test, feature = "introspection"))]
 mod inspection;
 mod join_handle;
 mod metrics;
@@ -181,7 +179,6 @@ pub(crate) use built_in_worker_policy::PolicyKind;
 pub(crate) use built_in_worker_policy::{BuiltInWorkerPolicy, validate_eager_processors};
 pub(crate) use constants::NEVER_POISONED;
 pub(crate) use group_id::*;
-#[cfg(any(test, feature = "introspection"))]
 pub use inspection::*;
 pub use join_handle::*;
 pub use pool::*;

@@ -122,7 +122,7 @@ fn custom_policy_routes_tasks_using_a_cached_group_id() {
 
     pool.scheduler().spawn_and_forget(|| {});
 
-    let samples = pool.inspect().groups().collect::<Vec<_>>();
+    let samples = pool.inspect_groups().collect::<Vec<_>>();
     assert_eq!(samples.len(), 2);
     let first = samples
         .iter()
@@ -179,7 +179,7 @@ fn last_built_in_policy_setter_wins() {
             .unwrap();
 
         assert_eq!(block_on(pool.scheduler().spawn(|| 7)).unwrap(), 7);
-        let groups = pool.inspect().groups().collect::<Vec<_>>();
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(groups.len(), 1);
         let [group] = groups.as_slice() else {
             panic!("the selected policy creates one group")
@@ -253,7 +253,7 @@ fn assert_concurrent_additions(policy: BuiltInWorkerPolicy, processors: [u32; 2]
         start.wait();
         let pending = submitters.map(|submitter| submitter.join().unwrap());
 
-        let groups = pool.inspect().groups().collect::<Vec<_>>();
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(groups.len(), 1);
         let [group] = groups.as_slice() else {
             panic!("concurrent shared selection creates one group")

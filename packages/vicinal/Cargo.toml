@@ -29,7 +29,6 @@ allowed_external_types = [
 
 [features]
 default = []
-introspection = []
 
 [dependencies]
 event-listener = { workspace = true }
@@ -66,12 +65,7 @@ harness = false
 [[bench]]
 name = "vicinal_introspection"
 harness = false
-required-features = ["introspection"]
 
 [[bench]]
 name = "vicinal_policy"
 harness = false
-
-[[test]]
-name = "vicinal_introspection"
-required-features = ["introspection"]

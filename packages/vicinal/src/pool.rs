@@ -2,6 +2,7 @@
 
 use std::any::type_name;
 use std::fmt;
+use std::iter::FusedIterator;
 use std::num::NonZero;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::Arc;
@@ -10,11 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
-#[cfg(any(test, feature = "introspection"))]
-use crate::PoolInspection;
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
-use crate::{BuildError, PanicFailures, PoolInner, Scheduler};
+use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
 
 /// Experimentally determined as providing good throughput under
 /// heavy I/O primitive create/destroy workload.
@@ -105,16 +104,37 @@ impl Pool {
         Scheduler::new(Arc::clone(&self.inner))
     }
 
-    /// Captures pool properties and the current worker-group membership.
-    ///
-    /// Enable the `introspection` feature to use this method. The returned value resamples
-    /// numeric group observations on each [`PoolInspection::groups`] pass while retaining the
-    /// membership captured by this call.
-    #[cfg(any(test, feature = "introspection"))]
+    /// Returns the configured or generated name of this pool.
     #[must_use]
     #[inline]
-    pub fn inspect(&self) -> PoolInspection<'_> {
-        PoolInspection::new(&self.inner)
+    pub fn name(&self) -> &str {
+        self.inner.runtime.pool_name()
+    }
+
+    /// Returns whether this pool is currently poisoned.
+    ///
+    /// This is an observation only. Checking whether a pool is poisoned does not claim or report
+    /// its original infrastructure failure.
+    #[must_use]
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.runtime.is_poisoned()
+    }
+
+    /// Captures the current worker-group membership and streams a fresh sample for each group.
+    ///
+    /// Groups added after this call are not included in the returned iterator. Each yielded
+    /// [`GroupSample`] contains current numeric observations captured when that item is produced.
+    /// The samples borrow pool-owned state, so callers may retain them after dropping the
+    /// iterator while the pool remains alive.
+    ///
+    /// Metrics within one sample are observed independently. Concurrent activity may make the
+    /// values represent different instants rather than one atomic snapshot.
+    #[inline]
+    pub fn inspect_groups(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = GroupSample<'_>> + ExactSizeIterator + FusedIterator {
+        inspect_groups(&self.inner)
     }
 }
 
@@ -499,8 +519,8 @@ mod tests {
             .name("named")
             .build()
             .unwrap();
-        assert!(default.inner.runtime.pool_name().starts_with("vicinal-"));
-        assert_eq!(named.inner.runtime.pool_name(), "named");
+        assert!(default.name().starts_with("vicinal-"));
+        assert_eq!(named.name(), "named");
     }
 
     #[test]

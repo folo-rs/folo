@@ -34,22 +34,21 @@ impl BoundPolicy for InspectionBoundPolicy {
 }
 
 #[test]
-fn public_inspection_sample_outlives_its_capture() {
+fn public_inspection_sample_outlives_its_iterator() {
     let pool = Pool::builder()
         .name("public-inspection")
         .worker_policy(InspectionPolicy)
         .build()
         .unwrap();
 
-    let captured = {
-        let inspection = pool.inspect();
-        assert_eq!(inspection.name(), "public-inspection");
-        assert!(!inspection.is_poisoned());
-        (inspection.name(), inspection.groups().next().unwrap())
-    };
-    let (name, captured) = captured;
+    assert_eq!(pool.name(), "public-inspection");
+    assert!(!pool.is_poisoned());
 
-    assert_eq!(name, "public-inspection");
+    let captured = {
+        let mut groups = pool.inspect_groups();
+        groups.next().unwrap()
+    };
+
     assert_eq!(format!("{}", captured.description()), "public");
     assert_eq!(captured.worker_count(), 0);
     assert_eq!(captured.regular_queue_len(), 0);

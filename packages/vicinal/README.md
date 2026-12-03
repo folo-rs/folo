@@ -130,24 +130,22 @@ waiting for them or interrupting a running task.
 
 ## Pool inspection
 
-The non-default `introspection` feature exposes `Pool::inspect()`. An inspection captures the
-pool's name, an observational poisoned-state value, and the worker-group membership present at
-that moment. Groups added later appear only in later inspections.
+`Pool::name()` and `Pool::is_poisoned()` expose the pool's name and observational poisoned state
+directly. `Pool::inspect_groups()` captures the worker-group membership present at that moment and
+streams a `GroupSample` for each captured group. Groups added later appear only in later calls.
 
-Each `PoolInspection::groups()` pass resamples participating workers, regular and urgent queue
-depths, and the cumulative number of admitted tasks. A worker participates after entering
-`Worker::run()`, including during initialization; reservations alone do not count. An admitted
-task was successfully inserted into either queue, including tasks that are no longer queued.
-Admission does not imply execution or completion. Repeated passes over the same inspection keep the
-captured group identities while refreshing those numeric values. Every yielded
-`GroupSample` holds its numeric values fixed. These fields are observed independently and do not
-form an atomic snapshot; concurrent activity can make them represent different instants. Its
-description remains borrowed; only caller formatting invokes its policy formatter. A policy can
-therefore render changing, empty or duplicate descriptions without turning text into an identity.
+Each yielded `GroupSample` samples participating workers, regular and urgent queue depths, and the
+cumulative number of admitted tasks. A worker participates after entering `Worker::run()`,
+including during initialization; reservations alone do not count. An admitted task was
+successfully inserted into either queue, including tasks that are no longer queued. Admission does
+not imply execution or completion. Every yielded `GroupSample` holds its numeric values fixed.
+These fields are observed independently and do not form an atomic snapshot; concurrent activity
+can make them represent different instants. Its description remains borrowed; only caller
+formatting invokes its policy formatter. A policy can therefore render changing, empty or
+duplicate descriptions without turning text into an identity.
 
 Inspection does not claim or report a retained infrastructure failure, start workers, submit tasks
-or expose worker-management handles. Disabled production builds contain no admission counter or
-extra task-path inspection work.
+or expose worker-management handles.
 
 ## Eager initialization
 

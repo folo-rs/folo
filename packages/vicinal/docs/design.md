@@ -118,24 +118,22 @@ processor count, supporting blocking workloads.
 
 ## Pool inspection
 
-The non-default `introspection` feature exposes observational pool snapshots through
-`Pool::inspect()`. A `PoolInspection` captures the configured or generated name, the current
-poisoned-state observation and the worker-group IDs present at capture time. It is a snapshot of
-membership and pool properties, not a worker-management API.
+`Pool::name()` returns the configured or generated pool name, and `Pool::is_poisoned()` observes
+whether the pool is currently poisoned. `Pool::inspect_groups()` captures the worker-group IDs
+present at call time and streams a `GroupSample` for each captured group. It is an observational
+interface, not a worker-management API.
 
-`PoolInspection::groups()` streams `GroupSample` values for the same captured group IDs on every
-pass. Each pass resolves groups individually and resamples the participating-worker count,
-regular queue depth, urgent queue depth and cumulative admitted-task count. A yielded sample
-retains those numeric values; later observations use a new pass. The fields are observed
-independently and do not form an atomic snapshot, so concurrent activity can make one sample
-combine observations from different instants. Group descriptions remain borrowed formatters. Only
-caller formatting invokes the policy formatter, outside queue synchronization, and the text can
-change, be empty or duplicate without affecting group identity.
+As the caller iterates, each group is resolved individually and sampled for its participating-worker
+count, regular queue depth, urgent queue depth and cumulative admitted-task count. A yielded sample
+retains those numeric values; later observations use a new `Pool::inspect_groups()` call. The
+fields are observed independently and do not form an atomic snapshot, so concurrent activity can
+make one sample combine observations from different instants. Group descriptions remain borrowed
+formatters. Only caller formatting invokes the policy formatter, outside queue synchronization, and
+the text can change, be empty or duplicate without affecting group identity.
 
 Inspection cannot add workers, admit work, route tasks or change shutdown and failure ownership.
-`is_poisoned()` only observes the captured state: it neither takes the original infrastructure
-failure nor emits a report. The feature includes an admission counter and read path only when
-enabled. Default builds contain no additional task-path inspection work.
+`Pool::is_poisoned()` only observes the current state: it neither takes the original infrastructure
+failure nor emits a report.
 
 ## Eager construction
 

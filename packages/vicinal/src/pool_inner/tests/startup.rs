@@ -180,7 +180,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
                 .map(|i| format!("workers-{group_locality}-{i}"))
                 .collect()
         );
-        let groups = pool.inspect().groups().collect::<Vec<_>>();
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
         assert_eq!(groups.len(), 1);
         let [group] = groups.as_slice() else {
             panic!("concurrent first use creates one worker group")
@@ -195,8 +195,7 @@ fn assert_concurrent_startup(kind: PolicyKind) {
         }
 
         block_on(scheduler.spawn(|| {})).unwrap();
-        let inspection = pool.inspect();
-        let groups = inspection.groups().collect::<Vec<_>>();
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
         let [group] = groups.as_slice() else {
             panic!("follow-up submission retains one worker group")
         };
