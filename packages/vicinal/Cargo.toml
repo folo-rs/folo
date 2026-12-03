@@ -64,6 +64,11 @@ name = "vicinal"
 harness = false
 
 [[bench]]
+name = "vicinal_introspection"
+harness = false
+required-features = ["introspection"]
+
+[[bench]]
 name = "vicinal_policy"
 harness = false
 

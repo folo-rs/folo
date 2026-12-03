@@ -1,10 +1,6 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
-#[cfg(feature = "introspection")]
-use std::fmt::Write as _;
 use std::hint::black_box;
-#[cfg(feature = "introspection")]
-use std::num::NonZero;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
@@ -23,10 +19,6 @@ use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::Pool;
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
-#[cfg(feature = "introspection")]
-use vicinal::worker_policy::{
-    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
-};
 
 #[global_allocator]
 static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator);
@@ -49,14 +41,6 @@ const WORK_SEED: u32 = 42;
 /// Standard LCG parameters provide inexpensive deterministic arithmetic.
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
-
-/// Exercises the meaningful low and high registry sizes without an oversized routine workload.
-#[cfg(feature = "introspection")]
-const INSPECTION_GROUP_COUNTS: [NonZero<usize>; 2] = [nz!(1_usize), nz!(64_usize)];
-
-/// Sizes for the longest fixed fixture row with headroom for the formatted ID and numeric fields.
-#[cfg(feature = "introspection")]
-const INSPECTION_EXPORT_BYTES_PER_GROUP: usize = 128;
 
 /// A small, deterministic, CPU-only stand-in for a real task body.
 ///
@@ -92,183 +76,8 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
-    #[cfg(feature = "introspection")]
-    inspection(criterion, &allocs, &times);
 
     // The sessions emit their summaries and JSON after every group has completed.
-}
-
-/// Creates worker groups for inspection without starting worker threads.
-#[cfg(feature = "introspection")]
-#[derive(Debug)]
-struct InspectionPolicy {
-    group_count: NonZero<usize>,
-}
-
-#[cfg(feature = "introspection")]
-impl WorkerPolicy for InspectionPolicy {
-    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        // The fixture populates only inspection state. It retains one valid placeholder route
-        // because worker-policy construction requires a bound route even though this benchmark
-        // never submits work.
-        let mut route = None;
-        for index in 0..self.group_count.get() {
-            let group = context.groups().add(format!("inspection-{index}"));
-            if route.is_none() {
-                route = Some(group.id());
-            }
-        }
-        Ok(InspectionBoundPolicy {
-            route: route.expect("inspection fixtures always contain at least one group"),
-        })
-    }
-}
-
-/// Retains one valid route while leaving all benchmark groups worker-free.
-#[cfg(feature = "introspection")]
-#[derive(Debug)]
-struct InspectionBoundPolicy {
-    route: WorkerGroupId,
-}
-
-#[cfg(feature = "introspection")]
-impl BoundPolicy for InspectionBoundPolicy {
-    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
-        self.route
-    }
-}
-
-/// Registers one inspection scenario with shared resource and wall-clock measurement setup.
-#[cfg(feature = "introspection")]
-fn inspection_benchmark(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    allocs: &AllocSession,
-    times: &TimeSession,
-    group_count: NonZero<usize>,
-    scenario: &str,
-    mut workload: impl FnMut(u64),
-) {
-    let name = format!("{scenario}/groups_{}", group_count.get());
-    let history_id = format!("vicinal/inspection/{name}");
-    let alloc = allocs.operation(history_id.clone());
-    let time = times.operation(history_id);
-
-    group.bench_function(name, |b| {
-        b.iter_custom(|iterations| {
-            let _alloc_span = alloc.measure_thread().iterations(iterations);
-            let _time_span = time.measure_thread().iterations(iterations);
-            let start = Instant::now();
-
-            workload(iterations);
-
-            start.elapsed()
-        });
-    });
-}
-
-/// Registers the inspection-capture-only scenario.
-#[cfg(feature = "introspection")]
-fn inspection_capture(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    allocs: &AllocSession,
-    times: &TimeSession,
-    pool: &Pool,
-    group_count: NonZero<usize>,
-) {
-    inspection_benchmark(group, allocs, times, group_count, "capture", |iterations| {
-        for _ in 0..iterations {
-            let inspection = pool.inspect();
-            black_box(&inspection);
-            drop(inspection);
-        }
-    });
-}
-
-/// Registers the fresh numeric-inspection-export scenario.
-#[cfg(feature = "introspection")]
-fn inspection_numeric(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    allocs: &AllocSession,
-    times: &TimeSession,
-    pool: &Pool,
-    group_count: NonZero<usize>,
-) {
-    inspection_benchmark(group, allocs, times, group_count, "numeric", |iterations| {
-        for _ in 0..iterations {
-            let inspection = pool.inspect();
-            for sample in inspection.groups() {
-                black_box(sample.id());
-                black_box(sample.worker_count());
-                black_box(sample.regular_queue_len());
-                black_box(sample.urgent_queue_len());
-                black_box(sample.admitted_tasks());
-            }
-            drop(inspection);
-        }
-    });
-}
-
-/// Registers the fresh inspection export that includes on-demand descriptions.
-#[cfg(feature = "introspection")]
-fn inspection_descriptions(
-    group: &mut BenchmarkGroup<'_, WallTime>,
-    allocs: &AllocSession,
-    times: &TimeSession,
-    pool: &Pool,
-    group_count: NonZero<usize>,
-) {
-    let mut output =
-        String::with_capacity(INSPECTION_EXPORT_BYTES_PER_GROUP.saturating_mul(group_count.get()));
-
-    inspection_benchmark(
-        group,
-        allocs,
-        times,
-        group_count,
-        "descriptions",
-        |iterations| {
-            for _ in 0..iterations {
-                output.clear();
-                let inspection = pool.inspect();
-                for sample in inspection.groups() {
-                    writeln!(
-                        output,
-                        "{:?}|{}|{}|{}|{}|{}",
-                        sample.id(),
-                        sample.description(),
-                        sample.worker_count(),
-                        sample.regular_queue_len(),
-                        sample.urgent_queue_len(),
-                        sample.admitted_tasks(),
-                    )
-                    .unwrap();
-                }
-                black_box(output.as_str());
-                drop(inspection);
-            }
-        },
-    );
-}
-
-/// Measures capture and export separately while sharing pool setup across all batches.
-#[cfg(feature = "introspection")]
-fn inspection(criterion: &mut Criterion, allocs: &AllocSession, times: &TimeSession) {
-    let mut group = criterion.benchmark_group("vicinal/inspection");
-
-    for group_count in INSPECTION_GROUP_COUNTS {
-        let pool = Pool::builder()
-            .worker_policy(InspectionPolicy { group_count })
-            .build()
-            .unwrap();
-
-        inspection_capture(&mut group, allocs, times, &pool, group_count);
-        inspection_numeric(&mut group, allocs, times, &pool, group_count);
-        inspection_descriptions(&mut group, allocs, times, &pool, group_count);
-
-        drop(pool);
-    }
-
-    group.finish();
 }
 
 /// Separates pool construction from the first joined task on a fresh pool.

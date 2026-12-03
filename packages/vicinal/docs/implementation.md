@@ -296,7 +296,8 @@ while retaining results for manual inspection. They have no Callgrind counterpar
 
 ## Inspection benchmarks
 
-The Criterion `vicinal/inspection` group uses worker-free custom policies with one and 64 groups.
+The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and
+64 groups.
 Pool binding and output-buffer reservation remain outside measurement. Separate cases time
 inspection capture, a fresh full numeric export and a full export including on-demand
 descriptions. The description case reuses a pre-sized buffer whose per-group capacity covers the
