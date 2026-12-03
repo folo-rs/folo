@@ -148,7 +148,7 @@ Describe 'Planned tooling results' {
             workflows = $false; script_analysis = $false; bicep = $false; script_domains = @()
             release_binary_smoke = $false
             windows_imports = $false
-            benchmark_canary = $false; benchmark_canary_trusted = $true
+            benchmark_fixture = $false; benchmark_canary = $false; benchmark_canary_trusted = $true
         }
         $script:needs = @{
             prepare = @{ result = 'success'; outputs = @{

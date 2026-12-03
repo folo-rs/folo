@@ -209,8 +209,9 @@ before downstream checks can run or be accepted as intentionally skipped.
 
 The deterministic benchmark caller canary is a required integration check when its tools or
 execution inputs are affected. Cargo dependency impact selects its executable consumers, including
-changes in private implementation packages and their dependencies. Fixture, caller, setup and
-validation-planning inputs also select it; unrelated changes do not require Azure collection.
+changes in private implementation packages and their dependencies. Changes to the synthetic
+caller or its runtime inputs also select it. General CI planning and helper tests can select
+the fixture preflight without requiring Azure collection.
 The standalone fixture's locked-resolution and cleanliness preflight needs no credentials and
 runs for relevant fork PRs too. Hosted collection only runs for same-repository PRs and main
 pushes or scheduled/manual main calls. A selected canary must complete every contract check;

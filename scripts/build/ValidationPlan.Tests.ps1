@@ -109,7 +109,8 @@ Describe 'Non-Cargo change domains' {
         $plan.script_analysis | Should -BeFalse
         $plan.bicep | Should -BeFalse
         Test-ReleaseBinarySmokeSelected -PlanJson $json -AffectedPackageJson '[]' | Should -Be $Smoke
-        (Get-ValidationCanarySelection -PlanJson $json -AffectedPackageJson '[]').run_hosted | Should -BeTrue
+        (Get-ValidationCanarySelection -PlanJson $json -AffectedPackageJson '[]').run_hosted |
+            Should -Be ($Path -ceq '.github/workflows/standard-validation.yml')
     }
 
     It 'selects every tooling check for shared input <_>' -ForEach @(
@@ -180,16 +181,28 @@ Describe 'Caller integration selection' {
         '.github/fixtures/bench-history-caller/Cargo.lock',
         '.github/fixtures/bench-history-caller/packages/workflow_canary/benches/synthetic.rs',
         '.github/workflows/benchmark-action-canary.yml', '.github/workflows/standard-validation.yml',
-        '.github/workflows/deep-validation.yml', 'scripts/bench-history/CallerFixture.psm1',
-        'scripts/bench-history/Assert-BackfillCanary.ps1', '.github/actions/bench-history-setup/action.yml',
-        '.cargo/config.toml', 'delta.toml', 'constants.env', 'justfiles/just_quality.just',
-        '.github/actions/setup-environment/action.yml', 'scripts/build/Delta.psm1', '.gitignore'
+        'scripts/bench-history/NewVerifier.ps1', 'scripts/setup/NewInstaller.ps1', 'scripts/utility/NewHelper.psm1',
+        '.github/actions/bench-history-setup/action.yml',
+        '.cargo/config.toml', 'constants.env', '.github/actions/setup-environment/action.yml',
+        '.gitattributes', '.gitconfig'
     ) {
         $plan = ConvertTo-PlanJson (Get-ValidationPlan -ChangedPath @($_) -CanaryTrusted $true)
         $selection = Get-ValidationCanarySelection -PlanJson $plan -AffectedPackageJson '[]'
         $selection.check_fixture | Should -BeTrue
         $selection.run_hosted | Should -BeTrue
         @(Get-ValidationScriptDomain -PlanJson $plan -AffectedPackageJson '[]') | Should -Contain 'bench-history'
+    }
+
+    It 'checks the fixture without hosted collection for <_>' -ForEach @(
+        '.github/workflows/deep-validation.yml', 'scripts/setup/NewInstaller.Tests.ps1',
+        'scripts/bench-history/BackfillCanary.Tests.ps1', 'scripts/utility/fixtures/Echo-Argument.ps1',
+        '.github/fixtures/bench-history-caller/README.md',
+        'delta.toml', 'justfiles/just_quality.just', 'scripts/build/Delta.psm1', '.gitignore'
+    ) {
+        $plan = ConvertTo-PlanJson (Get-ValidationPlan -ChangedPath @($_) -CanaryTrusted $true)
+        $selection = Get-ValidationCanarySelection -PlanJson $plan -AffectedPackageJson '[]'
+        $selection.check_fixture | Should -BeTrue
+        $selection.run_hosted | Should -BeFalse
     }
 
     It 'selects benchmark behavior tests for the artifact visibility module' {
@@ -255,7 +268,7 @@ Describe 'Caller integration selection' {
     }
 
     It 'rejects absent or malformed canary selection fields' -ForEach @(
-        'benchmark_canary', 'benchmark_canary_trusted', 'windows_imports'
+        'benchmark_fixture', 'benchmark_canary', 'benchmark_canary_trusted', 'windows_imports'
     ) {
         $plan = Get-ValidationPlan -ChangedPath @()
         $plan.Remove($_)

@@ -36,39 +36,51 @@ function Get-ValidationPlan {
     $bicep = $Full.IsPresent
     $releaseBinarySmoke = $Full.IsPresent
     $canary = $Full.IsPresent
+    $fixture = $Full.IsPresent
     $windowsImports = $Full.IsPresent
     if ($Full) { $domains.UnionWith([string[]] $script:ScriptDomains) }
 
     foreach ($path in $ChangedPath) {
-        # These inputs define selection or the shared invocation environment. Changes to the
-        # planner and fan-in must exercise every selectable check, including their own tests.
-        $shared = $path -cin @('justfile', 'constants.env', 'rust-toolchain.toml', '.gitattributes', '.gitconfig', '.gitignore') -or
-            $path -cmatch '^scripts/(build/(ValidationPlan|RequiredChecks|Delta)(\.Tests\.ps1|\.psm1)|setup/.+|utility/.+)$' -or
-            $path -cmatch '^justfiles/just_(setup|testing)\.just$' -or
+        # Select by ownership, not a manifest of individual helpers. Pester suites in these
+        # directories exercise the tooling locally; the hosted caller never executes them.
+        # Ref: .github/workflows/implementation.md#reusable-workflow-canary.
+        $bootstrap = $path -cin @('justfile', 'justfiles/just_setup.just', 'constants.env', 'rust-toolchain.toml',
+                '.gitattributes', '.gitconfig') -or
             $path -cmatch '^\.github/actions/setup-environment/'
+        $runtimeScript = $path -cmatch '^scripts/(bench-history|setup|utility)/.+\.ps(m1|1)$' -and
+            $path -cnotmatch '\.Tests\.ps1$|/fixtures/'
+        if (($path -cmatch '^\.github/fixtures/bench-history-caller/' -and $path -cnotmatch '\.md$') -or
+            $runtimeScript -or $bootstrap -or $path -cmatch '^\.cargo/config(\.toml)?$' -or
+            $path -cmatch '^\.github/actions/(artifact-download|bench-history-setup)/' -or
+            $path -cin @('.github/workflows/benchmark-action-canary.yml', '.github/workflows/standard-validation.yml')) {
+            $canary = $true
+            $null = $domains.Add('bench-history')
+            Write-Verbose "'$path' affects hosted benchmark collection or verification."
+        }
+
+        # These inputs define selection or the shared invocation environment. Changes to the
+        # planner and fan-in exercise the local checks, including their own tests.
+        $shared = $bootstrap -or $path -ceq '.gitignore' -or
+            $path -cmatch '^scripts/(build/(ValidationPlan|RequiredChecks|Delta)(\.Tests\.ps1|\.psm1)|setup/.+|utility/.+)$' -or
+            $path -ceq 'justfiles/just_testing.just'
         if ($shared) {
             $workflows = $true
             $analysis = $true
             $bicep = $true
             $releaseBinarySmoke = $true
-            $canary = $true
+            $fixture = $true
             $windowsImports = $true
             $domains.UnionWith([string[]] $script:ScriptDomains)
-            Write-Verbose "'$path' changes shared validation machinery; selecting all tooling checks."
+            Write-Verbose "'$path' changes shared validation machinery; selecting all local tooling checks."
             continue
         }
 
         if ($path -cmatch '^\.github/fixtures/bench-history-caller/' -or
             $path -cmatch '^scripts/bench-history/' -or
-            $path -ceq 'scripts/workflow/ArtifactVisibility.psm1' -or
-            $path -cmatch '^\.github/actions/artifact-download/' -or
-            $path -cmatch '^\.github/actions/bench-history-setup/' -or
-            $path -cin @('.github/workflows/standard-validation.yml', '.github/workflows/deep-validation.yml',
-                '.github/workflows/benchmark-action-canary.yml', 'justfiles/just_quality.just',
-                'delta.toml', '.cargo/config', '.cargo/config.toml')) {
-            $canary = $true
+            $path -cin @('.github/workflows/deep-validation.yml', 'justfiles/just_quality.just', 'delta.toml')) {
+            $fixture = $true
             $null = $domains.Add('bench-history')
-            Write-Verbose "'$path' affects the synthetic caller or its execution/selection machinery; selecting caller integration."
+            Write-Verbose "'$path' affects fixture or validation tooling; selecting the local preflight."
         }
 
         if ($path -cmatch '^\.github/workflows/[^/]+\.ya?ml$' -or
@@ -118,6 +130,7 @@ function Get-ValidationPlan {
         if ($path -cmatch '^scripts/') {
             if ($path -cmatch '\.ps(m1|d1|1)$') { $analysis = $true }
             if ($path -ceq 'scripts/workflow/ArtifactVisibility.psm1') {
+                $canary = $true
                 $null = $domains.Add('bench-history')
                 Write-Verbose "'$path' owns benchmark artifact handoff behavior; selecting that domain's tests."
             } elseif ($path -cin @(
@@ -194,6 +207,7 @@ function Get-ValidationPlan {
         release_binary_smoke = $releaseBinarySmoke
         windows_imports = $windowsImports
         benchmark_canary = $canary
+        benchmark_fixture = $fixture
         benchmark_canary_trusted = $CanaryTrusted
         script_domains = @($domains | Sort-Object)
     }
@@ -209,7 +223,8 @@ function Read-ValidationPlan {
         $plan.script_analysis -isnot [bool] -or $plan.bicep -isnot [bool] -or
         $plan.release_binary_smoke -isnot [bool] -or
         $plan.windows_imports -isnot [bool] -or
-        $plan.benchmark_canary -isnot [bool] -or $plan.benchmark_canary_trusted -isnot [bool]) {
+        $plan.benchmark_fixture -isnot [bool] -or $plan.benchmark_canary -isnot [bool] -or
+        $plan.benchmark_canary_trusted -isnot [bool]) {
         throw 'Validation plan must contain explicit tooling and canary scope/trust decisions.'
     }
     $null = Read-ScriptDomain -Value $plan.script_domains
@@ -324,9 +339,9 @@ function Get-ValidationCanarySelection {
             $_ -cin @('cargo-bench-history', 'cargo-bench-history-github', 'cargo-bench-history-faker')
         })
     $scope = $plan.benchmark_canary -or $affected.Count -gt 0
-    Write-Verbose "Caller integration: path/full selection=$($plan.benchmark_canary), affected consumers=$($affected -join ', '), trusted event=$($plan.benchmark_canary_trusted). Fixture checks need no credentials; hosted collection requires both scope and trust."
+    Write-Verbose "Caller integration: fixture inputs=$($plan.benchmark_fixture), hosted inputs=$($plan.benchmark_canary), affected consumers=$($affected -join ', '), trusted event=$($plan.benchmark_canary_trusted). Fixture checks need no credentials; hosted collection requires both scope and trust."
     return @{
-        check_fixture = $scope
+        check_fixture = $scope -or $plan.benchmark_fixture
         run_hosted = $scope -and $plan.benchmark_canary_trusted
     }
 }
