@@ -388,10 +388,10 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.test]
-# Explicitly use full debug information for test runs (overriding `dev` and
-# working around llvm-cov dropping debug info) to ensure complete errors and
-# stack traces.
-debug = "full"
+# Explicitly set line-tables-only here (in addition to `dev`) because `cargo-llvm-cov`
+# can otherwise override inherited debug settings; line tables provide file/line info
+# for test stack traces and coverage without full debug overhead.
+debug = "line-tables-only"
 
 [profile.mutants]
 inherits = "test"
