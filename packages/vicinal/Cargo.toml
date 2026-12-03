@@ -2,7 +2,7 @@
 name = "vicinal"
 description = "Worker pool with configurable processor affinity"
 publish = true
-version = "0.4.4"
+version = "0.4.5"
 
 authors.workspace = true
 edition.workspace = true
@@ -60,6 +60,10 @@ workspace = true
 
 [[bench]]
 name = "vicinal"
+harness = false
+
+[[bench]]
+name = "vicinal_introspection"
 harness = false
 
 [[bench]]

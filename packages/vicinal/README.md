@@ -128,6 +128,25 @@ fixed. Use `""` when no text is desired. Configure a worker with
 the state before calling `WorkerGroup::enqueue_update()`; Vicinal wakes idle workers without
 waiting for them or interrupting a running task.
 
+## Pool inspection
+
+`Pool::name()` and `Pool::is_poisoned()` expose the pool's name and observational poisoned state
+directly. `Pool::inspect_groups()` captures the worker-group membership present at that moment and
+streams a `GroupSample` for each captured group. Groups added later appear only in later calls.
+
+Each yielded `GroupSample` samples participating workers, regular and urgent queue depths, and the
+cumulative number of admitted tasks. A worker participates after entering `Worker::run()`,
+including during initialization; reservations alone do not count. An admitted task was
+successfully inserted into either queue, including tasks that are no longer queued. Admission does
+not imply execution or completion. Every yielded `GroupSample` holds its numeric values fixed.
+These fields are observed independently and do not form an atomic snapshot; concurrent activity
+can make them represent different instants. Its description remains borrowed; only caller
+formatting invokes its policy formatter. A policy can therefore render changing, empty or
+duplicate descriptions without turning text into an identity.
+
+Inspection does not claim or report a retained infrastructure failure, start workers, submit tasks
+or expose worker-management handles.
+
 ## Eager initialization
 
 [`PoolBuilder::eager(processors)`] takes ownership of a nonempty `ProcessorSet` from the pool's

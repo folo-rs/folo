@@ -65,7 +65,7 @@ fn assert_lazy_initialization(kind: PolicyKind) {
             .unwrap();
 
         let scheduler = pool.scheduler();
-        assert_eq!(pool.inner.runtime.active_workers(), 0);
+        assert_eq!(pool.inspect_groups().count(), 0);
         assert_eq!(
             observations.try_recv().unwrap_err(),
             mpsc::TryRecvError::Empty
@@ -140,7 +140,6 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
 
     with_watchdog(|| {
         let release = Arc::new(Barrier::new(WORKERS as usize + 1));
-        let executed = Arc::new(AtomicBool::new(false));
         let pool = Pool::builder()
             .hardware(hardware())
             .worker_policy(TestPolicy::new(WORKERS as usize))
@@ -154,18 +153,66 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
             .build()
             .unwrap();
 
-        let task = pool.scheduler().spawn({
-            let executed = Arc::clone(&executed);
-            move || {
-                assert!(INITIALIZED.get());
-                executed.store(true, Ordering::Release);
-            }
-        });
-        assert!(!executed.load(Ordering::Acquire));
+        let task = pool.scheduler().spawn(|| assert!(INITIALIZED.get()));
+        let sample = pool.inspect_groups().next().unwrap();
+        assert_eq!(sample.regular_queue_len(), 1);
+        assert_eq!(sample.admitted_tasks(), 1);
 
         release.wait();
         block_on(task).unwrap();
-        assert!(executed.load(Ordering::Acquire));
+    });
+}
+
+/// Admission becomes observable before the submitting call resumes from queue publication.
+#[test]
+fn admission_is_observable_after_worker_completion_before_submission_returns() {
+    use std::sync::mpsc::TryRecvError;
+
+    with_watchdog(|| {
+        let policy = TestPolicy::new(1);
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .build()
+            .unwrap();
+        let group = policy.group();
+        let state = group.state();
+        let (admission_paused, admission_pause) = mpsc::channel();
+        let (resume_admission, admission_release) = mpsc::channel();
+        let admission_release = Mutex::new(admission_release);
+        assert!(
+            state
+                .after_admission
+                .set(Box::new(move || {
+                    admission_paused.send(()).unwrap();
+                    admission_release.lock().unwrap().recv().unwrap();
+                }))
+                .is_ok()
+        );
+
+        let scheduler = pool.scheduler();
+        let (task_finished, task_completion) = mpsc::channel();
+        let (submission_finished, submission_completion) = mpsc::channel();
+        let submitter = thread::spawn(move || {
+            scheduler.spawn_and_forget(move || task_finished.send(()).unwrap());
+            submission_finished.send(()).unwrap();
+        });
+
+        admission_pause.recv().unwrap();
+        task_completion.recv().unwrap();
+        assert_eq!(
+            submission_completion.try_recv().unwrap_err(),
+            TryRecvError::Empty
+        );
+
+        let sample = pool.inspect_groups().next().unwrap();
+        assert_eq!(sample.regular_queue_len(), 0);
+        assert_eq!(sample.urgent_queue_len(), 0);
+        assert_eq!(sample.admitted_tasks(), 1);
+
+        resume_admission.send(()).unwrap();
+        submission_completion.recv().unwrap();
+        submitter.join().unwrap();
     });
 }
 

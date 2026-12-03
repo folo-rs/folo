@@ -107,6 +107,20 @@
 //! `Scheduler::spawn*` variant shares this claim. Dropping the pool does not propagate either the
 //! original or cleanup panics. A task panic remains a task result and does not poison the pool.
 //!
+//! # Inspecting a pool
+//!
+//! [`Pool::name`] and [`Pool::is_poisoned`] report the pool's name and observational
+//! poisoned state directly. Call [`Pool::inspect_groups`] to capture the worker-group
+//! membership present at that moment and stream a [`GroupSample`] for each captured group.
+//! Each sample captures worker participation, regular and urgent queue depths, and cumulative
+//! admitted tasks. The fields of one sample are observed independently, so concurrent activity
+//! can make them represent different instants rather than one atomic snapshot. Group
+//! descriptions format only when the caller formats them, so their text can remain dynamic and
+//! is never used as an identity.
+//!
+//! Inspections are observational. They do not start or manage workers, admit work or change
+//! poisoning and failure ownership.
+//!
 //! # Choosing a processor set
 //!
 //! The pool favors low latency for one task on an idle pool and assumes that tasks are usually
@@ -141,6 +155,7 @@ mod build_error;
 mod built_in_worker_policy;
 mod constants;
 mod group_id;
+mod inspection;
 mod join_handle;
 mod metrics;
 pub mod policies;
@@ -164,6 +179,7 @@ pub(crate) use built_in_worker_policy::PolicyKind;
 pub(crate) use built_in_worker_policy::{BuiltInWorkerPolicy, validate_eager_processors};
 pub(crate) use constants::NEVER_POISONED;
 pub(crate) use group_id::*;
+pub use inspection::*;
 pub use join_handle::*;
 pub use pool::*;
 pub(crate) use pool_inner::PoolInner;

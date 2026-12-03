@@ -126,7 +126,7 @@ impl WorkerGroup {
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
-        self.state.worker_count.load(Ordering::Acquire)
+        self.state.worker_count()
     }
 
     /// Reserves one worker for the policy to run in a policy-owned thread.
@@ -550,11 +550,6 @@ impl WorkerGroup {
     pub(crate) fn state(&self) -> &WorkerGroupState {
         &self.state
     }
-
-    #[cfg(test)]
-    pub(crate) fn get_tasks_spawned(state: &WorkerGroupState) -> u64 {
-        state.get_tasks_spawned()
-    }
 }
 
 impl Debug for WorkerGroup {
@@ -617,7 +612,7 @@ pub(crate) struct WorkerGroupState {
 
     pub(crate) task_pool: Mutex<MultiPool>,
     pub(crate) result_channel_pool: EventLake,
-    pub(crate) tasks_spawned: AtomicU64,
+    pub(crate) admitted_tasks: AtomicU64,
 
     next_worker_index: AtomicU32,
     // Acquire observations in worker_count() pair with Release updates from worker threads.
@@ -640,6 +635,9 @@ pub(crate) struct WorkerGroupState {
     pub(crate) before_failure_exit:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
+    /// Pauses the submitting thread after a successful queue release for admission-order tests.
+    pub(crate) after_admission: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     initialization: Mutex<()>,
     #[cfg(test)]
     initialization_changed: Condvar,
@@ -656,7 +654,7 @@ impl WorkerGroupState {
             update_revision: AtomicUsize::new(0),
             task_pool: Mutex::new(MultiPool::new()),
             result_channel_pool: EventLake::new(),
-            tasks_spawned: AtomicU64::new(0),
+            admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -669,6 +667,8 @@ impl WorkerGroupState {
             before_wait: OnceLock::new(),
             #[cfg(test)]
             before_failure_exit: OnceLock::new(),
+            #[cfg(test)]
+            after_admission: OnceLock::new(),
             #[cfg(test)]
             initialization: Mutex::new(()),
             #[cfg(test)]
@@ -686,10 +686,10 @@ impl WorkerGroupState {
         self.wake_event.notify(usize::MAX);
     }
 
-    pub(crate) fn record_task_spawned(&self) {
+    pub(crate) fn record_task_admitted(&self) {
         // This is a value-only monotonic observation counter; no other state is published
         // through it, so Relaxed is sufficient.
-        self.tasks_spawned.fetch_add(1, Ordering::Relaxed);
+        self.admitted_tasks.fetch_add(1, Ordering::Relaxed);
     }
 
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
@@ -705,10 +705,16 @@ impl WorkerGroupState {
         drop(progress);
     }
 
-    #[cfg(test)]
-    pub(crate) fn get_tasks_spawned(&self) -> u64 {
-        // Pair with record_task_spawned(): tests inspect only the counter value.
-        self.tasks_spawned.load(Ordering::Relaxed)
+    pub(crate) fn admitted_tasks(&self) -> u64 {
+        // Pair with record_task_admitted(): inspection reads only the counter value.
+        self.admitted_tasks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn worker_count(&self) -> usize {
+        // Match WorkerGroup::worker_count's Acquire observation of participation transitions.
+        // Inspection reads this value only for itself; it does not publish or synchronize any
+        // other sampled state through the load.
+        self.worker_count.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

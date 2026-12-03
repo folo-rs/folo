@@ -180,8 +180,12 @@ fn assert_concurrent_startup(kind: PolicyKind) {
                 .map(|i| format!("workers-{group_locality}-{i}"))
                 .collect()
         );
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, WORKERS as usize);
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
+        assert_eq!(groups.len(), 1);
+        let [group] = groups.as_slice() else {
+            panic!("concurrent first use creates one worker group")
+        };
+        assert_eq!(group.worker_count(), WORKERS as usize);
 
         for release in releases {
             release.send(()).unwrap();
@@ -191,8 +195,11 @@ fn assert_concurrent_startup(kind: PolicyKind) {
         }
 
         block_on(scheduler.spawn(|| {})).unwrap();
-        let worker_count = pool.inner.runtime.active_workers();
-        assert_eq!(worker_count, WORKERS as usize);
+        let groups = pool.inspect_groups().collect::<Vec<_>>();
+        let [group] = groups.as_slice() else {
+            panic!("follow-up submission retains one worker group")
+        };
+        assert_eq!(group.worker_count(), WORKERS as usize);
     });
 }
 

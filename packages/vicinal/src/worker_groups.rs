@@ -123,17 +123,20 @@ impl WorkerGroups {
         self.inner.groups.lock().expect(NEVER_POISONED).clone()
     }
 
+    /// Captures fixed registry membership without cloning group handles.
+    ///
+    /// Inspection callers retain these copied IDs and resolve them later against this same
+    /// append-only registry.
+    pub(crate) fn capture_ids(&self) -> Vec<WorkerGroupId> {
+        // Registry poison is an internal invariant failure: the guard covers append-only handle
+        // retention or copy-only ID observation and never invokes policy code.
+        let groups = self.inner.groups.lock().expect(NEVER_POISONED);
+        groups.iter().map(WorkerGroup::id).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn initialized(&self) -> InitializedGroups<'_> {
-        let ids = self
-            .inner
-            .groups
-            .lock()
-            .expect(NEVER_POISONED)
-            .iter()
-            .map(WorkerGroup::id)
-            .collect::<Vec<_>>()
-            .into_iter();
+        let ids = self.capture_ids().into_iter();
         InitializedGroups { groups: self, ids }
     }
 

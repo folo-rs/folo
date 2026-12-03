@@ -22,6 +22,21 @@ It pairs its own identity with the address of the exact state it retains, then r
 the new handle before exposing the ID. The runtime has no role in routing identity.
 The public APIs do not expose mutable queue or registry state.
 
+`Pool::name()` and `Pool::is_poisoned()` read directly from `PoolRuntime` without locking the
+group registry or allocating. `Pool::inspect_groups()` captures the registry's group identities by
+copying every ID once while holding the append-only registry lock, returning an iterator that owns
+that vector and borrows the registry. It never snapshots `WorkerGroup` records or handles.
+Iterating streams the captured IDs, resolves one state at a time and returns a `GroupSample` after
+copying its numeric observations. The queue depths are sampled independently so inspection never
+holds one queue while waiting for the other. These observations are weakly consistent and may
+represent different instants under concurrent activity. Queue locks are released before the sample
+can expose the policy-provided description to caller formatting code.
+
+Each group stores a relaxed cumulative admission counter. Successful queue insertion increments it
+while holding the queue mutex before releasing the lock and notifying workers; unsuccessful
+shutdown rejection does not. Poison-state inspection calls only the runtime's observational
+predicate and cannot transfer or report the retained failure payload.
+
 For binding-time startup, a policy borrows the group to synchronously reserve a
 `vicinal::worker_policy::Worker`, then moves only that reserved value into the policy-owned
 thread. This establishes the binding reservation before the thread starts.
@@ -113,6 +128,11 @@ group creation, publishes its initial policy state and requests the configured t
 return the group ID without a handshake with those threads: the queues already exist. Established
 routes do not repeat startup. A known submitting processor takes no registry lock and builds
 no affinity mask.
+
+Admission can finish before a lazily started worker enters `Worker::run()`. Introspection reports
+the admitted task and queue depth in that interval without treating the observation as worker
+readiness or a reservation. Worker participation remains the separate metric exposed by the
+worker lifecycle handshake.
 
 `Worker::run()` enters pool participation, runs the optional policy update and the application's
 initializer, then enters the worker loop. Only construction waits for binding-time initialization
@@ -270,6 +290,22 @@ them before preparing another pool. Criterion warmup also uses fresh pools rathe
 the pool that a later iteration measures. These wall-clock comparisons include OS scheduling and
 worker creation, so `.cargo/bench_history.toml` excludes the entire group from automated analysis
 while retaining results for manual inspection. They have no Callgrind counterpart.
+
+## Inspection benchmarks
+
+The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and
+64 groups.
+Pool binding and output-buffer reservation remain outside measurement. Separate cases time
+group-membership capture, a fresh full numeric export and a full export including on-demand
+descriptions. The description case reuses a pre-sized buffer whose per-group capacity covers the
+longest fixed fixture row plus headroom for formatted identifiers and numeric fields. Every
+iteration consumes and drops its iterator.
+
+Each wall-clock batch also records the inspecting thread's processor time with `all_the_time`
+and allocated bytes and allocation count with `alloc_tracker`. All trackers use thread spans over
+that identical batch and the exact Criterion history identifier, keeping wall time and
+thread-local resource observations correlated without merging the wall-clock measurement with
+tracker teardown.
 
 ## Logging coverage
 
