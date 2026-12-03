@@ -19,28 +19,28 @@ use crate::{BuiltInWorkerPolicy, GroupId, Pool, Scheduler};
 
 /// Prepares two workerless groups and publishes their identities for routing assertions.
 #[derive(Debug)]
-struct SingleGroupPolicy {
+struct TwoGroupPolicy {
     groups: Arc<OnceLock<[WorkerGroupId; 2]>>,
 }
 
-impl WorkerPolicy for SingleGroupPolicy {
+impl WorkerPolicy for TwoGroupPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         let first = context.groups().add("first").id();
         let second = context.groups().add("second").id();
         self.groups
             .set([first, second])
             .unwrap_or_else(|_| panic!("the fixture binds one pair of group IDs"));
-        Ok(BoundSingleGroupPolicy { group: second })
+        Ok(BoundTwoGroupPolicy { group: second })
     }
 }
 
 /// Routes using the ID obtained while binding.
 #[derive(Debug)]
-struct BoundSingleGroupPolicy {
+struct BoundTwoGroupPolicy {
     group: WorkerGroupId,
 }
 
-impl BoundPolicy for BoundSingleGroupPolicy {
+impl BoundPolicy for BoundTwoGroupPolicy {
     fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
         self.group
     }
@@ -113,7 +113,7 @@ fn custom_policy_routes_tasks_using_a_cached_group_id() {
             nz!(1),
             nz!(1),
         )))
-        .worker_policy(SingleGroupPolicy {
+        .worker_policy(TwoGroupPolicy {
             groups: Arc::clone(&groups),
         })
         .build()
