@@ -213,6 +213,39 @@ rustdoc-specific variable. This preserves merged compilation and instrumentation
 without sharing metrics registries or other process-global state between examples.
 Serial execution alone does not provide that isolation.
 
+### Miri Cargo compatibility
+
+The Miri recipes use the pinned nightly interpreter and compiler on every platform.
+On Windows, they drive it with Cargo from the already-required `RUST_MSRV` toolchain.
+Cargo's newer per-dependency build-directory layout adds enough dependency search
+paths to exceed the Windows process command-line limit for large test targets.
+Cargo then falls back to an argument file, which `cargo-miri` does not support.
+The Windows failure is tracked in [rust-lang/miri#5234][miri-windows-argfiles];
+[rust-lang/miri#3412][miri-argfile-support] tracks broader argument-file support.
+The MSRV Cargo's shared dependency directory keeps these invocations within the limit
+without excluding packages, test targets or features.
+
+Unless the caller supplies a prepared `MIRI_SYSROOT`, each recipe first prepares
+Miri's sysroot with nightly Cargo, because sysroot construction requires unstable
+Cargo flags. Reusing a supplied sysroot does not require Rust sources or setup.
+The recipe forwards its filter arguments to setup so an explicit `--target`
+also selects the corresponding sysroot.
+Then `scripts/build/Miri.psm1` resolves the workspace Cargo executable, which the recipe
+sets in its process-local `CARGO` environment variable. The recipe invokes `cargo-miri`
+directly through `rustup run`, retaining the nightly runtime environment and native
+argument handling.
+Invoking it through nightly Cargo would overwrite the selected Cargo executable.
+Other platforms continue to use nightly Cargo. This selection applies to `miri`,
+`miri-harder` and `miri-example`; their runners, filters and seed selection remain unchanged.
+
+Remove the Windows Cargo selection when the pinned `cargo-miri` supports Cargo's
+argument files and the full Windows workspace Miri build succeeds with nightly
+Cargo. Recheck that compatibility before moving `RUST_MSRV` to a toolchain with
+the per-dependency layout.
+
+[miri-windows-argfiles]: https://github.com/rust-lang/miri/issues/5234
+[miri-argfile-support]: https://github.com/rust-lang/miri/issues/3412
+
 ### Mutation target selection
 
 `just mutants` selects Cargo library unit-test targets with `--lib`.

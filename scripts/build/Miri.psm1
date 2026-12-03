@@ -1,6 +1,7 @@
-#requires -Version 7
+#requires -Version 7.6
 
-# Seed-range computation for `just miri-harder`, the sharded many-seeds Miri run.
+# Invocation and seed-range computation for the shared Miri recipes.
+# PowerShell owns this process boundary so Miri can run without compiling a helper first.
 #
 # miri-harder exercises the workspace under a range of Miri PRNG seeds (`-Zmiri-many-seeds`), and
 # CI splits that range across parallel runners via the shared 1-based "N/M" shard spec. Turning a
@@ -14,6 +15,19 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 Import-Module (Join-Path $PSScriptRoot 'Sharding.psm1')
+
+function Get-MiriCargo {
+    # Keep the nightly interpreter while selecting a Cargo whose dependency search paths fit
+    # Windows command lines. Ref: docs/build-and-tooling.md, "Miri Cargo compatibility".
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [bool] $IsWindowsPlatform = $IsWindows
+    )
+
+    $cargoToolchain = if ($IsWindowsPlatform) { $env:RUST_MSRV } else { $env:RUST_NIGHTLY }
+    rustup which --toolchain $cargoToolchain cargo
+}
 
 function Get-MiriSeedRange {
     # Computes the `-Zmiri-many-seeds` range string for a shard spec. With no spec (an empty
@@ -50,4 +64,4 @@ function Get-MiriSeedRange {
     return "$start..$end"
 }
 
-Export-ModuleMember -Function Get-MiriSeedRange
+Export-ModuleMember -Function Get-MiriCargo, Get-MiriSeedRange
