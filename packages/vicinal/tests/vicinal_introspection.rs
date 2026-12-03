@@ -54,6 +54,9 @@ fn public_inspection_sample_outlives_its_iterator() {
     assert_eq!(captured.regular_queue_len(), 0);
     assert_eq!(captured.urgent_queue_len(), 0);
     assert_eq!(captured.admitted_tasks(), 0);
+
+    let description = pool.inspect_groups().next().unwrap().description();
+    assert_eq!(format!("{description}"), "public");
 }
 
 ::testing::set_allocator!();

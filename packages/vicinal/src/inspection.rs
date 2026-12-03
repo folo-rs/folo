@@ -62,10 +62,11 @@ impl<'a> GroupSample<'a> {
     /// Returns a borrowed formatter for the group's current description.
     ///
     /// Vicinal invokes the policy formatter only when the caller formats the returned value,
-    /// outside pool locks.
+    /// outside pool locks. The returned formatter borrows from the pool rather than this sample,
+    /// so it may outlive the sample while the pool remains alive.
     #[must_use]
     #[inline]
-    pub fn description(&self) -> impl Display + '_ {
+    pub fn description(&self) -> impl Display + use<'a> {
         &self.state.description
     }
 
