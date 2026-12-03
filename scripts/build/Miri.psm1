@@ -21,9 +21,11 @@ function Get-MiriCargo {
     # Windows command lines. Ref: docs/build-and-tooling.md, "Miri Cargo compatibility".
     [CmdletBinding()]
     [OutputType([string])]
-    param()
+    param(
+        [bool] $IsWindowsPlatform = $IsWindows
+    )
 
-    $cargoToolchain = if ($IsWindows) { $env:RUST_MSRV } else { $env:RUST_NIGHTLY }
+    $cargoToolchain = if ($IsWindowsPlatform) { $env:RUST_MSRV } else { $env:RUST_NIGHTLY }
     rustup which --toolchain $cargoToolchain cargo
 }
 

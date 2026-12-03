@@ -124,7 +124,10 @@ miri FILTER="":
     # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
     Import-Module "{{ justfile_directory() }}/scripts/build/Miri.psm1" -Force
     # Sysroot construction needs nightly Cargo's unstable flags even when workspace builds do not.
-    cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    # A caller-supplied sysroot is already prepared and must not require Rust sources.
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    }
     $env:CARGO = Get-MiriCargo
     rustup run $env:RUST_NIGHTLY cargo-miri miri nextest run {{ target_package }} --no-fail-fast --all-features {{ FILTER }} --locked --no-tests=pass
 
@@ -145,7 +148,9 @@ miri-harder SHARD="" FILTER="":
     Write-Host "Running miri-harder with seed range: $seedRange"
     # Prepare the selected target's sysroot with nightly before selecting workspace Cargo.
     # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
-    cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    }
     $env:CARGO = Get-MiriCargo
     rustup run $env:RUST_NIGHTLY cargo-miri miri test {{ target_package }} --no-fail-fast --all-features --lib {{ FILTER }} --locked -- --quiet
 
@@ -158,7 +163,9 @@ miri-example EXAMPLE:
 
     Import-Module "{{ justfile_directory() }}/scripts/build/Miri.psm1" -Force
     # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
-    cargo +$env:RUST_NIGHTLY miri setup
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup
+    }
     $env:CARGO = Get-MiriCargo
 
     if ("{{ package }}" -eq "") {

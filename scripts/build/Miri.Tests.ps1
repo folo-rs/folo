@@ -43,7 +43,25 @@ Describe 'Get-MiriCargo' {
 
     }
 
-    It 'selects MSRV Cargo on Windows and nightly Cargo elsewhere' {
+    It 'selects <ExpectedToolchain> for Windows=<WindowsPlatform>' -ForEach @(
+        @{ WindowsPlatform = $true; ExpectedToolchain = 'test-msrv' }
+        @{ WindowsPlatform = $false; ExpectedToolchain = 'test-nightly' }
+    ) {
+        InModuleScope Miri -Parameters @{
+            WindowsPlatform = $WindowsPlatform
+            ExpectedToolchain = $ExpectedToolchain
+        } {
+            param($WindowsPlatform, $ExpectedToolchain)
+
+            $cargo = Get-MiriCargo -IsWindowsPlatform $WindowsPlatform
+
+            $script:calls.Count | Should -Be 1
+            $script:calls[0] | Should -Be @('which', '--toolchain', $ExpectedToolchain, 'cargo')
+            $cargo | Should -Be 'selected-cargo'
+        }
+    }
+
+    It 'defaults to the current platform' {
         InModuleScope Miri {
             $cargo = Get-MiriCargo
 
