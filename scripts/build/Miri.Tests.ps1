@@ -1,15 +1,67 @@
+#Requires -Version 7.6
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
-# Pester suite for Miri.psm1. Get-MiriSeedRange is pure, so the seed arithmetic is checked
+# Pester suite for Miri.psm1. Cargo selection tests mock rustup to verify the recipe's
+# environment preparation and failure propagation without starting external processes.
+# Get-MiriSeedRange is pure, so the seed arithmetic is checked
 # directly: the unsharded full range, an even split, the remainder-absorbing final shard, and the
 # "more shards than seeds" guard. Malformed specs are covered by Sharding.Tests.ps1; here we only
 # confirm they still propagate as failures.
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot 'Miri.psm1') -Force
+}
+
+Describe 'Get-MiriCargo' {
+    BeforeEach {
+        InModuleScope Miri {
+            $script:originalEnvironment = @{}
+            foreach ($name in @('CARGO', 'RUST_MSRV', 'RUST_NIGHTLY')) {
+                $script:originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+            }
+            $env:CARGO = 'caller-cargo'
+            $env:RUST_MSRV = 'test-msrv'
+            $env:RUST_NIGHTLY = 'test-nightly'
+            $script:calls = [System.Collections.Generic.List[object]]::new()
+            Mock rustup {
+                $script:calls.Add(@($args))
+                return 'selected-cargo'
+            }
+        }
+
+    }
+
+    AfterEach {
+        InModuleScope Miri {
+            foreach ($name in $script:originalEnvironment.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $script:originalEnvironment[$name])
+            }
+        }
+
+    }
+
+    It 'selects MSRV Cargo on Windows and nightly Cargo elsewhere' {
+        InModuleScope Miri {
+            $cargo = Get-MiriCargo
+
+            $expectedCargo = if ($IsWindows) { 'test-msrv' } else { 'test-nightly' }
+            $script:calls.Count | Should -Be 1
+            $script:calls[0] | Should -Be @('which', '--toolchain', $expectedCargo, 'cargo')
+            $cargo | Should -Be 'selected-cargo'
+        }
+    }
+
+    It 'propagates a missing toolchain' {
+        InModuleScope Miri {
+            Mock rustup { throw 'Cargo toolchain unavailable' }
+
+            { Get-MiriCargo } | Should -Throw '*Cargo toolchain unavailable*'
+            $script:calls.Count | Should -Be 0
+        }
+    }
 }
 
 Describe 'Get-MiriSeedRange' {
