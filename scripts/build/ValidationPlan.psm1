@@ -44,10 +44,11 @@ function Get-ValidationPlan {
         # Select by ownership, not a manifest of individual helpers. Pester suites in these
         # directories exercise the tooling locally; the hosted caller never executes them.
         # Ref: .github/workflows/implementation.md#reusable-workflow-canary.
-        $bootstrap = $path -cin @('justfile', 'justfiles/just_setup.just', 'constants.env', 'rust-toolchain.toml') -or
+        $bootstrap = $path -cin @('justfile', 'justfiles/just_setup.just', 'constants.env', 'rust-toolchain.toml',
+                '.gitattributes', '.gitconfig') -or
             $path -cmatch '^\.github/actions/setup-environment/'
         $runtimeScript = $path -cmatch '^scripts/(bench-history|setup|utility)/.+\.ps(m1|1)$' -and
-            $path -cnotmatch '\.Tests\.ps1$'
+            $path -cnotmatch '\.Tests\.ps1$|/fixtures/'
         if (($path -cmatch '^\.github/fixtures/bench-history-caller/' -and $path -cnotmatch '\.md$') -or
             $runtimeScript -or $bootstrap -or $path -cmatch '^\.cargo/config(\.toml)?$' -or
             $path -cmatch '^\.github/actions/(artifact-download|bench-history-setup)/' -or
@@ -59,7 +60,7 @@ function Get-ValidationPlan {
 
         # These inputs define selection or the shared invocation environment. Changes to the
         # planner and fan-in exercise the local checks, including their own tests.
-        $shared = $bootstrap -or $path -cin @('.gitattributes', '.gitconfig', '.gitignore') -or
+        $shared = $bootstrap -or $path -ceq '.gitignore' -or
             $path -cmatch '^scripts/(build/(ValidationPlan|RequiredChecks|Delta)(\.Tests\.ps1|\.psm1)|setup/.+|utility/.+)$' -or
             $path -ceq 'justfiles/just_testing.just'
         if ($shared) {
