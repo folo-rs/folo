@@ -68,6 +68,10 @@ pub(crate) fn response_retry(
 }
 
 /// Classifies a transport failure that has no response metadata.
+// Reqwest's timeout/connect/request/body causes require real I/O and belong to HTTP boundary
+// tests. This function-level exclusion also omits decode predicates, whose in-memory coverage
+// remains in the write-retry tests; keep the surrounding response/write decisions enabled.
+#[cfg_attr(test, mutants::skip)]
 pub(crate) fn transport_retry(error: &reqwest::Error, fallback: Duration) -> RetryDecision {
     if error.is_timeout()
         || error.is_connect()
@@ -111,6 +115,84 @@ mod tests {
     use reqwest::header::HeaderValue;
 
     use super::*;
+
+    #[test]
+    fn complete_timeout_and_server_responses_request_another_attempt() {
+        // Distinct from the rate-limit wait so a misclassified response cannot pass.
+        let fallback = Duration::from_secs(5);
+        for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_eq!(
+                response_retry(status, &HeaderMap::new(), &[], fallback, None, false),
+                RetryDecision::Wait(fallback)
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_requires_a_rate_limit_signal_before_retrying() {
+        let headers = HeaderMap::new();
+        let secondary = br#"{"message":"You have exceeded a secondary rate limit."}"#;
+        assert!(rate_limited(StatusCode::FORBIDDEN, &headers, secondary));
+        assert_eq!(
+            response_retry(
+                StatusCode::FORBIDDEN,
+                &headers,
+                secondary,
+                Duration::ZERO,
+                None,
+                false,
+            ),
+            RetryDecision::Wait(MAX_RETRY_AFTER)
+        );
+
+        for body in [
+            br#"{"message":"Resource not accessible"}"#.as_slice(),
+            br#"{"message":null}"#,
+            b"not JSON",
+        ] {
+            assert!(!rate_limited(StatusCode::FORBIDDEN, &headers, body));
+            assert_eq!(
+                response_retry(
+                    StatusCode::FORBIDDEN,
+                    &headers,
+                    body,
+                    Duration::ZERO,
+                    None,
+                    false
+                ),
+                RetryDecision::None
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert!(rate_limited(StatusCode::FORBIDDEN, &headers, &[]));
+        assert_eq!(
+            response_retry(
+                StatusCode::FORBIDDEN,
+                &headers,
+                &[],
+                Duration::ZERO,
+                None,
+                false
+            ),
+            RetryDecision::Wait(Duration::ZERO)
+        );
+
+        // Rate-limit hints do not turn other semantic failures into replayable responses.
+        assert!(!rate_limited(StatusCode::UNAUTHORIZED, &headers, secondary));
+        assert_eq!(
+            response_retry(
+                StatusCode::UNAUTHORIZED,
+                &headers,
+                secondary,
+                Duration::ZERO,
+                None,
+                false,
+            ),
+            RetryDecision::None
+        );
+    }
 
     #[test]
     fn permanent_status_precedes_body_transport_failure() {
