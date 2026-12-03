@@ -40,6 +40,7 @@ impl WorkerGroups {
         Self {
             inner: Arc::new(WorkerGroupsInner {
                 owner,
+                next_group_sequence: AtomicU64::new(0),
                 runtime,
                 groups: Mutex::new(Vec::new()),
             }),
@@ -67,16 +68,26 @@ impl WorkerGroups {
 
     fn add_inner(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
         let state = Arc::new(WorkerGroupState::new(description));
+        // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
+        let sequence = self
+            .inner
+            .next_group_sequence
+            .fetch_add(1, Ordering::Relaxed);
         let id = WorkerGroupId {
             owner: self.inner.owner,
+            sequence,
             state: NonNull::from(Arc::as_ref(&state)),
         };
         let group = WorkerGroup::new(
             Arc::clone(&self.inner.runtime),
             GroupRegistration { id, state },
         );
-        let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
-        groups.push(group.clone());
+        {
+            let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
+            groups.push(group.clone());
+        }
+        // Notify after releasing the groups lock so a reentrant hook may inspect or add groups.
+        self.inner.runtime.notify_group_added(id);
 
         group
     }
@@ -198,6 +209,9 @@ impl IntoIterator for WorkerGroups {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct WorkerGroupId {
     owner: u64,
+    // Monotonic per-registry sequence number backing opaque `Display` formatting without
+    // exposing raw heap addresses.
+    sequence: u64,
     /// Stable address used by the owning registry for lock-free, ref-count-free resolution.
     ///
     /// An index into the registry's `Vec<WorkerGroup>` would require locking the vector and
@@ -214,11 +228,18 @@ unsafe impl Send for WorkerGroupId {}
 // it, returning a shared reference to state it retains for the duration of that borrow.
 unsafe impl Sync for WorkerGroupId {}
 
+impl Display for WorkerGroupId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(f, "{}-{}", self.owner, self.sequence)
+    }
+}
+
 impl Debug for WorkerGroupId {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct(type_name::<Self>())
             .field("owner", &self.owner)
+            .field("sequence", &self.sequence)
             .finish_non_exhaustive()
     }
 }
@@ -241,6 +262,8 @@ impl GroupRegistration {
 /// group handles keep every resolved state allocation alive for as long as the registry exists.
 struct WorkerGroupsInner {
     owner: u64,
+    // Assigns monotonic per-registry sequence numbers to `WorkerGroupId` values for `Display`.
+    next_group_sequence: AtomicU64,
     runtime: Arc<PoolRuntime>,
     groups: Mutex<Vec<WorkerGroup>>,
 }

@@ -125,19 +125,22 @@ impl PoolInner {
         urgent: bool,
     ) {
         match self.enqueue_result(state, task, urgent) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(failure) => failure.resume(),
         }
     }
 
     /// Admits a task while retaining any claimed failure for an enclosing submission.
+    ///
+    /// Returns `Ok(true)` if the task was admitted into the queue, or `Ok(false)` if it was
+    /// rejected due to clean shutdown.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn enqueue_result(
         self: &Arc<Self>,
         state: &WorkerGroupState,
         task: ErasedTaskHandle,
         urgent: bool,
-    ) -> Result<(), SubmissionFailure> {
+    ) -> Result<bool, SubmissionFailure> {
         let queue = if urgent {
             &state.urgent_queue
         } else {
@@ -155,10 +158,13 @@ impl PoolInner {
                 return ControlFlow::Break(());
             }
 
-            queue.push_back(
-                task.take()
-                    .expect("the queue branch is the only consumer of this prepared task"),
-            );
+            let mut prepared = task
+                .take()
+                .expect("the queue branch is the only consumer of this prepared task");
+            // Mark admission under the queue lock without calling user code, so later drop
+            // distinguishes admitted-then-cancelled tasks from rejected admissions.
+            prepared.as_pin_mut().mark_admitted();
+            queue.push_back(prepared);
             // Keep the queue locked until the observation is published so a worker cannot
             // finish an admitted task before inspection can record the admission.
             state.record_task_admitted();
@@ -207,7 +213,7 @@ impl PoolInner {
             let cleanup = task.take().and_then(discard_task_after_failure);
             return Err(SubmissionFailure::new(failures, cleanup));
         }
-        Ok(())
+        Ok(matches!(admitted, ControlFlow::Continue(())))
     }
 
     /// Adapts controlled worker startup into the production admission path for race fixtures.

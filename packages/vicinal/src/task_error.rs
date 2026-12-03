@@ -155,7 +155,7 @@ enum TaskFailure<R> {
 }
 
 // Identify the outcome without inspecting recovery values or requiring R: Debug.
-// Recovery state remains opaque; see docs/implementation.md.
+// Recovery state remains opaque; see docs/implementation/task-storage.md.
 impl<R> fmt::Debug for TaskFailure<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
@@ -212,7 +212,7 @@ mod tests {
 
     /// Recovery data is released during conversion, not when the diagnostic is dropped.
     ///
-    /// Ref: docs/implementation.md, "Task storage".
+    /// Ref: docs/implementation/task-storage.md.
     #[test]
     fn diagnostic_conversion_releases_recovery_data() {
         for panicked in [false, true] {
@@ -244,7 +244,7 @@ mod tests {
 
     /// Preserves the source and backtrace objects, not just matching diagnostic text.
     ///
-    /// Ref: docs/implementation.md, "Task storage".
+    /// Ref: docs/implementation/task-storage.md.
     #[test]
     fn diagnostic_conversion_preserves_the_original_core() {
         let mut error = TaskError::cancelled(|| {});

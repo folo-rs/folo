@@ -1,0 +1,78 @@
+# Scheduling and lifecycle
+
+## Scheduling
+
+All regular/urgent and joined/fire-and-forget submissions that reach worker-group routing use
+the selected policy. A submission that detects clean shutdown before routing bypasses the
+policy; selection does not guarantee acceptance if shutdown starts before queue admission.
+The scheduler can queue a task before any worker has entered the group. A built-in policy
+may start threads on first submission, but submission does not wait for those threads to run,
+apply affinity or finish initialization. Each worker finishes its own setup before it executes
+a task; it does not wait for other workers to finish theirs.
+Regular and urgent work use separate priority classes. Workers prefer urgent work, but
+tasks within a class may execute in any order and urgent work does not preempt a task that
+is already running.
+
+Tasks with join handles return `Result<R, TaskError<R>>` asynchronously. Successful execution
+returns `Ok(value)`. `is_cancel()` identifies cancellation before the body was called;
+`is_panic()` identifies a panic during execution. Task panics do not automatically unwind
+the awaiting caller. Fire-and-forget tasks discard their output and report panics through tracing.
+
+`into_body()` recovers a cancelled task as `impl FnOnce() -> R + Send + 'static`, preserving its
+captures so callers can execute it directly or submit it elsewhere. `into_panic()` recovers
+the original panic payload for inspection or resumption. Both return `Result<_, Self>`,
+preserving the error when its outcome does not match the requested extraction.
+Dropping a join handle does not cancel execution.
+
+For error reporting without recovery, `into_diagnostic()` consumes the task error and releases
+the original body or panic payload. It returns an opaque `Error + Send + Sync + 'static` that
+retains the message, source chain, backtrace and enrichment. Recovery state itself remains
+`Send`-only; converting to a diagnostic does not require synchronization or message flattening.
+
+## Shutdown
+
+Dropping the pool stops accepting work and waits for participating workers to leave `Worker::run()`.
+It does not join policy-owned operating-system threads.
+Queued tasks may be cancelled. Callers that require completion await the corresponding
+join handles before dropping the pool. Cancellation completes joined handles even when
+schedulers remain alive. Joined task captures remain available until their handle, error or
+recovered body is dropped, or the recovered body executes. Fire-and-forget cancellation releases
+captures during shutdown.
+Task submissions through retained schedulers after clean shutdown are immediately cancelled
+without execution. A submission returns normally; a joined task submission yields a recoverable
+cancellation. Keep a pool owner until required work finishes and do not release the last
+owner from one of its worker callbacks. Capture a scheduler for follow-up submissions.
+
+## Infrastructure failures
+
+A panic in policy selection, worker setup, initialization or a worker update poisons the whole
+pool. The pool stops accepting work, cancels queued tasks and lets already executing tasks
+finish. Joined handles for cancelled tasks retain their bodies; they do not carry the failure
+that poisoned the pool. A panic in a task body is a task failure and does not poison the pool.
+
+Vicinal emits an error-level tracing event when the first infrastructure failure poisons the
+pool, even if nobody submits another task. With tracing enabled, the application can identify
+the pool and see the panic message when the payload carries one. Recording the event does not
+consume the original panic payload.
+
+After construction, only `Scheduler::spawn*` reports that payload to the caller. The first
+submission to claim the cause resumes the original panic; all other submissions to the poisoned
+pool panic with a generic poisoned-pool message. This applies across scheduler clones, task
+priorities and fire-and-forget calls. A policy panic inside a submission can be reported by
+that call. A worker panic after a submission returns cannot retroactively fail the call.
+Later failures during cleanup or tracing do not replace the cause.
+
+Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
+take or rethrow the cause. A panic encountered while cleaning up the pool follows the same
+reporting rule; `Pool::drop()` does not propagate it. A retained scheduler can therefore
+report the cause after pool shutdown.
+If nobody ever claims the cause, the error event is its report; destruction is not a second
+reporting channel.
+
+Construction is the exception: `PoolBuilder::build()` waits for workers reserved during
+binding to initialize or for their reservations to be cancelled. A binding or worker startup
+failure stops construction. The builder waits for participating workers to leave and returns
+`BuildError`, never a partial pool. If the operating system refuses to start an eager worker,
+the error identifies the group's locality and retains the original I/O error in its source chain.
+Initialization side effects are not reversible, and the pool cannot forcibly terminate a callback
+that does not return.

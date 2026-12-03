@@ -3,15 +3,18 @@
 use std::mem::MaybeUninit;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use events_once::PooledSender;
 use fast_time::Instant;
-use pin_project::pin_project;
+use pin_project::{pin_project, pinned_drop};
 use plurality::{Box as PoolBox, coerce};
 use tracing::error;
 
+use crate::hooks::{ErasedTaskObserver, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority};
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
-use crate::{TaskError, discard_panic, extract_panic_message};
+use crate::worker_policy::WorkerGroupId;
+use crate::{PoolRuntime, TaskError, discard_panic, extract_panic_message};
 
 /// Groups task execution and panic-disposal diagnostics under the task owner.
 pub(crate) const TASK_LOG_TARGET: &str = module_path!();
@@ -24,6 +27,12 @@ pub(crate) const TASK_LOG_TARGET: &str = module_path!();
 /// erased form to travel from the spawning thread to the worker thread.
 pub(crate) trait VicinalTask: Send + 'static {
     fn call(self: Pin<&mut Self>);
+
+    /// Records that this task has been pushed into a worker group's queue.
+    ///
+    /// Called under the queue lock without invoking user code. Observed tasks use this
+    /// transition to distinguish admitted-then-cancelled drops from rejected admissions.
+    fn mark_admitted(self: Pin<&mut Self>) {}
 }
 
 /// Owning handle to a type-erased task, as stored in a worker group's task queue.
@@ -84,7 +93,7 @@ where
     F: FnOnce() + Send + 'static,
 {
     // Omitting execution strands task-provided handshakes: cancellation retains their senders
-    // in recoverable bodies. Ref: docs/implementation.md, "Mutation-test termination".
+    // in recoverable bodies. Ref: docs/implementation/worker-lifecycle.md, "Mutation-test termination".
     #[cfg_attr(test, mutants::skip)]
     fn call(self: Pin<&mut Self>) {
         let this = self.project();
@@ -196,6 +205,216 @@ where
         },
         spawn_time,
     )
+}
+
+/// Adapts either a joined or fire-and-forget task body to [`ObservedTask`].
+trait ObservedBody: Send + 'static {
+    /// Post-hook completion payload (e.g., result channel delivery for joined tasks).
+    type Completion;
+
+    fn run(self) -> (TaskOutcome, Self::Completion);
+    fn finish(completion: Self::Completion);
+    fn cancel(self);
+}
+
+/// Joined task body whose result is delivered only after terminal task hooks finish.
+struct ObservedJoinedBody<F, R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    task: F,
+    sender: PooledSender<TaskResult<R>>,
+}
+
+impl<F, R> ObservedBody for ObservedJoinedBody<F, R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    type Completion = (PooledSender<TaskResult<R>>, TaskResult<R>);
+
+    fn run(self) -> (TaskOutcome, Self::Completion) {
+        let result = panic::catch_unwind(AssertUnwindSafe(self.task)).map_err(TaskError::panicked);
+        let outcome = if result.is_ok() {
+            TaskOutcome::Returned
+        } else {
+            TaskOutcome::Panicked
+        };
+        (outcome, (self.sender, result))
+    }
+
+    fn finish((sender, result): Self::Completion) {
+        sender.send(result);
+    }
+
+    fn cancel(self) {
+        cancel_joined_task(self.task, self.sender);
+    }
+}
+
+/// Fire-and-forget task body with panic logging and outcome reporting.
+struct ObservedFireAndForgetBody<F>
+where
+    F: FnOnce() + Send + 'static,
+{
+    task: F,
+}
+
+impl<F> ObservedBody for ObservedFireAndForgetBody<F>
+where
+    F: FnOnce() + Send + 'static,
+{
+    type Completion = ();
+
+    fn run(self) -> (TaskOutcome, Self::Completion) {
+        let outcome = match panic::catch_unwind(AssertUnwindSafe(self.task)) {
+            Ok(()) => TaskOutcome::Returned,
+            Err(payload) => {
+                let message = extract_panic_message(&payload);
+                error!(message, "fire-and-forget task panicked");
+                discard_panic(payload);
+                TaskOutcome::Panicked
+            }
+        };
+        (outcome, ())
+    }
+
+    fn finish((): Self::Completion) {}
+
+    fn cancel(self) {
+        drop(self.task);
+    }
+}
+
+/// Task wrapper used only when per-task lifecycle hooks are active.
+///
+/// Emits `Started`, `Finished`, and `Cancelled` transitions around execution or cancellation.
+/// Delivering joined results after terminal hooks gives awaiting callers a happens-before
+/// guarantee that terminal hooks have already completed when `JoinHandle::await` returns.
+#[pin_project(PinnedDrop)]
+struct ObservedTask<B: ObservedBody> {
+    body: Option<B>,
+    spawn_time: Instant,
+    runtime: Arc<PoolRuntime>,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+    kind: TaskKind,
+    // Optional per-task observer created by `observe_tasks` on the submitting thread.
+    observer: Option<Box<dyn ErasedTaskObserver>>,
+    // Set under the queue lock by `mark_admitted`; false if rejected before admission.
+    admitted: bool,
+}
+
+impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
+    #[cfg_attr(test, mutants::skip)]
+    fn call(self: Pin<&mut Self>) {
+        let this = self.project();
+
+        let Some(body) = this.body.take() else {
+            return;
+        };
+
+        let scheduling_delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
+        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(scheduling_delay));
+
+        // Bracketing order: flat `on_task(Started)` outer, per-task `observer.started()` inner.
+        this.runtime
+            .notify_task_started(*this.group_id, *this.priority, *this.kind);
+        if let Some(observer) = this.observer.as_deref_mut() {
+            this.runtime.run_observer_started(observer, *this.group_id);
+        }
+
+        let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let (outcome, completion) = body.run();
+        let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+        EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+
+        // LIFO teardown: per-task `observer.finished()` inner, flat `on_task(Finished)` outer.
+        if let Some(observer) = this.observer.take() {
+            this.runtime
+                .run_observer_finished(observer, TaskObserverEnd::from(outcome));
+        }
+        this.runtime
+            .notify_task_finished(*this.group_id, *this.priority, *this.kind, outcome);
+
+        B::finish(completion);
+    }
+
+    fn mark_admitted(self: Pin<&mut Self>) {
+        *self.project().admitted = true;
+    }
+}
+
+#[pinned_drop]
+impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if let Some(body) = this.body.take() {
+            if *this.admitted {
+                if let Some(observer) = this.observer.take() {
+                    this.runtime
+                        .run_observer_finished(observer, TaskObserverEnd::Cancelled);
+                }
+                this.runtime
+                    .notify_task_cancelled(*this.group_id, *this.priority, *this.kind);
+            } else if let Some(observer) = this.observer.take() {
+                this.runtime
+                    .run_observer_finished(observer, TaskObserverEnd::NotAdmitted);
+            }
+            body.cancel();
+        }
+    }
+}
+
+/// Wraps a joined task with per-task lifecycle observation.
+pub(crate) fn wrap_observed_task<R, F>(
+    task: F,
+    sender: PooledSender<TaskResult<R>>,
+    spawn_time: Instant,
+    runtime: Arc<PoolRuntime>,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+    observer: Option<Box<dyn ErasedTaskObserver>>,
+) -> impl VicinalTask
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    ObservedTask {
+        body: Some(ObservedJoinedBody { task, sender }),
+        spawn_time,
+        runtime,
+        group_id,
+        priority,
+        kind: TaskKind::Joined,
+        observer,
+        admitted: false,
+    }
+}
+
+/// Wraps a fire-and-forget task with per-task lifecycle observation.
+pub(crate) fn wrap_observed_task_and_forget<F>(
+    task: F,
+    spawn_time: Instant,
+    runtime: Arc<PoolRuntime>,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+    observer: Option<Box<dyn ErasedTaskObserver>>,
+) -> impl VicinalTask
+where
+    F: FnOnce() + Send + 'static,
+{
+    ObservedTask {
+        body: Some(ObservedFireAndForgetBody { task }),
+        spawn_time,
+        runtime,
+        group_id,
+        priority,
+        kind: TaskKind::FireAndForget,
+        observer,
+        admitted: false,
+    }
 }
 
 #[cfg(test)]

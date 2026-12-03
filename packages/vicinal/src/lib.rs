@@ -121,6 +121,19 @@
 //! Inspections are observational. They do not start or manage workers, admit work or change
 //! poisoning and failure ownership.
 //!
+//! # Observing lifecycle and tasks
+//!
+//! Configure observational callbacks on [`PoolBuilder`] using the types in [`hooks`]:
+//!
+//! - [`PoolBuilder::on_lifecycle`] observes worker-group registration, worker readiness and exit,
+//!   pool poisoning, and pool stop.
+//! - [`PoolBuilder::on_task`] observes flat per-task events filtered by [`hooks::TaskEvents`].
+//! - [`PoolBuilder::observe_tasks`] attaches a stateful [`hooks::TaskObserver`] to selected
+//!   tasks to propagate context or measure per-task queue and execution timing.
+//!
+//! Hooks are strictly observational: hook panics are caught, logged, and discarded without
+//! poisoning the pool. Pools without task hooks incur no per-task allocation or wrapping cost.
+//!
 //! # Choosing a processor set
 //!
 //! The pool favors low latency for one task on an idle pool and assumes that tasks are usually
@@ -155,6 +168,7 @@ mod build_error;
 mod built_in_worker_policy;
 mod constants;
 mod group_id;
+pub mod hooks;
 mod inspection;
 mod join_handle;
 mod metrics;

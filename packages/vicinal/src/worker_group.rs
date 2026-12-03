@@ -212,6 +212,7 @@ impl WorkerGroup {
         let exit = WorkerExitGuard {
             group: self,
             participating: false,
+            ready: false,
             #[cfg(test)]
             initialized: false,
         };
@@ -221,7 +222,7 @@ impl WorkerGroup {
     /// Runs one already-registered worker through initialization, work and cleanup.
     ///
     /// The runtime participation count remains held until failure containment and group
-    /// accounting finish. Ref: docs/implementation.md, "Affinity and failure coordination".
+    /// accounting finish. Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     fn run_worker(
         &self,
         mut reservation: BindingReservation,
@@ -256,6 +257,11 @@ impl WorkerGroup {
             if let Some(thread_init) = self.runtime.thread_init() {
                 (thread_init.0)();
             }
+
+            // Emit `WorkerReady` after initialization and before unblocking the builder's
+            // binding barrier so eager-build callers see `WorkerReady` before `build()` returns.
+            exit.ready = true;
+            self.runtime.notify_worker_ready(self.id);
 
             #[cfg(test)]
             let binding_pending = reservation.is_binding_pending();
@@ -353,7 +359,7 @@ impl WorkerGroup {
     /// Counts all participants the lazy readiness wait must account for after spawning.
     #[cfg(test)]
     fn participation_target(&self, count: NonZero<u32>) -> usize {
-        // Ref: docs/implementation.md, "Worker initialization".
+        // Ref: docs/implementation/worker-lifecycle.md, "Worker initialization".
         // Lazy startup reserves participation only; initializer completion remains a separate
         // eager/custom policy target.
         self.state
@@ -566,12 +572,20 @@ impl Debug for WorkerGroup {
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
     participating: bool,
+    // Tracks whether `WorkerReady` was emitted so `WorkerLeaving` pairs 1:1 with it.
+    ready: bool,
     #[cfg(test)]
     initialized: bool,
 }
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
+        if self.ready {
+            // Emit before `mark_worker_finished` / `end_worker` so shutdown barriers do not
+            // unblock until every ready worker has reported leaving.
+            self.group.runtime.notify_worker_leaving(self.group.id);
+        }
+
         #[cfg(test)]
         if self.initialized {
             self.group

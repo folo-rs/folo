@@ -20,7 +20,12 @@ use std::thread::Result as ThreadResult;
 use events_once::EventLake;
 use tracing::error;
 
+use crate::hooks::{
+    ErasedTaskObserver, PoolHooks, PoolHooksConfig, TaskEvents, TaskKind, TaskObserverEnd,
+    TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic,
+};
 use crate::pool_inner::POOL_LOG_TARGET;
+use crate::worker_groups::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
     extract_panic_message,
@@ -29,13 +34,14 @@ use crate::{
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
 /// It is shared by the pool, schedulers and every policy-created worker. Ref:
-/// docs/implementation.md, "Ownership and coordination" and "Affinity and failure coordination".
+/// docs/implementation/ownership-and-coordination.md and docs/implementation/worker-lifecycle.md.
 pub(crate) struct PoolRuntime {
     pool_id: u64,
     pool_name: Arc<str>,
     // Failed construction must release the callback on the builder, even while
     // a departed policy thread still owns a runtime handle.
     thread_init: Mutex<Option<Arc<ThreadInit>>>,
+    hooks: PoolHooks,
     shutdown: AtomicBool,
     poisoned: AtomicBool,
     groups: Mutex<Vec<RegisteredGroup>>,
@@ -56,11 +62,13 @@ impl PoolRuntime {
         pool_id: u64,
         pool_name: String,
         thread_init: Option<ThreadInit>,
+        hooks: PoolHooksConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool_id,
             pool_name: Arc::from(pool_name),
             thread_init: Mutex::new(thread_init.map(Arc::new)),
+            hooks: PoolHooks::new(hooks),
             shutdown: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             groups: Mutex::new(Vec::new()),
@@ -97,6 +105,106 @@ impl PoolRuntime {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(callback))) {
             self.fail(PanicFailures::new(payload));
         }
+    }
+
+    pub(crate) fn notify_group_added(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_group_added(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_worker_ready(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_ready(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_worker_leaving(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_leaving(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_pool_poisoned(&self) {
+        self.hooks.notify_pool_poisoned(&self.pool_name);
+    }
+
+    pub(crate) fn notify_pool_stopped(&self) {
+        self.hooks.notify_pool_stopped(&self.pool_name);
+    }
+
+    pub(crate) fn release_hooks(&self) {
+        self.hooks.release(&self.pool_name);
+    }
+
+    #[inline]
+    pub(crate) fn task_event_mask(&self) -> TaskEvents {
+        self.hooks.task_event_mask()
+    }
+
+    pub(crate) fn notify_task_admitted(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        self.hooks
+            .notify_task_admitted(&self.pool_name, group_id, priority, kind);
+    }
+
+    pub(crate) fn notify_task_started(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        self.hooks
+            .notify_task_started(&self.pool_name, group_id, priority, kind);
+    }
+
+    pub(crate) fn notify_task_finished(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+        outcome: TaskOutcome,
+    ) {
+        self.hooks
+            .notify_task_finished(&self.pool_name, group_id, priority, kind, outcome);
+    }
+
+    pub(crate) fn notify_task_cancelled(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        self.hooks
+            .notify_task_cancelled(&self.pool_name, group_id, priority, kind);
+    }
+
+    pub(crate) fn create_task_observer(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) -> Option<Box<dyn ErasedTaskObserver>> {
+        self.hooks
+            .create_task_observer(&self.pool_name, group_id, priority, kind)
+    }
+
+    pub(crate) fn run_observer_started(
+        &self,
+        observer: &mut dyn ErasedTaskObserver,
+        group_id: WorkerGroupId,
+    ) {
+        contain_hook_panic(&self.pool_name, "TaskObserver::started", || {
+            observer.started(WorkerEvent::new(&self.pool_name, group_id));
+        });
+    }
+
+    pub(crate) fn run_observer_finished(
+        &self,
+        observer: Box<dyn ErasedTaskObserver>,
+        outcome: TaskObserverEnd,
+    ) {
+        contain_hook_panic(&self.pool_name, "TaskObserver::finished", || {
+            observer.finished(outcome);
+        });
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
@@ -260,7 +368,7 @@ impl PoolRuntime {
 
     /// Retains the original worker failure and reports later failures as secondary.
     ///
-    /// Ref: docs/implementation.md, "Affinity and failure coordination".
+    /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
         let (message, secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
@@ -359,6 +467,9 @@ impl PoolRuntime {
                 PanicFailures::accumulate(&mut failures, cleanup);
             }
         });
+        // Emit `PoolPoisoned` after terminal state is published and queues are drained,
+        // outside all locks. Hook panics are contained internally and never poison recursively.
+        self.notify_pool_poisoned();
         failures
     }
 
@@ -507,7 +618,7 @@ mod tests {
 
     #[test]
     fn ending_worker_binding_rejects_later_reservations() {
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
 
         runtime.begin_worker_binding();
         assert!(runtime.reserve_binding_worker());
@@ -522,7 +633,7 @@ mod tests {
         /// Identifies the original infrastructure payload before diagnostics run.
         struct OriginalFailure;
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         let state_was_ready = Arc::new(AtomicBool::new(false));
         let subscriber = InspectingSubscriber {
             runtime: Arc::clone(&runtime),
@@ -552,7 +663,7 @@ mod tests {
             }
         }
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         runtime.fail(PanicFailures::new(Box::new("primary")));
         let drops = Arc::new(AtomicUsize::new(0));
 

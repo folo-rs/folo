@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
+use crate::hooks::{
+    ErasedTaskObserver, LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskObserver,
+    TaskSubmission,
+};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
 use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
@@ -171,6 +175,7 @@ pub struct PoolBuilder {
     policy: Option<AssertUnwindSafe<Box<dyn WorkerPolicyBinding>>>,
     hardware: Option<SystemHardware>,
     thread_init: Option<ThreadInit>,
+    hooks: PoolHooksConfig,
     eager: Option<ProcessorSet>,
 }
 
@@ -181,6 +186,7 @@ impl PoolBuilder {
             policy: None,
             hardware: None,
             thread_init: None,
+            hooks: PoolHooksConfig::default(),
             eager: None,
         }
     }
@@ -298,6 +304,82 @@ impl PoolBuilder {
         self
     }
 
+    /// Sets a callback to observe pool and worker lifecycle transitions.
+    ///
+    /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
+    /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
+    ///
+    /// Hooks are purely observational: any panic raised by the callback is caught, logged via
+    /// [`tracing`], and discarded without poisoning the pool. The callback is released after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
+    ///
+    /// By default, no lifecycle hook is configured. Repeated calls replace the callback.
+    #[must_use]
+    pub fn on_lifecycle(
+        mut self,
+        callback: impl Fn(LifecycleEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.hooks.lifecycle = Some(AssertUnwindSafe(Box::new(callback)));
+        self
+    }
+
+    /// Sets a callback to observe per-task lifecycle transitions matching `events`.
+    ///
+    /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
+    /// task event callbacks and clears any previously configured task hook.
+    ///
+    /// Hooks are purely observational: any panic raised by the callback is caught, logged via
+    /// [`tracing`], and discarded without poisoning the pool or altering task outcomes. The
+    /// callback is released after [`LifecycleEvent::PoolStopped`] is delivered, or when
+    /// [`Self::build`] fails.
+    ///
+    /// By default, no task hook is configured. Repeated calls replace the callback and mask.
+    #[must_use]
+    pub fn on_task(
+        mut self,
+        events: TaskEvents,
+        callback: impl Fn(TaskEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        if events.is_empty() {
+            self.hooks.task_events = TaskEvents::NONE;
+            self.hooks.task = None;
+        } else {
+            self.hooks.task_events = events;
+            self.hooks.task = Some(AssertUnwindSafe(Box::new(callback)));
+        }
+        self
+    }
+
+    /// Registers a per-task observer factory invoked on the submitting thread for each task.
+    ///
+    /// When the factory returns `Some(observer)`, Vicinal moves that observer with the task to
+    /// the executing worker, calls [`TaskObserver::started`] before running the task closure,
+    /// and calls [`TaskObserver::finished`] once with the task's terminal disposition (including
+    /// [`TaskObserverEnd::NotAdmitted`](crate::hooks::TaskObserverEnd::NotAdmitted) and
+    /// [`TaskObserverEnd::Cancelled`](crate::hooks::TaskObserverEnd::Cancelled)). Returning
+    /// `None` opts the task out of observation with no per-task wrapper overhead when no
+    /// execution-side [`Self::on_task`] events are active.
+    ///
+    /// Hooks are purely observational: any panic raised by the factory, by [`TaskObserver`]
+    /// methods, or by dropping an observer is caught, logged via [`tracing`], and discarded
+    /// without poisoning the pool or altering task outcomes. The factory is released after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
+    ///
+    /// By default, no observer factory is configured. Repeated calls replace the factory.
+    #[must_use]
+    pub fn observe_tasks<O: TaskObserver>(
+        mut self,
+        factory: impl Fn(TaskSubmission<'_>) -> Option<O> + Send + Sync + 'static,
+    ) -> Self {
+        self.hooks.observer_factory = Some(AssertUnwindSafe(Box::new(move |submission| {
+            factory(submission).map(|observer| {
+                let erased: Box<dyn ErasedTaskObserver> = Box::new(observer);
+                erased
+            })
+        })));
+        self
+    }
+
     /// Sets the hardware instance used for topology and locality.
     ///
     /// Defaults to
@@ -331,6 +413,7 @@ impl PoolBuilder {
             policy,
             hardware,
             thread_init,
+            hooks,
             eager,
         } = self;
         // Deferring the default box avoids allocating it for custom or abandoned builders.
@@ -347,7 +430,7 @@ impl PoolBuilder {
 
         // Policy binding can start participating workers before the outer Pool exists.
         // PoolInner::new therefore owns binding failure cleanup through the runtime barrier.
-        // Ref: docs/implementation.md, "Eager construction".
+        // Ref: docs/implementation/worker-lifecycle.md, "Eager construction".
         Ok(Pool {
             inner: Arc::new(PoolInner::new(
                 pool_id,
@@ -355,6 +438,7 @@ impl PoolBuilder {
                 &hardware,
                 policy,
                 thread_init,
+                hooks,
                 eager.as_ref(),
             )?),
         })
@@ -369,6 +453,10 @@ impl fmt::Debug for PoolBuilder {
             .field("hardware", &self.hardware)
             .field("has_policy", &self.policy.is_some())
             .field("has_thread_init", &self.thread_init.is_some())
+            .field("has_lifecycle_hook", &self.hooks.lifecycle.is_some())
+            .field("task_events", &self.hooks.task_events)
+            .field("has_task_hook", &self.hooks.task.is_some())
+            .field("has_task_observer", &self.hooks.observer_factory.is_some())
             .field("eager", &self.eager)
             .finish_non_exhaustive()
     }
@@ -382,7 +470,7 @@ fn contain_build_setup<T>(setup: impl FnOnce() -> T) -> Result<T, BuildError> {
 /// Shared configuration invoked only on workers, behind their pool-poisoning unwind boundary.
 ///
 /// The callback is never exposed through a builder or scheduler's unwind boundary, so its
-/// captures need not be unwind-safe. See docs/implementation.md, "Worker initialization".
+/// captures need not be unwind-safe. See docs/implementation/worker-lifecycle.md, "Worker initialization".
 pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 
 #[cfg(test)]

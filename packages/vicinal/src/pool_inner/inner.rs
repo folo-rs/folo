@@ -15,6 +15,7 @@ use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
 
+use crate::hooks::PoolHooksConfig;
 #[cfg(test)]
 use crate::worker_policy::WorkerGroup;
 use crate::worker_policy::{
@@ -48,6 +49,7 @@ impl PoolInner {
         hardware: &SystemHardware,
         policy: Box<dyn WorkerPolicyBinding>,
         thread_init: Option<ThreadInit>,
+        hooks: PoolHooksConfig,
         eager: Option<&ProcessorSet>,
     ) -> Result<Self, BuildError> {
         if let Some(processors) = eager
@@ -56,11 +58,12 @@ impl PoolInner {
             // Configuration destructors may panic. Dispose of their captured state before
             // allocating the fallible return value so that this incidental panic cannot
             // bypass normal destruction of the eager-hardware error during unwind.
+            drop(hooks);
             drop(thread_init);
             drop(policy);
             return Err(error.into());
         }
-        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init);
+        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init, hooks);
         let groups = WorkerGroups::new(Arc::clone(&runtime));
         runtime.begin_worker_binding();
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -172,6 +175,8 @@ impl PoolInner {
                 self.runtime.fail(PanicFailures::new(payload));
             }
         });
+        self.runtime.notify_pool_stopped();
+        self.runtime.release_hooks();
         self.runtime.release_thread_init();
     }
 }
@@ -183,6 +188,7 @@ impl Drop for PoolInner {
         {
             self.runtime.fail(PanicFailures::new(payload));
         }
+        self.runtime.release_hooks();
         self.runtime.release_thread_init();
     }
 }
@@ -198,11 +204,12 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.stop_workers();
     runtime.wait_for_binding_workers();
     runtime.wait_for_workers();
+    runtime.release_hooks();
 }
 
 /// Releases builder-owned initialization state before converting the selected primary failure.
 ///
-/// Ref: docs/implementation.md, "Affinity and failure coordination".
+/// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // Returning no error after a retained failure makes failed construction continue into waiters
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]

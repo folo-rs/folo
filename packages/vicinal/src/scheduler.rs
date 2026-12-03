@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use tracing::trace;
 
+use crate::hooks::{TaskEvents, TaskKind, TaskPriority};
 use crate::metrics::CLOCK;
 use crate::pool_inner::{POOL_LOG_TARGET, SubmissionFailure};
 use crate::{
     ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, VicinalTask, WorkerGroupState,
-    cancel_joined_task, init_task, wrap_task, wrap_task_and_forget,
+    cancel_joined_task, init_task, wrap_observed_task, wrap_observed_task_and_forget, wrap_task,
+    wrap_task_and_forget,
 };
 
 /// A handle for spawning tasks on a [`Pool`][crate::Pool].
@@ -206,28 +208,74 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
 
-        let wrapped = wrap_task(
-            task.take()
-                .expect("submission keeps the task in this Option until first wrapping"),
-            sender,
-            spawn_time,
-        );
+        let task_events = self.inner.runtime.task_event_mask();
+        let priority = TaskPriority::from_urgent(urgent);
+        let observer = self
+            .inner
+            .runtime
+            .create_task_observer(group, priority, TaskKind::Joined);
+        let needs_wrapper = observer.is_some()
+            || task_events.contains(TaskEvents::STARTED)
+            || task_events.contains(TaskEvents::FINISHED)
+            || task_events.contains(TaskEvents::CANCELLED);
 
-        // Retain both endpoints outside preparation's unwind: cancellation can move captures
-        // into the receiver, whose destruction must also happen behind the cleanup boundary.
-        self.inner
-            .submit_nested((Some(wrapped), receiver), |submission| {
-                let (wrapped, _) = submission.as_mut().expect(
-                    "nested submit moves the wrapped task only after this borrow is released",
-                );
-                let task = allocate_task(state, wrapped);
-                self.inner.enqueue_result(state, task, urgent)?;
+        let (handle, admitted) = if needs_wrapper {
+            let wrapped = wrap_observed_task(
+                task.take()
+                    .expect("submission keeps the task in this Option until first wrapping"),
+                sender,
+                spawn_time,
+                Arc::clone(&self.inner.runtime),
+                group,
+                priority,
+                observer,
+            );
 
-                let (_, receiver) = submission.take().expect(
-                    "successful admission is the sole branch that consumes the result receiver",
-                );
-                Ok(JoinHandle::new(receiver))
-            })
+            self.inner
+                .submit_nested((Some(wrapped), receiver), |submission| {
+                    let (wrapped, _) = submission.as_mut().expect(
+                        "nested submit moves the wrapped task only after this borrow is released",
+                    );
+                    let task = allocate_task(state, wrapped);
+                    let admitted = self.inner.enqueue_result(state, task, urgent)?;
+
+                    let (_, receiver) = submission.take().expect(
+                        "successful admission is the sole branch that consumes the result receiver",
+                    );
+                    Ok((JoinHandle::new(receiver), admitted))
+                })?
+        } else {
+            let wrapped = wrap_task(
+                task.take()
+                    .expect("submission keeps the task in this Option until first wrapping"),
+                sender,
+                spawn_time,
+            );
+
+            // Retain both endpoints outside preparation's unwind: cancellation can move captures
+            // into the receiver, whose destruction must also happen behind the cleanup boundary.
+            self.inner
+                .submit_nested((Some(wrapped), receiver), |submission| {
+                    let (wrapped, _) = submission.as_mut().expect(
+                        "nested submit moves the wrapped task only after this borrow is released",
+                    );
+                    let task = allocate_task(state, wrapped);
+                    let admitted = self.inner.enqueue_result(state, task, urgent)?;
+
+                    let (_, receiver) = submission.take().expect(
+                        "successful admission is the sole branch that consumes the result receiver",
+                    );
+                    Ok((JoinHandle::new(receiver), admitted))
+                })?
+        };
+
+        if admitted && task_events.contains(TaskEvents::ADMITTED) {
+            self.inner
+                .runtime
+                .notify_task_admitted(group, priority, TaskKind::Joined);
+        }
+
+        Ok(handle)
     }
 
     /// Prepares a task without a result channel, retaining captures across allocation failure.
@@ -259,16 +307,54 @@ impl Scheduler {
         let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
 
-        let wrapped = wrap_task_and_forget(
-            task.take()
-                .expect("fire-and-forget wrapping is the first operation that consumes this task"),
-            spawn_time,
-        );
+        let task_events = self.inner.runtime.task_event_mask();
+        let priority = TaskPriority::from_urgent(urgent);
+        let observer =
+            self.inner
+                .runtime
+                .create_task_observer(group, priority, TaskKind::FireAndForget);
+        let needs_wrapper = observer.is_some()
+            || task_events.contains(TaskEvents::STARTED)
+            || task_events.contains(TaskEvents::FINISHED)
+            || task_events.contains(TaskEvents::CANCELLED);
 
-        self.inner.submit_nested(wrapped, |wrapped| {
-            let task = allocate_task(state, wrapped);
-            self.inner.enqueue_result(state, task, urgent)
-        })
+        let admitted = if needs_wrapper {
+            let wrapped = wrap_observed_task_and_forget(
+                task.take().expect(
+                    "fire-and-forget wrapping is the first operation that consumes this task",
+                ),
+                spawn_time,
+                Arc::clone(&self.inner.runtime),
+                group,
+                priority,
+                observer,
+            );
+
+            self.inner.submit_nested(wrapped, |wrapped| {
+                let task = allocate_task(state, wrapped);
+                self.inner.enqueue_result(state, task, urgent)
+            })?
+        } else {
+            let wrapped = wrap_task_and_forget(
+                task.take().expect(
+                    "fire-and-forget wrapping is the first operation that consumes this task",
+                ),
+                spawn_time,
+            );
+
+            self.inner.submit_nested(wrapped, |wrapped| {
+                let task = allocate_task(state, wrapped);
+                self.inner.enqueue_result(state, task, urgent)
+            })?
+        };
+
+        if admitted && task_events.contains(TaskEvents::ADMITTED) {
+            self.inner
+                .runtime
+                .notify_task_admitted(group, priority, TaskKind::FireAndForget);
+        }
+
+        Ok(())
     }
 }
 

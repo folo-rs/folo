@@ -1,0 +1,19 @@
+//! Lifecycle hooks for observing pool, worker, and task transitions.
+//!
+//! Configure hooks on [`PoolBuilder`](crate::PoolBuilder) before building a pool.
+//! Hooks are purely observational: any panic raised by a hook callback is caught,
+//! logged via [`tracing`], and discarded without poisoning the pool or altering
+//! task outcomes.
+
+mod lifecycle;
+mod observer;
+mod registry;
+mod task;
+
+pub(crate) use lifecycle::LifecycleHook;
+pub use lifecycle::{GroupEvent, LifecycleEvent, PoolEvent, WorkerEvent};
+pub(crate) use observer::{ErasedTaskObserver, TaskObserverFactory};
+pub use observer::{TaskObserver, TaskObserverEnd, TaskSubmission};
+pub(crate) use registry::{PoolHooks, PoolHooksConfig, contain_hook_panic};
+pub(crate) use task::TaskHook;
+pub use task::{TaskEvent, TaskEvents, TaskInfo, TaskKind, TaskOutcome, TaskPriority};

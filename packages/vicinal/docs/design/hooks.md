@@ -1,0 +1,74 @@
+# Lifecycle hooks
+
+`vicinal::hooks` lets pool owners observe pool, worker, and per-task lifecycle transitions
+through callbacks configured on `PoolBuilder`. Hooks are registered once at build time and
+cannot be added or removed after `PoolBuilder::build()` succeeds. Repeated calls to a setter
+replace the previously configured callback (last setter wins).
+
+## Design tenets
+
+* **Strictly observational.** Hook callbacks never alter admission, routing, execution, or
+  task outcomes. Any panic raised by a hook callback, observer method, or observer destructor
+  is caught, logged via `tracing`, and discarded without poisoning the pool.
+* **Zero overhead when unused.** Pools without task hooks pay no per-task allocation, wrapper,
+  or synchronization cost beyond a single relaxed atomic check on submission.
+* **No locks held during user callbacks.** Hooks never run while holding a queue, registry,
+  or failure-coordination lock, so callbacks may safely inspect the pool or submit follow-up
+  work.
+* **Bounded callback lifetime.** Configured hook closures are dropped once `PoolStopped` has
+  been delivered (or when `PoolBuilder::build()` fails), so captured resources do not outlive
+  the pool while retained `Scheduler` clones exist.
+
+## Pool and worker lifecycle (`on_lifecycle`)
+
+`PoolBuilder::on_lifecycle` registers a callback receiving `LifecycleEvent`:
+
+* `GroupAdded(GroupEvent)` — emitted after a worker group is registered in the pool.
+* `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
+  `PoolBuilder::thread_init` succeed and before the worker executes tasks. For binding-reserved
+  workers, `WorkerReady` completes before `PoolBuilder::build()` returns.
+* `WorkerLeaving(WorkerEvent)` — emitted on the worker thread when exiting after having
+  reached `WorkerReady`, before the pool's shutdown wait unblocks. Workers that fail during
+  initialization before `WorkerReady` do not emit `WorkerLeaving`.
+* `PoolPoisoned(PoolEvent)` — emitted at most once when the pool transitions from healthy to
+  poisoned after an infrastructure failure.
+* `PoolStopped(PoolEvent)` — emitted at most once during `Pool::drop` after all participating
+  workers have exited. Not emitted when `PoolBuilder::build()` fails.
+
+`PoolBuilder::thread_init` remains separate from `on_lifecycle`: `thread_init` is a worker
+setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.
+
+## Flat per-task events (`on_task`)
+
+`PoolBuilder::on_task(events, callback)` registers a callback filtered by a `TaskEvents`
+bitmask (`ADMITTED`, `STARTED`, `FINISHED`, `CANCELLED`, `TERMINAL`, `ALL`, `NONE`). Events
+excluded from the mask are never emitted. Passing `TaskEvents::NONE` clears any previously
+configured task hook.
+
+* `TaskEvent::Admitted { task }` — emitted on the submitting thread after queue admission.
+  Ordering relative to `Started` on the worker thread is not serialized.
+* `TaskEvent::Started { task, worker }` — emitted on the worker thread before the task closure
+  executes.
+* `TaskEvent::Finished { task, worker, outcome }` — emitted on the worker thread after the
+  task closure finishes (`TaskOutcome::Returned` or `TaskOutcome::Panicked`) and before a
+  `JoinHandle` receives its result.
+* `TaskEvent::Cancelled { task }` — emitted when an admitted task is cancelled before starting
+  (for example, drained during shutdown or poisoning) and before a `JoinHandle` receives its
+  cancellation error.
+
+## Stateful per-task observers (`observe_tasks`)
+
+`PoolBuilder::observe_tasks` registers a factory invoked on the submitting thread with
+`TaskSubmission` metadata. Returning `None` opts the task out of observation with no per-task
+observer overhead. Returning `Some(observer)` attaches a `TaskObserver` (`Send + 'static`) to
+that individual task:
+
+* `TaskObserver::started(&mut self, worker: WorkerEvent<'_>)` runs on the worker thread
+  immediately before the task closure executes.
+* `TaskObserver::finished(self, outcome: TaskObserverEnd)` is guaranteed to run exactly once
+  for every created observer with `Returned`, `Panicked`, `Cancelled`, or `NotAdmitted`
+  (when the task was rejected after factory creation, such as during a concurrent shutdown).
+
+When both `on_task` and `observe_tasks` are configured, execution is bracketed in LIFO order:
+`on_task(Started)` runs before `observer.started()`, and `observer.finished()` runs before
+`on_task(Finished)` (and before `on_task(Cancelled)` on cancellation).
