@@ -197,18 +197,20 @@ impl GlobalEventRegistry {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
 
-        for (name, observation_bag) in removed.pull.into_iter().chain(removed.push) {
-            if Arc::strong_count(&observation_bag) > 1 {
-                // Another handle (for example a thread-local pusher whose destructor has not yet
-                // run) still holds this bag. Keep it separate and report-visible so a later
-                // `copy_from` cannot overwrite merged archive totals or write into a detached bag.
-                state.retained_writable_bags.push((name, observation_bag));
-            } else {
+        for (name, mut observation_bag) in removed.pull.into_iter().chain(removed.push) {
+            // `Arc::get_mut` uses Acquire ordering to synchronize with the Release decrement of
+            // any dropped external handle, ensuring all final writes are visible to `merge_from`.
+            if Arc::get_mut(&mut observation_bag).is_some() {
                 Self::archive_observation_bag(
                     &mut state.archived_observation_bags,
                     name,
                     observation_bag,
                 );
+            } else {
+                // Another handle (for example a thread-local pusher whose destructor has not yet
+                // run) still holds this bag. Keep it separate and report-visible so a later
+                // `copy_from` cannot overwrite merged archive totals or write into a detached bag.
+                state.retained_writable_bags.push((name, observation_bag));
             }
         }
     }
@@ -241,7 +243,25 @@ impl GlobalEventRegistry {
     /// This takes read locks, so the callback must not attempt to perform any operations
     /// that may want to register new events, under threat of deadlock.
     pub(crate) fn inspect(&self, mut f: impl FnMut(&EventName, &ObservationBagSync)) {
-        let state = self.state.read().expect(ERR_POISONED_REGISTRY_LOCK);
+        let state = {
+            let state = self.state.read().expect(ERR_POISONED_REGISTRY_LOCK);
+
+            // Fast relaxed check: only upgrade to a write lock if a previously retained writable
+            // bag has dropped its last external handle and is ready to compact into the archive.
+            if state
+                .retained_writable_bags
+                .iter()
+                .any(|(_, bag)| Arc::strong_count(bag) == 1)
+            {
+                drop(state);
+                let mut state = self.state.write().expect(ERR_POISONED_REGISTRY_LOCK);
+                Self::compact_retained_writable_bags(&mut state);
+                drop(state);
+                self.state.read().expect(ERR_POISONED_REGISTRY_LOCK)
+            } else {
+                state
+            }
+        };
 
         for thread_bags in state.thread_observation_bags.values() {
             let thread_bags = thread_bags.read().expect(ERR_POISONED_REGISTRY_LOCK);
@@ -268,10 +288,12 @@ impl GlobalEventRegistry {
     fn compact_retained_writable_bags(state: &mut GlobalObservationBagsState) {
         let mut index = 0;
         while index < state.retained_writable_bags.len() {
+            // `Arc::get_mut` performs an acquiring uniqueness check so any final relaxed writes
+            // performed before the external handle's Release drop are visible to `merge_from`.
             let can_archive = state
                 .retained_writable_bags
-                .get(index)
-                .is_some_and(|(_, bag)| Arc::strong_count(bag) == 1);
+                .get_mut(index)
+                .is_some_and(|(_, bag)| Arc::get_mut(bag).is_some());
 
             if can_archive {
                 let (name, bag) = state.retained_writable_bags.swap_remove(index);
@@ -593,9 +615,17 @@ mod tests {
         assert_eq!(total_count, 3);
         assert_eq!(total_sum, 45);
 
-        // Dropping the last external handle allows subsequent teardown to compact the bag.
+        // Dropping the last external handle allows the next inspection to compact the bag
+        // without waiting for another thread to exit.
         drop(first_global);
-        global_registry.unregister_thread(thread::current().id());
+
+        let mut compacted_count = 0;
+        global_registry.inspect(|name, observations| {
+            if name == EVENT_NAME {
+                compacted_count += observations.snapshot().count;
+            }
+        });
+        assert_eq!(compacted_count, 3);
 
         let state = global_registry.state.read().unwrap();
         assert!(state.retained_writable_bags.is_empty());
