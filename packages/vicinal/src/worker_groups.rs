@@ -1,6 +1,7 @@
 //! Dynamic registry and copyable routing identities for worker groups.
 
 use std::any::type_name;
+use std::cell::RefCell;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,49 @@ use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 // The starting value is arbitrary: identities need uniqueness only, and a registry
 // receives its owner at construction rather than using a numeric initialization sentinel.
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Deferred `LifecycleEvent::GroupAdded` notification collected while a policy's
+/// `select_group` call is in progress on the current thread.
+struct DeferredGroupAdded {
+    runtime: Arc<PoolRuntime>,
+    state: Arc<WorkerGroupState>,
+    id: WorkerGroupId,
+}
+
+thread_local! {
+    // Stack of deferred `GroupAdded` batches, one frame per active `PoolInner::select_group`
+    // invocation on this thread. Deferring until `select_group` returns allows both built-in
+    // and custom lazy policies to call `WorkerGroups::add` inside a `OnceLock` or mutex
+    // without deadlocking if the `GroupAdded` hook reentrantly submits to the pool.
+    static DEFERRED_GROUP_ADDED: RefCell<Vec<Vec<DeferredGroupAdded>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Scoped guard that defers `LifecycleEvent::GroupAdded` callbacks emitted on the current
+/// thread until `BoundPolicy::select_group` returns and its route publication is complete.
+pub(crate) struct DeferredGroupAddedGuard;
+
+impl DeferredGroupAddedGuard {
+    /// Pushes a new deferral frame onto the current thread's stack.
+    pub(crate) fn enter() -> Self {
+        DEFERRED_GROUP_ADDED.with_borrow_mut(|stack| stack.push(Vec::new()));
+        Self
+    }
+}
+
+impl Drop for DeferredGroupAddedGuard {
+    fn drop(&mut self) {
+        // Pop the frame BEFORE invoking any callbacks so reentrant `select_group` calls from
+        // inside a `GroupAdded` hook get their own independent deferral frame.
+        let pending = DEFERRED_GROUP_ADDED
+            .with_borrow_mut(Vec::pop)
+            .unwrap_or_default();
+        for entry in pending {
+            entry
+                .state
+                .ensure_group_added_notified(&entry.runtime, entry.id);
+        }
+    }
+}
 
 /// A registry of the worker groups in one pool.
 ///
@@ -63,20 +107,6 @@ impl WorkerGroups {
     #[must_use]
     #[inline]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
-        let group = self.add_without_notify(description);
-        // Notify after releasing the groups lock so a reentrant hook may inspect or add groups.
-        self.notify_group_added(group.id());
-        group
-    }
-
-    /// Registers a worker group without immediately emitting `LifecycleEvent::GroupAdded`.
-    ///
-    /// Used by lazy built-in policies that publish a route before synchronously invoking
-    /// `GroupAdded`, preventing reentrant submissions from deadlocking route initialization.
-    pub(crate) fn add_without_notify(
-        &self,
-        description: impl Display + Send + Sync + 'static,
-    ) -> WorkerGroup {
         let state = Arc::new(WorkerGroupState::new(description));
         // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
         let sequence = self
@@ -90,20 +120,36 @@ impl WorkerGroups {
         };
         let group = WorkerGroup::new(
             Arc::clone(&self.inner.runtime),
-            GroupRegistration { id, state },
+            GroupRegistration {
+                id,
+                state: Arc::clone(&state),
+            },
         );
         {
             let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
             groups.push(group.clone());
         }
 
-        group
-    }
+        // If `add` was called inside `BoundPolicy::select_group`, defer `GroupAdded` until
+        // `select_group` returns so the policy's route publication completes first. Otherwise,
+        // notify immediately after releasing the groups lock.
+        let deferred = DEFERRED_GROUP_ADDED.with_borrow_mut(|stack| {
+            if let Some(frame) = stack.last_mut() {
+                frame.push(DeferredGroupAdded {
+                    runtime: Arc::clone(&self.inner.runtime),
+                    state: Arc::clone(&state),
+                    id,
+                });
+                true
+            } else {
+                false
+            }
+        });
+        if !deferred {
+            state.ensure_group_added_notified(&self.inner.runtime, id);
+        }
 
-    /// Emits `LifecycleEvent::GroupAdded` for a group previously registered with
-    /// [`Self::add_without_notify`].
-    pub(crate) fn notify_group_added(&self, id: WorkerGroupId) {
-        self.inner.runtime.notify_group_added(id);
+        group
     }
 
     /// Returns the number of worker groups in this registry.

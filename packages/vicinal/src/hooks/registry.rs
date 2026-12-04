@@ -28,6 +28,71 @@ pub(crate) struct PoolHooksConfig {
     pub(crate) observer_factory: Option<TaskObserverFactory>,
 }
 
+/// Retained task hook handle whose destructor contains panics on every exit path.
+///
+/// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
+/// this handle, dropping the last `Arc<TaskHook>` on rejection or early error return cannot
+/// escape containment and poison the pool.
+pub(crate) struct RetainedTaskHook<'a> {
+    hook: Option<Arc<TaskHook>>,
+    pool_name: &'a str,
+}
+
+impl RetainedTaskHook<'_> {
+    /// Emits `TaskEvent::Admitted` using this retained handle and drops it behind containment.
+    pub(crate) fn notify_admitted(
+        mut self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if let Some(hook) = self.hook.take() {
+            invoke_task_hook(hook, self.pool_name, || TaskEvent::Admitted {
+                task: TaskInfo::new(self.pool_name, group_id, priority, kind),
+            });
+        }
+    }
+}
+
+impl Drop for RetainedTaskHook<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
+        }
+    }
+}
+
+/// Retained lifecycle hook handle whose destructor contains panics on every exit path.
+///
+/// Allows `PoolRuntime::complete_failure` to reserve delivery of `LifecycleEvent::PoolPoisoned`
+/// before running tracing or queue-drain cleanup that may race with or reentrantly trigger
+/// pool shutdown and hook detachment.
+pub(crate) struct RetainedLifecycleHook<'a> {
+    hook: Option<Arc<LifecycleHook>>,
+    pool_name: &'a str,
+}
+
+impl RetainedLifecycleHook<'_> {
+    /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle and drops it behind
+    /// containment.
+    pub(crate) fn notify_pool_poisoned(mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "on_lifecycle", || {
+                (hook.0)(LifecycleEvent::PoolPoisoned(PoolEvent::new(self.pool_name)));
+            });
+            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+        }
+    }
+}
+
+impl Drop for RetainedLifecycleHook<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+        }
+    }
+}
+
 /// Shared runtime hook registry owned by [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
 ///
 /// Stores `Arc`-wrapped callback slots behind short-lived mutexes alongside lock-free
@@ -132,7 +197,10 @@ impl PoolHooks {
     /// Callers retain this handle before queue admission so an accepted task still delivers
     /// `TaskEvent::Admitted` even if pool shutdown detaches the registry before the submitter
     /// resumes after enqueueing.
-    pub(crate) fn retain_admitted_task_hook(&self) -> Option<Arc<TaskHook>> {
+    pub(crate) fn retain_admitted_task_hook<'a>(
+        &self,
+        pool_name: &'a str,
+    ) -> Option<RetainedTaskHook<'a>> {
         if !self.task_event_mask().contains(TaskEvents::ADMITTED) {
             return None;
         }
@@ -140,20 +208,31 @@ impl PoolHooks {
             .task
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map(Arc::clone)
+        guard.as_ref().map(|hook| RetainedTaskHook {
+            hook: Some(Arc::clone(hook)),
+            pool_name,
+        })
     }
 
-    /// Emits `TaskEvent::Admitted` using a callback handle retained before admission.
-    pub(crate) fn notify_task_admitted_with(
-        hook: Arc<TaskHook>,
-        pool_name: &str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        invoke_task_hook(hook, pool_name, || TaskEvent::Admitted {
-            task: TaskInfo::new(pool_name, group_id, priority, kind),
-        });
+    /// Clones the lifecycle hook if one is currently installed.
+    ///
+    /// Used by infrastructure-failure completion to preserve `PoolPoisoned` delivery across
+    /// concurrent or reentrant pool shutdown.
+    pub(crate) fn retain_lifecycle_hook<'a>(
+        &self,
+        pool_name: &'a str,
+    ) -> Option<RetainedLifecycleHook<'a>> {
+        if !self.has_lifecycle.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|hook| RetainedLifecycleHook {
+            hook: Some(Arc::clone(hook)),
+            pool_name,
+        })
     }
 
     /// Emits `TaskEvent::Started` if subscribed.
@@ -221,6 +300,7 @@ impl PoolHooks {
     }
 
     /// Emits `LifecycleEvent::PoolPoisoned` if a lifecycle hook is installed.
+    #[cfg(test)]
     pub(crate) fn notify_pool_poisoned(&self, pool_name: &str) {
         self.notify_lifecycle(pool_name, || {
             LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name))
@@ -428,7 +508,7 @@ mod tests {
             move || {
                 for _ in 0..4 {
                     hooks.notify_pool_poisoned("test");
-                    let _ = hooks.retain_admitted_task_hook();
+                    let _ = hooks.retain_admitted_task_hook("test");
                 }
             }
         });
@@ -436,7 +516,7 @@ mod tests {
         dispatcher.join().unwrap();
 
         assert!(hooks.task_event_mask().is_empty());
-        assert!(hooks.retain_admitted_task_hook().is_none());
+        assert!(hooks.retain_admitted_task_hook("test").is_none());
         assert!(lifecycle_calls.load(Ordering::Relaxed) <= 4);
         assert_eq!(task_calls.load(Ordering::Relaxed), 0);
     }

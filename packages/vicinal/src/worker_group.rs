@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -256,6 +256,12 @@ impl WorkerGroup {
             if let Some(thread_init) = self.runtime.thread_init() {
                 (thread_init.0)();
             }
+
+            // Ensure `GroupAdded` completes before `WorkerReady` even if a concurrent reader
+            // observed this group via `WorkerGroups::iter()` before `WorkerGroups::add()`
+            // finished its notification or while `select_group` deferred notification.
+            self.state
+                .ensure_group_added_notified(&self.runtime, self.id);
 
             // Emit `WorkerReady` after initialization and before unblocking the builder's
             // binding barrier so eager-build callers see `WorkerReady` before `build()` returns.
@@ -643,6 +649,9 @@ pub(crate) struct WorkerGroupState {
     // Acquire observations in worker_count() pair with Release updates from worker threads.
     // Test fixtures additionally lock and notify `initialization` around those transitions.
     worker_count: AtomicUsize,
+    // Serializes one-time `LifecycleEvent::GroupAdded` delivery so workers reaching readiness
+    // on another thread always observe `GroupAdded` completed before emitting `WorkerReady`.
+    group_added_notified: Once,
     #[cfg(test)]
     // Test-only initializer-completion observations. Completion publishes Release while holding
     // initialization; the startup test acquires while holding that same mutex. Exit removal is
@@ -682,6 +691,7 @@ impl WorkerGroupState {
             admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
+            group_added_notified: Once::new(),
             #[cfg(test)]
             initialized_workers: AtomicUsize::new(0),
             #[cfg(test)]
@@ -699,6 +709,14 @@ impl WorkerGroupState {
             #[cfg(test)]
             initialization_changed: Condvar::new(),
         }
+    }
+
+    /// Emits `LifecycleEvent::GroupAdded` at most once for this group, blocking concurrent
+    /// callers until the notification finishes.
+    pub(crate) fn ensure_group_added_notified(&self, runtime: &PoolRuntime, id: WorkerGroupId) {
+        self.group_added_notified.call_once(|| {
+            runtime.notify_group_added(id);
+        });
     }
 
     #[cfg_attr(test, mutants::skip)]

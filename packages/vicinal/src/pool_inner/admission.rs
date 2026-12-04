@@ -33,13 +33,30 @@ pub(crate) enum AdmissionOutcome {
 pub(crate) struct SubmissionFailure {
     /// The first-claim owner, absent after another submission has taken the original panic.
     failures: Option<PanicFailures>,
+    /// Whether the task was already inserted into the worker group queue before the failure
+    /// occurred (for example, when post-admission diagnostic tracing panicked).
+    admitted: bool,
 }
 
 impl SubmissionFailure {
     fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
-        let mut failure = Self { failures };
+        let mut failure = Self {
+            failures,
+            admitted: false,
+        };
         failure.append(cleanup);
         failure
+    }
+
+    /// Records whether the task had already been admitted before this failure was raised.
+    fn with_admitted(mut self, admitted: bool) -> Self {
+        self.admitted = admitted;
+        self
+    }
+
+    /// Returns whether the task was inserted into the worker queue before this failure occurred.
+    pub(crate) fn was_admitted(&self) -> bool {
+        self.admitted
     }
 
     /// Retains cleanup failures behind an already-claimed primary panic.
@@ -220,7 +237,8 @@ impl PoolInner {
             // while tracing, and the task's destructor may independently panic during rejection.
             let failures = self.runtime.fail_for_submission(payload);
             let cleanup = task.take().and_then(discard_task_after_failure);
-            return Err(SubmissionFailure::new(failures, cleanup));
+            let was_admitted = matches!(admitted, ControlFlow::Continue(()));
+            return Err(SubmissionFailure::new(failures, cleanup).with_admitted(was_admitted));
         }
         Ok(match admitted {
             ControlFlow::Continue(()) => AdmissionOutcome::Admitted,

@@ -970,7 +970,11 @@ fn panicking_hook_drop_on_release_does_not_poison_pool() {
         .build()
         .unwrap();
 
+    let scheduler = pool.scheduler();
     drop(pool);
+    // If hook drop escaped containment, `Pool::drop` would catch the panic and poison the pool,
+    // causing subsequent submissions to panic instead of returning clean cancellation.
+    _ = block_on(scheduler.spawn(|| 1)).unwrap_err();
 }
 
 #[test]
@@ -1144,4 +1148,66 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
         *outcomes.lock().unwrap(),
         vec![TaskObserverEnd::Returned, TaskObserverEnd::Returned]
     );
+}
+
+#[test]
+fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() {
+    use std::sync::OnceLock;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use vicinal::Scheduler;
+
+    #[derive(Debug)]
+    struct CustomLazyPolicy;
+    #[derive(Debug)]
+    struct BoundCustomLazyPolicy {
+        group: OnceLock<WorkerGroupId>,
+    }
+
+    impl WorkerPolicy for CustomLazyPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(BoundCustomLazyPolicy {
+                group: OnceLock::new(),
+            })
+        }
+    }
+
+    impl BoundPolicy for BoundCustomLazyPolicy {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            *self.group.get_or_init(|| {
+                let group = groups.add("custom-lazy");
+                let worker = group.add_worker();
+                thread::spawn(move || worker.run());
+                group.id()
+            })
+        }
+    }
+
+    let scheduler_slot: Arc<Mutex<Option<Scheduler>>> = Arc::new(Mutex::new(None));
+    let (reentrant_tx, reentrant_rx) = mpsc::channel();
+
+    let pool = Pool::builder()
+        .name("custom-lazy-reentrant")
+        .worker_policy(CustomLazyPolicy)
+        .on_lifecycle({
+            let scheduler_slot = Arc::clone(&scheduler_slot);
+            move |event| {
+                if let LifecycleEvent::GroupAdded(_) = event
+                    && let Some(scheduler) = scheduler_slot.lock().unwrap().as_ref().cloned()
+                {
+                    let tx = reentrant_tx.clone();
+                    scheduler.spawn_and_forget(move || {
+                        tx.send(()).unwrap();
+                    });
+                }
+            }
+        })
+        .build()
+        .unwrap();
+
+    *scheduler_slot.lock().unwrap() = Some(pool.scheduler());
+    assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
+    reentrant_rx.recv().unwrap();
+    drop(pool);
 }

@@ -225,7 +225,7 @@ impl Scheduler {
             || task_events.contains(TaskEvents::FINISHED)
             || task_events.contains(TaskEvents::CANCELLED);
 
-        let (handle, outcome) = if needs_wrapper {
+        let submission = if needs_wrapper {
             let wrapped = wrap_observed_task(
                 task.take()
                     .expect("submission keeps the task in this Option until first wrapping"),
@@ -236,7 +236,7 @@ impl Scheduler {
                 priority,
                 observer,
             );
-            self.submit_joined_task(state, wrapped, receiver, urgent)?
+            self.submit_joined_task(state, wrapped, receiver, urgent)
         } else {
             let wrapped = wrap_task(
                 task.take()
@@ -244,17 +244,18 @@ impl Scheduler {
                 sender,
                 spawn_time,
             );
-            self.submit_joined_task(state, wrapped, receiver, urgent)?
+            self.submit_joined_task(state, wrapped, receiver, urgent)
         };
 
-        if outcome == AdmissionOutcome::Admitted
-            && let Some(hook) = admitted_hook
-        {
-            self.inner
-                .runtime
-                .notify_task_admitted_with(hook, group, priority, TaskKind::Joined);
+        let was_admitted = match &submission {
+            Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        if was_admitted && let Some(hook) = admitted_hook {
+            hook.notify_admitted(group, priority, TaskKind::Joined);
         }
 
+        let (handle, _) = submission?;
         Ok(handle)
     }
 
@@ -303,7 +304,7 @@ impl Scheduler {
             || task_events.contains(TaskEvents::FINISHED)
             || task_events.contains(TaskEvents::CANCELLED);
 
-        let outcome = if needs_wrapper {
+        let submission = if needs_wrapper {
             let wrapped = wrap_observed_task_and_forget(
                 task.take().expect(
                     "fire-and-forget wrapping is the first operation that consumes this task",
@@ -314,7 +315,7 @@ impl Scheduler {
                 priority,
                 observer,
             );
-            self.submit_fire_and_forget_task(state, wrapped, urgent)?
+            self.submit_fire_and_forget_task(state, wrapped, urgent)
         } else {
             let wrapped = wrap_task_and_forget(
                 task.take().expect(
@@ -322,20 +323,18 @@ impl Scheduler {
                 ),
                 spawn_time,
             );
-            self.submit_fire_and_forget_task(state, wrapped, urgent)?
+            self.submit_fire_and_forget_task(state, wrapped, urgent)
         };
 
-        if outcome == AdmissionOutcome::Admitted
-            && let Some(hook) = admitted_hook
-        {
-            self.inner.runtime.notify_task_admitted_with(
-                hook,
-                group,
-                priority,
-                TaskKind::FireAndForget,
-            );
+        let was_admitted = match &submission {
+            Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        if was_admitted && let Some(hook) = admitted_hook {
+            hook.notify_admitted(group, priority, TaskKind::FireAndForget);
         }
 
+        let _ = submission?;
         Ok(())
     }
 

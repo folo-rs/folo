@@ -21,7 +21,7 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    ErasedTaskObserver, PoolHooks, PoolHooksConfig, TaskEvents, TaskHook, TaskKind,
+    ErasedTaskObserver, PoolHooks, PoolHooksConfig, RetainedTaskHook, TaskEvents, TaskKind,
     TaskObserverEnd, TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
@@ -119,10 +119,6 @@ impl PoolRuntime {
         self.hooks.notify_worker_leaving(&self.pool_name, group_id);
     }
 
-    fn notify_pool_poisoned(&self) {
-        self.hooks.notify_pool_poisoned(&self.pool_name);
-    }
-
     pub(crate) fn notify_pool_stopped(&self) {
         self.hooks.notify_pool_stopped(&self.pool_name);
     }
@@ -135,18 +131,8 @@ impl PoolRuntime {
         self.hooks.task_event_mask()
     }
 
-    pub(crate) fn retain_admitted_task_hook(&self) -> Option<Arc<TaskHook>> {
-        self.hooks.retain_admitted_task_hook()
-    }
-
-    pub(crate) fn notify_task_admitted_with(
-        &self,
-        hook: Arc<TaskHook>,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        PoolHooks::notify_task_admitted_with(hook, &self.pool_name, group_id, priority, kind);
+    pub(crate) fn retain_admitted_task_hook(&self) -> Option<RetainedTaskHook<'_>> {
+        self.hooks.retain_admitted_task_hook(&self.pool_name)
     }
 
     pub(crate) fn notify_task_started(
@@ -454,6 +440,9 @@ impl PoolRuntime {
 
     /// Reports first publication and drains queues without disposing of caught payloads.
     fn complete_failure(&self, message: &str) -> Option<PanicFailures> {
+        // Reserve the lifecycle hook before running tracing or queue-drain cleanup so concurrent
+        // or reentrant pool shutdown cannot detach the hook before `PoolPoisoned` is delivered.
+        let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
         self.stop_workers();
@@ -479,7 +468,9 @@ impl PoolRuntime {
         });
         // Emit `PoolPoisoned` after terminal state is published and queues are drained,
         // outside all locks. Hook panics are contained internally and never poison recursively.
-        self.notify_pool_poisoned();
+        if let Some(hook) = lifecycle_hook {
+            hook.notify_pool_poisoned();
+        }
         failures
     }
 
