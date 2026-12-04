@@ -201,7 +201,8 @@ impl EventBuilder<Pull> {
     /// Builds an event from this configuration.
     ///
     /// If an event with this name has already been registered, observations are merged into the
-    /// existing event and the metadata from the first registration is retained.
+    /// existing event and the metadata from the first registration is retained. Mixing pull and
+    /// push publishing models for the same event name is not supported and may result in data loss.
     ///
     /// # Panics
     ///
@@ -225,7 +226,8 @@ impl EventBuilder<Push> {
     /// Builds an event from this configuration.
     ///
     /// If an event with this name has already been registered, observations are merged into the
-    /// existing event and the metadata from the first registration is retained.
+    /// existing event and the metadata from the first registration is retained. Mixing pull and
+    /// push publishing models for the same event name is not supported and may result in data loss.
     ///
     /// # Panics
     ///

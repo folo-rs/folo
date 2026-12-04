@@ -20,7 +20,9 @@ Event handles are single-threaded. A multithreaded application creates a handle 
 observing thread; reports combine observations by event name. Event names may be constructed at
 runtime. Duplicate registrations of the same event name (on the same thread or across threads)
 are accepted and merged into the same event: the first registration establishes the event's
-metadata (including histogram buckets), and later registrations' metadata is ignored.
+metadata (including histogram buckets), and later registrations' metadata is ignored. Mixing
+pull and push publishing models for the same event name is not supported and may result in data
+loss.
 
 ## Histograms
 
