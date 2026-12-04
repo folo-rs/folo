@@ -246,10 +246,6 @@ impl Publisher {
     /// This method never returns under normal operation. Drop the future to cancel
     /// the publishing.
     ///
-    /// # Panics
-    ///
-    /// Panics if successive collections contain different histogram bucket counts for one event.
-    ///
     /// # Reentrancy
     ///
     /// OpenTelemetry callbacks may record nm events, but must not attempt to poll this same

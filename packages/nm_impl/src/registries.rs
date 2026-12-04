@@ -66,11 +66,11 @@ impl<'g> LocalEventRegistry<'g> {
             .register_pull(self.thread_id, name, requested_buckets)
     }
 
-    /// Registers a push event on this thread, returning a dedicated global observation bag
-    /// configured with the canonical histogram buckets for `name`.
+    /// Registers a push event on this thread and returns a dedicated global observation bag.
     ///
-    /// If the event name is already registered anywhere in the process, `requested_buckets` is
-    /// ignored and the canonical buckets from the first registration are used.
+    /// The returned bag uses the canonical histogram buckets for `name`: if `name` is already
+    /// registered anywhere in the process, `requested_buckets` is ignored and the buckets from
+    /// the first registration are used.
     pub(crate) fn register_push(
         &self,
         name: EventName,
@@ -138,42 +138,44 @@ impl GlobalEventRegistry {
         }
     }
 
+    /// Registers a pull event for `thread_id`, reusing the thread's existing pull bag for `name`
+    /// if one is already registered.
     fn register_pull(
         &self,
         thread_id: ThreadId,
         name: EventName,
         requested_buckets: &'static [Magnitude],
     ) -> Arc<ObservationBagSync> {
-        // Optimistic fast path: both the event's canonical buckets and this thread's map are
-        // already registered, so we only need a shared lock on the global state.
-        {
-            let state = self.state.read().expect(ERR_POISONED_REGISTRY_LOCK);
-
-            if let (Some(&buckets), Some(thread_bags)) = (
-                state.canonical_buckets.get(name.as_ref()),
-                state.thread_observation_bags.get(&thread_id),
-            ) {
-                return register_pull_core(name, buckets, thread_bags);
-            }
-        }
-
-        // Either the event name or this thread is new; take the exclusive lock to establish both.
-        let mut state = self.state.write().expect(ERR_POISONED_REGISTRY_LOCK);
-
-        let buckets = *state
-            .canonical_buckets
-            .entry(name.clone())
-            .or_insert(requested_buckets);
-        let thread_bags = state.thread_observation_bags.entry(thread_id).or_default();
-
-        register_pull_core(name, buckets, thread_bags)
+        self.register_with(thread_id, name, requested_buckets, register_pull_core)
     }
 
+    /// Registers a push event for `thread_id`, allocating a dedicated global bag so separate
+    /// pushers do not overwrite one another during `copy_from`.
     fn register_push(
         &self,
         thread_id: ThreadId,
         name: EventName,
         requested_buckets: &'static [Magnitude],
+    ) -> Arc<ObservationBagSync> {
+        self.register_with(thread_id, name, requested_buckets, register_push_core)
+    }
+
+    /// Resolves the process-wide canonical histogram buckets for `name` and the per-thread
+    /// registry entry for `thread_id`, then invokes `insert` to obtain the observation bag.
+    ///
+    /// Takes a shared lock on `self.state` when both the event name and thread are already known,
+    /// falling back to an exclusive lock only to insert missing entries. The first registration
+    /// of `name` wins its canonical buckets even under concurrent misses.
+    fn register_with(
+        &self,
+        thread_id: ThreadId,
+        name: EventName,
+        requested_buckets: &'static [Magnitude],
+        insert: fn(
+            EventName,
+            &'static [Magnitude],
+            &RwLock<ThreadObservationBags>,
+        ) -> Arc<ObservationBagSync>,
     ) -> Arc<ObservationBagSync> {
         // Optimistic fast path: both the event's canonical buckets and this thread's map are
         // already registered, so we only need a shared lock on the global state.
@@ -184,20 +186,26 @@ impl GlobalEventRegistry {
                 state.canonical_buckets.get(name.as_ref()),
                 state.thread_observation_bags.get(&thread_id),
             ) {
-                return register_push_core(name, buckets, thread_bags);
+                return insert(name, buckets, thread_bags);
             }
         }
 
         // Either the event name or this thread is new; take the exclusive lock to establish both.
         let mut state = self.state.write().expect(ERR_POISONED_REGISTRY_LOCK);
 
-        let buckets = *state
-            .canonical_buckets
-            .entry(name.clone())
-            .or_insert(requested_buckets);
+        // Borrowed lookup first avoids cloning owned dynamic `EventName`s when another thread
+        // already established the canonical buckets.
+        let buckets = if let Some(&buckets) = state.canonical_buckets.get(name.as_ref()) {
+            buckets
+        } else {
+            state
+                .canonical_buckets
+                .insert(name.clone(), requested_buckets);
+            requested_buckets
+        };
         let thread_bags = state.thread_observation_bags.entry(thread_id).or_default();
 
-        register_push_core(name, buckets, thread_bags)
+        insert(name, buckets, thread_bags)
     }
 
     fn unregister_thread(&self, thread_id: ThreadId) {
@@ -610,6 +618,50 @@ mod tests {
             });
 
             assert_eq!(archived, [(FIRST_BUCKETS.to_vec(), 2, vec![1])]);
+        });
+    }
+
+    #[test]
+    fn competing_first_registrations_converge_on_one_canonical_bucket_set() {
+        with_watchdog(|| {
+            const EVENT_NAME: &str = "competing_first_registration";
+            const FIRST_BUCKETS: &[Magnitude] = &[10];
+            const SECOND_BUCKETS: &[Magnitude] = &[10, 20, 30];
+
+            let global_registry = GlobalEventRegistry::new();
+            let start = Barrier::new(2);
+
+            let (first_seen, second_seen) = thread::scope(|scope| {
+                let t1 = scope.spawn(|| {
+                    let local_registry = LocalEventRegistry::new(&global_registry);
+                    start.wait();
+                    let bag = local_registry.register_pull(EVENT_NAME.into(), FIRST_BUCKETS);
+                    bag.insert(5, 1);
+                    bag.bucket_magnitudes()
+                });
+                let t2 = scope.spawn(|| {
+                    let local_registry = LocalEventRegistry::new(&global_registry);
+                    start.wait();
+                    let bag = local_registry.register_pull(EVENT_NAME.into(), SECOND_BUCKETS);
+                    bag.insert(15, 1);
+                    bag.bucket_magnitudes()
+                });
+
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+
+            assert_eq!(first_seen, second_seen);
+            assert!(first_seen == FIRST_BUCKETS || first_seen == SECOND_BUCKETS);
+
+            let mut total_count = 0;
+            global_registry.inspect(|name, observations| {
+                if name == EVENT_NAME {
+                    let snapshot = observations.snapshot();
+                    assert_eq!(snapshot.bucket_magnitudes, first_seen);
+                    total_count += snapshot.count;
+                }
+            });
+            assert_eq!(total_count, 2);
         });
     }
 }

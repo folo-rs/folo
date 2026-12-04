@@ -29,7 +29,8 @@ the first registration of each event name and applies them to every subsequent r
 that name across all threads, ignoring later metadata. On a given thread, duplicate pull
 registrations share one observation bag, while each push registration receives its own global
 bag so distinct pushers do not overwrite one another during `copy_from`. Thread teardown merges
-all of a thread's observations into a single process-wide archive map, which is always compatible
+the thread's report-visible observations (all pull observations and the last published snapshot
+of push observations) into a single process-wide archive map, which is always compatible
 because every bag for an event name shares its canonical buckets.
 
 ## Publishing models
