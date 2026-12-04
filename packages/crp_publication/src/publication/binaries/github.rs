@@ -367,6 +367,8 @@ mod tests {
         for message in [
             "HTTP 503 Service Unavailable",
             "HTTP 503: Service Unavailable",
+            "HTTP/1.1 503 Service Unavailable",
+            "HTTP/2 408 Request Timeout",
             "The requested URL returned error: 503",
             "early EOF",
             "transfer closed with outstanding read data remaining",
@@ -385,6 +387,8 @@ mod tests {
             "RPC failed; HTTP 403",
             "HTTP 403 Forbidden: https://github.com/example/timeout",
             "HTTP 422 Validation Failed",
+            "HTTP/1.1 403 Forbidden: service unavailable",
+            "HTTP/2 404 Not Found: bad gateway",
             "release already exists",
         ] {
             assert!(!transient_process_diagnostics(message));
@@ -392,5 +396,8 @@ mod tests {
         assert!(transient_process_error(
             &io::Error::from(ErrorKind::ConnectionReset).into()
         ));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+            assert!(!transient_process_error(&io::Error::from(kind).into()));
+        }
     }
 }

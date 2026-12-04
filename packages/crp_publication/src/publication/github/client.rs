@@ -799,6 +799,7 @@ struct GithubTokenMissing;
 mod tests {
     use std::io;
 
+    use http::Response;
     use reqwest::header::{HeaderName, HeaderValue, RETRY_AFTER};
 
     use super::*;
@@ -828,6 +829,26 @@ mod tests {
             .into();
             assert_eq!(write_retry_error(&error), WriteRetry::None);
         }
+    }
+
+    #[test]
+    fn write_retry_distinguishes_body_decoding_from_semantic_http_errors() {
+        // In-memory responses produce real reqwest errors without a client or network request.
+        let response = reqwest::blocking::Response::from(Response::new("not JSON"));
+        let error = response.json::<Value>().unwrap_err();
+        assert_eq!(
+            write_retry_error(&error.into()),
+            WriteRetry::Wait(WRITE_RETRY_DELAY)
+        );
+
+        let response = reqwest::blocking::Response::from(
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body("")
+                .unwrap(),
+        );
+        let error = response.error_for_status().unwrap_err();
+        assert_eq!(write_retry_error(&error.into()), WriteRetry::None);
     }
 
     #[test]
