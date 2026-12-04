@@ -5,11 +5,14 @@ use std::sync::Arc;
 use events_once::PooledReceiver;
 use tracing::trace;
 
-use crate::hooks::{TaskEvents, TaskKind, TaskPriority};
+use crate::hooks::{
+    ErasedTaskObserver, RetainedTaskHook, TaskEvents, TaskHook, TaskKind, TaskPriority,
+};
 use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
+use crate::worker_policy::WorkerGroupId;
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, TaskResult, VicinalTask,
+    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, PoolRuntime, TaskResult, VicinalTask,
     WorkerGroupState, cancel_joined_task, init_task, wrap_observed_task,
     wrap_observed_task_and_forget, wrap_task, wrap_task_and_forget,
 };
@@ -209,23 +212,16 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
 
-        let task_events = self.inner.runtime.task_event_mask();
         let priority = TaskPriority::from_urgent(urgent);
-        // Retain the `Admitted` callback before enqueue so concurrent shutdown cannot detach
-        // the registration between admission and emission.
-        let admitted_hook = self.inner.runtime.retain_admitted_task_hook();
-        let observer = self
-            .inner
-            .runtime
-            .create_task_observer(group, priority, TaskKind::Joined);
-        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
-        // wrapping the queued task in `ObservedTask`.
-        let needs_wrapper = observer.is_some()
-            || task_events.contains(TaskEvents::STARTED)
-            || task_events.contains(TaskEvents::FINISHED)
-            || task_events.contains(TaskEvents::CANCELLED);
+        let mut observation = PreparedTaskObservation::prepare(
+            &self.inner.runtime,
+            group,
+            priority,
+            TaskKind::Joined,
+        );
 
-        let submission = if needs_wrapper {
+        let submission = if observation.needs_wrapper() {
+            let (observer, cancelled_hook) = observation.take_wrapper_hooks();
             let wrapped = wrap_observed_task(
                 task.take()
                     .expect("submission keeps the task in this Option until first wrapping"),
@@ -235,6 +231,7 @@ impl Scheduler {
                 group,
                 priority,
                 observer,
+                cancelled_hook,
             );
             self.submit_joined_task(state, wrapped, receiver, urgent)
         } else {
@@ -251,9 +248,7 @@ impl Scheduler {
             Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
             Err(failure) => failure.was_admitted(),
         };
-        if was_admitted && let Some(hook) = admitted_hook {
-            hook.notify_admitted(group, priority, TaskKind::Joined);
-        }
+        observation.finish(was_admitted);
 
         let (handle, _) = submission?;
         Ok(handle)
@@ -288,23 +283,16 @@ impl Scheduler {
         let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
 
-        let task_events = self.inner.runtime.task_event_mask();
         let priority = TaskPriority::from_urgent(urgent);
-        // Retain the `Admitted` callback before enqueue so concurrent shutdown cannot detach
-        // the registration between admission and emission.
-        let admitted_hook = self.inner.runtime.retain_admitted_task_hook();
-        let observer =
-            self.inner
-                .runtime
-                .create_task_observer(group, priority, TaskKind::FireAndForget);
-        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
-        // wrapping the queued task in `ObservedTask`.
-        let needs_wrapper = observer.is_some()
-            || task_events.contains(TaskEvents::STARTED)
-            || task_events.contains(TaskEvents::FINISHED)
-            || task_events.contains(TaskEvents::CANCELLED);
+        let mut observation = PreparedTaskObservation::prepare(
+            &self.inner.runtime,
+            group,
+            priority,
+            TaskKind::FireAndForget,
+        );
 
-        let submission = if needs_wrapper {
+        let submission = if observation.needs_wrapper() {
+            let (observer, cancelled_hook) = observation.take_wrapper_hooks();
             let wrapped = wrap_observed_task_and_forget(
                 task.take().expect(
                     "fire-and-forget wrapping is the first operation that consumes this task",
@@ -314,6 +302,7 @@ impl Scheduler {
                 group,
                 priority,
                 observer,
+                cancelled_hook,
             );
             self.submit_fire_and_forget_task(state, wrapped, urgent)
         } else {
@@ -330,9 +319,7 @@ impl Scheduler {
             Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
             Err(failure) => failure.was_admitted(),
         };
-        if was_admitted && let Some(hook) = admitted_hook {
-            hook.notify_admitted(group, priority, TaskKind::FireAndForget);
-        }
+        observation.finish(was_admitted);
 
         let _ = submission?;
         Ok(())
@@ -404,6 +391,75 @@ fn allocate_task<T: VicinalTask>(
         task.take()
             .expect("initialization consumes the wrapped task only after allocation succeeds"),
     )
+}
+
+/// Per-submission hook and observer state shared by joined and fire-and-forget admission paths.
+struct PreparedTaskObservation<'a> {
+    group: WorkerGroupId,
+    priority: TaskPriority,
+    kind: TaskKind,
+    // Retained `Admitted` callback so concurrent shutdown cannot detach it between enqueue and
+    // emission on the submitting thread.
+    admitted_hook: Option<RetainedTaskHook<'a>>,
+    // Optional per-task observer created by `observe_tasks` on the submitting thread.
+    observer: Option<Box<dyn ErasedTaskObserver>>,
+    // Retained `Cancelled` callback passed into `ObservedTask` so admitted-task cancellation still
+    // fires even if concurrent shutdown detaches the registry while an observer finishes.
+    cancelled_hook: Option<TaskHook>,
+    // True when worker-side or cancellation-side hooks require wrapping in `ObservedTask`.
+    needs_wrapper: bool,
+}
+
+impl<'a> PreparedTaskObservation<'a> {
+    /// Captures hook state for one submission before enqueueing.
+    fn prepare(
+        runtime: &'a PoolRuntime,
+        group: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) -> Self {
+        let task_events = runtime.task_event_mask();
+        let admitted_hook = runtime.retain_admitted_task_hook();
+        let observer = runtime.create_task_observer(group, priority, kind);
+        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
+        // wrapping the queued task in `ObservedTask`.
+        let needs_wrapper = observer.is_some()
+            || task_events.contains(TaskEvents::STARTED)
+            || task_events.contains(TaskEvents::FINISHED)
+            || task_events.contains(TaskEvents::CANCELLED);
+        let cancelled_hook = if needs_wrapper {
+            runtime.retain_cancelled_task_hook()
+        } else {
+            None
+        };
+
+        Self {
+            group,
+            priority,
+            kind,
+            admitted_hook,
+            observer,
+            cancelled_hook,
+            needs_wrapper,
+        }
+    }
+
+    /// Returns whether the task must be wrapped in `ObservedTask`.
+    fn needs_wrapper(&self) -> bool {
+        self.needs_wrapper
+    }
+
+    /// Transfers the observer and retained `Cancelled` callback into `ObservedTask`.
+    fn take_wrapper_hooks(&mut self) -> (Option<Box<dyn ErasedTaskObserver>>, Option<TaskHook>) {
+        (self.observer.take(), self.cancelled_hook.take())
+    }
+
+    /// Delivers `TaskEvent::Admitted` when the submission actually reached the queue.
+    fn finish(self, was_admitted: bool) {
+        if was_admitted && let Some(hook) = self.admitted_hook {
+            hook.notify_admitted(self.group, self.priority, self.kind);
+        }
+    }
 }
 
 #[cfg(test)]

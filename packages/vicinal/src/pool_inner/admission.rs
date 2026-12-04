@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 use std::mem::take;
-use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(test)]
@@ -173,7 +172,7 @@ impl PoolInner {
             &state.regular_queue
         };
         let mut task = Some(task);
-        let admitted = catch_unwind(AssertUnwindSafe(|| {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut queue = queue.lock().expect(NEVER_POISONED);
 
             if self.runtime.is_poisoned() {
@@ -181,7 +180,7 @@ impl PoolInner {
                 panic!("worker pool is poisoned");
             }
             if self.runtime.is_shutdown() {
-                return ControlFlow::Break(());
+                return AdmissionOutcome::RejectedByShutdown;
             }
 
             let mut prepared = task
@@ -200,11 +199,11 @@ impl PoolInner {
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();
             }
-            ControlFlow::Continue(())
+            AdmissionOutcome::Admitted
         }));
 
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
                 let cleanup = task.take().and_then(discard_task_after_failure);
@@ -212,8 +211,8 @@ impl PoolInner {
             }
         };
 
-        let diagnostic = match admitted {
-            ControlFlow::Continue(()) => catch_unwind(AssertUnwindSafe(|| {
+        let diagnostic = match outcome {
+            AdmissionOutcome::Admitted => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
@@ -222,7 +221,7 @@ impl PoolInner {
                     "spawned task"
                 );
             })),
-            ControlFlow::Break(()) => catch_unwind(AssertUnwindSafe(|| {
+            AdmissionOutcome::RejectedByShutdown => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
@@ -237,13 +236,10 @@ impl PoolInner {
             // while tracing, and the task's destructor may independently panic during rejection.
             let failures = self.runtime.fail_for_submission(payload);
             let cleanup = task.take().and_then(discard_task_after_failure);
-            let was_admitted = matches!(admitted, ControlFlow::Continue(()));
+            let was_admitted = outcome == AdmissionOutcome::Admitted;
             return Err(SubmissionFailure::new(failures, cleanup).with_admitted(was_admitted));
         }
-        Ok(match admitted {
-            ControlFlow::Continue(()) => AdmissionOutcome::Admitted,
-            ControlFlow::Break(()) => AdmissionOutcome::RejectedByShutdown,
-        })
+        Ok(outcome)
     }
 
     /// Adapts controlled worker startup into the production admission path for race fixtures.

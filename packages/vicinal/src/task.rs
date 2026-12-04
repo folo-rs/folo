@@ -12,7 +12,10 @@ use pin_project::{pin_project, pinned_drop};
 use plurality::{Box as PoolBox, coerce};
 use tracing::error;
 
-use crate::hooks::{ErasedTaskObserver, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority};
+use crate::hooks::{
+    ErasedTaskObserver, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority,
+    contain_hook_panic,
+};
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
 use crate::worker_policy::WorkerGroupId;
 use crate::{PoolRuntime, TaskError, discard_panic, extract_panic_message};
@@ -307,11 +310,17 @@ struct ObservedTask<B: ObservedBody> {
     priority: TaskPriority,
     // Optional per-task observer created by `observe_tasks` on the submitting thread.
     observer: Option<Box<dyn ErasedTaskObserver>>,
+    // Retained flat `Cancelled` callback so submission-failure cleanup still delivers
+    // `TaskEvent::Cancelled` even if concurrent shutdown detaches the registry while a stateful
+    // observer is running.
+    cancelled_hook: Option<TaskHook>,
     // Set under the queue lock by `mark_admitted`; false if rejected before admission.
     admitted: bool,
 }
 
 impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
+    // Omitting `call` leaves every observed-task join handle permanently unresolved because no
+    // worker ever completes the task or drops its sender.
     #[cfg_attr(test, mutants::skip)]
     fn call(self: Pin<&mut Self>) {
         let this = self.project();
@@ -389,18 +398,34 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
                     this.runtime
                         .run_observer_finished(observer, TaskObserverEnd::Cancelled);
                 }
-                this.runtime
-                    .notify_task_cancelled(*this.group_id, *this.priority, B::KIND);
+                if let Some(hook) = this.cancelled_hook.take() {
+                    this.runtime.invoke_retained_task_cancelled(
+                        hook,
+                        *this.group_id,
+                        *this.priority,
+                        B::KIND,
+                    );
+                } else {
+                    this.runtime
+                        .notify_task_cancelled(*this.group_id, *this.priority, B::KIND);
+                }
             } else if let Some(observer) = this.observer.take() {
                 this.runtime
                     .run_observer_finished(observer, TaskObserverEnd::NotAdmitted);
             }
             body.cancel();
         }
+        if let Some(hook) = this.cancelled_hook.take() {
+            contain_hook_panic(this.runtime.pool_name(), "drop task hook", || drop(hook));
+        }
     }
 }
 
 /// Wraps a joined task with per-task lifecycle observation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal wrapper constructor passing task body, channel, and retained hook state"
+)]
 pub(crate) fn wrap_observed_task<R, F>(
     task: F,
     sender: PooledSender<TaskResult<R>>,
@@ -409,6 +434,7 @@ pub(crate) fn wrap_observed_task<R, F>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     observer: Option<Box<dyn ErasedTaskObserver>>,
+    cancelled_hook: Option<TaskHook>,
 ) -> impl VicinalTask
 where
     R: Send + 'static,
@@ -421,6 +447,7 @@ where
         group_id,
         priority,
         observer,
+        cancelled_hook,
         admitted: false,
     }
 }
@@ -433,6 +460,7 @@ pub(crate) fn wrap_observed_task_and_forget<F>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     observer: Option<Box<dyn ErasedTaskObserver>>,
+    cancelled_hook: Option<TaskHook>,
 ) -> impl VicinalTask
 where
     F: FnOnce() + Send + 'static,
@@ -444,6 +472,7 @@ where
         group_id,
         priority,
         observer,
+        cancelled_hook,
         admitted: false,
     }
 }

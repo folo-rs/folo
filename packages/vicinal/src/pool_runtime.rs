@@ -21,8 +21,9 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    ErasedTaskObserver, PoolHooks, PoolHooksConfig, RetainedTaskHook, TaskEvents, TaskKind,
-    TaskObserverEnd, TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic,
+    ErasedTaskObserver, PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook,
+    TaskEvents, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority, WorkerEvent,
+    contain_hook_panic, invoke_retained_task_cancelled,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -154,6 +155,24 @@ impl PoolRuntime {
     ) {
         self.hooks
             .notify_task_finished(&self.pool_name, group_id, priority, kind, outcome);
+    }
+
+    pub(crate) fn has_lifecycle_hook(&self) -> bool {
+        self.hooks.has_lifecycle()
+    }
+
+    pub(crate) fn retain_cancelled_task_hook(&self) -> Option<TaskHook> {
+        self.hooks.retain_cancelled_task_hook()
+    }
+
+    pub(crate) fn invoke_retained_task_cancelled(
+        &self,
+        hook: TaskHook,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        invoke_retained_task_cancelled(hook, &self.pool_name, group_id, priority, kind);
     }
 
     pub(crate) fn notify_task_cancelled(
@@ -366,21 +385,25 @@ impl PoolRuntime {
     ///
     /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
-        let (message, secondary) = {
+        let (message, lifecycle_hook, secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             match &mut *failure {
                 FailureState::Vacant => {
                     let message = extract_panic_message(failures.primary());
+                    // Reserve the lifecycle hook before publishing poison so concurrent shutdown
+                    // cannot detach the hook in the window between poison publication and
+                    // `complete_failure`.
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
                     *failure = FailureState::Retained(failures);
                     // Publication and permanent admission rejection become one decision for
                     // submissions and reentrant cleanup. Tracing runs only after this release.
                     self.poisoned.store(true, Ordering::Release);
-                    (Some(message), None)
+                    (Some(message), lifecycle_hook, None)
                 }
-                FailureState::Retained(_) => (None, Some(failures)),
+                FailureState::Retained(_) => (None, None, Some(failures)),
                 FailureState::Unavailable => {
                     drop(failure);
-                    (None, Some(failures))
+                    (None, None, Some(failures))
                 }
             }
         };
@@ -394,7 +417,7 @@ impl PoolRuntime {
             return;
         };
 
-        if let Some(cleanup) = self.complete_failure(&message) {
+        if let Some(cleanup) = self.complete_failure(&message, lifecycle_hook) {
             self.report_secondary_failure(cleanup);
         }
     }
@@ -407,19 +430,22 @@ impl PoolRuntime {
         &self,
         payload: Box<dyn Any + Send>,
     ) -> Option<PanicFailures> {
-        let (mut failures, message) = {
+        let (mut failures, message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
                 FailureState::Vacant => {
                     let failures = PanicFailures::new(payload);
                     let message = extract_panic_message(failures.primary());
+                    // Reserve the lifecycle hook before publishing poison so concurrent shutdown
+                    // cannot detach the hook before `complete_failure` delivers `PoolPoisoned`.
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
                     self.poisoned.store(true, Ordering::Release);
-                    (failures, Some(message))
+                    (failures, Some(message), lifecycle_hook)
                 }
                 FailureState::Retained(mut retained) => {
                     retained.append(PanicFailures::new(payload));
-                    (retained, None)
+                    (retained, None, None)
                 }
                 FailureState::Unavailable => {
                     drop(failure);
@@ -430,7 +456,7 @@ impl PoolRuntime {
         };
 
         if let Some(message) = message
-            && let Some(cleanup) = self.complete_failure(&message)
+            && let Some(cleanup) = self.complete_failure(&message, lifecycle_hook)
         {
             failures.append(cleanup);
         }
@@ -439,10 +465,11 @@ impl PoolRuntime {
     }
 
     /// Reports first publication and drains queues without disposing of caught payloads.
-    fn complete_failure(&self, message: &str) -> Option<PanicFailures> {
-        // Reserve the lifecycle hook before running tracing or queue-drain cleanup so concurrent
-        // or reentrant pool shutdown cannot detach the hook before `PoolPoisoned` is delivered.
-        let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
+    fn complete_failure(
+        &self,
+        message: &str,
+        lifecycle_hook: Option<RetainedLifecycleHook<'_>>,
+    ) -> Option<PanicFailures> {
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
         self.stop_workers();

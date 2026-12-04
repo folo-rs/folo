@@ -11,13 +11,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(test)]
-use std::sync::Condvar;
-#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -257,11 +255,14 @@ impl WorkerGroup {
                 (thread_init.0)();
             }
 
-            // Ensure `GroupAdded` completes before `WorkerReady` even if a concurrent reader
-            // observed this group via `WorkerGroups::iter()` before `WorkerGroups::add()`
-            // finished its notification or while `select_group` deferred notification.
-            self.state
-                .ensure_group_added_notified(&self.runtime, self.id);
+            // Wait for `GroupAdded` to finish before emitting `WorkerReady`. If shutdown
+            // interrupts the wait (for example when `GroupAdded` itself drops the pool), exit
+            // without emitting `WorkerReady` so pool destruction cannot deadlock waiting for
+            // this worker.
+            if !self.state.wait_for_group_added(&self.runtime) {
+                self.trace_worker_exiting(worker_index);
+                return Ok(());
+            }
 
             // Emit `WorkerReady` after initialization and before unblocking the builder's
             // binding barrier so eager-build callers see `WorkerReady` before `build()` returns.
@@ -573,7 +574,6 @@ impl Debug for WorkerGroup {
     }
 }
 
-/// Releases worker lifecycle accounting if failure handling starts unwinding.
 /// Tracks how far a worker progressed during startup so drop cleanup pairs every transition.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum WorkerExitPhase {
@@ -585,6 +585,8 @@ enum WorkerExitPhase {
     Ready,
 }
 
+/// Releases worker lifecycle accounting and emits `WorkerLeaving` if startup or execution
+/// completes or unwinds.
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
     phase: WorkerExitPhase,
@@ -628,6 +630,18 @@ fn worker_entry(
     move || worker.on_update(move || pin(&affinity)).run()
 }
 
+/// Tracks `LifecycleEvent::GroupAdded` delivery for one worker group so workers never emit
+/// `WorkerReady` before `GroupAdded` completes while remaining interruptible by shutdown.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GroupAddedState {
+    /// Notification has not started yet (either deferred in `select_group` or about to run).
+    Pending,
+    /// Notification is currently running on the creator/selecting thread.
+    Notifying,
+    /// Notification finished or was aborted by unwind; workers may proceed.
+    Done,
+}
+
 /// Owns the queues and shared state of one worker group.
 ///
 /// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
@@ -649,9 +663,14 @@ pub(crate) struct WorkerGroupState {
     // Acquire observations in worker_count() pair with Release updates from worker threads.
     // Test fixtures additionally lock and notify `initialization` around those transitions.
     worker_count: AtomicUsize,
-    // Serializes one-time `LifecycleEvent::GroupAdded` delivery so workers reaching readiness
-    // on another thread always observe `GroupAdded` completed before emitting `WorkerReady`.
-    group_added_notified: Once,
+    // Fast-path bit indicating `GroupAdded` notification has finished (or no lifecycle hook
+    // was registered when this group was created). Workers check this with Acquire before
+    // falling back to the condition variable.
+    group_added_done: AtomicBool,
+    // Coordinates `GroupAdded` delivery with worker startup so `WorkerReady` never precedes
+    // `GroupAdded`, while remaining interruptible by `signal_shutdown`.
+    group_added_state: Mutex<GroupAddedState>,
+    group_added_changed: Condvar,
     #[cfg(test)]
     // Test-only initializer-completion observations. Completion publishes Release while holding
     // initialization; the startup test acquires while holding that same mutex. Exit removal is
@@ -678,7 +697,15 @@ pub(crate) struct WorkerGroupState {
 }
 
 impl WorkerGroupState {
-    pub(crate) fn new(description: impl Display + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(
+        description: impl Display + Send + Sync + 'static,
+        needs_group_added_notification: bool,
+    ) -> Self {
+        let initial_state = if needs_group_added_notification {
+            GroupAddedState::Pending
+        } else {
+            GroupAddedState::Done
+        };
         Self {
             description: WorkerGroupDescription::new(description),
             urgent_queue: Mutex::new(VecDeque::new()),
@@ -691,7 +718,9 @@ impl WorkerGroupState {
             admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
-            group_added_notified: Once::new(),
+            group_added_done: AtomicBool::new(!needs_group_added_notification),
+            group_added_state: Mutex::new(initial_state),
+            group_added_changed: Condvar::new(),
             #[cfg(test)]
             initialized_workers: AtomicUsize::new(0),
             #[cfg(test)]
@@ -711,12 +740,63 @@ impl WorkerGroupState {
         }
     }
 
-    /// Emits `LifecycleEvent::GroupAdded` at most once for this group, blocking concurrent
-    /// callers until the notification finishes.
-    pub(crate) fn ensure_group_added_notified(&self, runtime: &PoolRuntime, id: WorkerGroupId) {
-        self.group_added_notified.call_once(|| {
-            runtime.notify_group_added(id);
-        });
+    /// Emits `LifecycleEvent::GroupAdded` at most once for this group, outside the coordination
+    /// lock, and wakes any workers waiting for the notification to complete.
+    pub(crate) fn notify_group_added(&self, runtime: &PoolRuntime, id: WorkerGroupId) {
+        {
+            let mut state = self
+                .group_added_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *state != GroupAddedState::Pending {
+                return;
+            }
+            *state = GroupAddedState::Notifying;
+        }
+        runtime.notify_group_added(id);
+        self.finish_group_added_notification();
+    }
+
+    /// Marks a deferred `GroupAdded` notification complete without invoking the hook.
+    ///
+    /// Called when `BoundPolicy::select_group` unwinds so no worker spawned before the panic
+    /// remains blocked waiting for `GroupAdded`.
+    pub(crate) fn abort_deferred_group_added(&self) {
+        self.finish_group_added_notification();
+    }
+
+    /// Waits until `GroupAdded` completes or shutdown interrupts startup.
+    ///
+    /// Returns `true` when `GroupAdded` has completed and `false` when shutdown interrupted
+    /// the wait before notification finished.
+    pub(crate) fn wait_for_group_added(&self, runtime: &PoolRuntime) -> bool {
+        if self.group_added_done.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut state = self
+            .group_added_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *state != GroupAddedState::Done {
+            if self.shutdown_flag.load(Ordering::Acquire) || runtime.is_shutdown() {
+                return false;
+            }
+            state = self
+                .group_added_changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        true
+    }
+
+    fn finish_group_added_notification(&self) {
+        let mut state = self
+            .group_added_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *state = GroupAddedState::Done;
+        self.group_added_done.store(true, Ordering::Release);
+        self.group_added_changed.notify_all();
     }
 
     #[cfg_attr(test, mutants::skip)]
@@ -727,6 +807,15 @@ impl WorkerGroupState {
         // gap. The atomic does not replace queue locks or publish all queue access.
         self.shutdown_flag.store(true, Ordering::Release);
         self.wake_event.notify(usize::MAX);
+        // Also wake any worker blocked waiting for a deferred or in-flight `GroupAdded`
+        // callback so pool shutdown from inside `GroupAdded` cannot deadlock.
+        if !self.group_added_done.load(Ordering::Acquire) {
+            let _state = self
+                .group_added_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.group_added_changed.notify_all();
+        }
     }
 
     pub(crate) fn record_task_admitted(&self) {

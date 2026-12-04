@@ -3,6 +3,8 @@
 use std::any::type_name;
 use std::cell::RefCell;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::marker::PhantomData;
+use std::mem::replace;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,36 +26,70 @@ struct DeferredGroupAdded {
 }
 
 thread_local! {
-    // Stack of deferred `GroupAdded` batches, one frame per active `PoolInner::select_group`
-    // invocation on this thread. Deferring until `select_group` returns allows both built-in
-    // and custom lazy policies to call `WorkerGroups::add` inside a `OnceLock` or mutex
-    // without deadlocking if the `GroupAdded` hook reentrantly submits to the pool.
-    static DEFERRED_GROUP_ADDED: RefCell<Vec<Vec<DeferredGroupAdded>>> = const { RefCell::new(Vec::new()) };
+    // Active deferred `GroupAdded` batch for the current `PoolInner::select_group` frame on this
+    // thread. Nested frames save and restore the previous batch on the stack inside
+    // `DeferredGroupAddedGuard`, avoiding an outer vector allocation on the first selection.
+    static DEFERRED_GROUP_ADDED: RefCell<Option<Vec<DeferredGroupAdded>>> = const { RefCell::new(None) };
 }
 
 /// Scoped guard that defers `LifecycleEvent::GroupAdded` callbacks emitted on the current
 /// thread until `BoundPolicy::select_group` returns and its route publication is complete.
-pub(crate) struct DeferredGroupAddedGuard;
+///
+/// Bound to its originating thread (`!Send`, `!Sync`) because it saves and restores
+/// thread-local deferral state.
+pub(crate) struct DeferredGroupAddedGuard {
+    previous: Option<Vec<DeferredGroupAdded>>,
+    finished: bool,
+    // Prevents moving the guard across threads where it would corrupt another thread's TLS slot.
+    _not_send: PhantomData<*const ()>,
+}
 
 impl DeferredGroupAddedGuard {
-    /// Pushes a new deferral frame onto the current thread's stack.
-    pub(crate) fn enter() -> Self {
-        DEFERRED_GROUP_ADDED.with_borrow_mut(|stack| stack.push(Vec::new()));
-        Self
+    /// Enters a deferral frame when a lifecycle hook is installed; returns `None` on unhooked
+    /// pools so ordinary routing performs no thread-local access.
+    pub(crate) fn enter(runtime: &PoolRuntime) -> Option<Self> {
+        if !runtime.has_lifecycle_hook() {
+            return None;
+        }
+        let previous = DEFERRED_GROUP_ADDED
+            .try_with(|slot| slot.borrow_mut().replace(Vec::new()))
+            .ok()?;
+        Some(Self {
+            previous,
+            finished: false,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Restores the outer deferral frame and delivers all `GroupAdded` notifications collected
+    /// during this `select_group` call.
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+        let pending = DEFERRED_GROUP_ADDED
+            .try_with(|slot| replace(&mut *slot.borrow_mut(), self.previous.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for entry in pending {
+            entry.state.notify_group_added(&entry.runtime, entry.id);
+        }
     }
 }
 
 impl Drop for DeferredGroupAddedGuard {
     fn drop(&mut self) {
-        // Pop the frame BEFORE invoking any callbacks so reentrant `select_group` calls from
-        // inside a `GroupAdded` hook get their own independent deferral frame.
+        if self.finished {
+            return;
+        }
+        // `select_group` unwound before returning. Restore the outer frame and unblock any
+        // workers waiting for `GroupAdded` without invoking hooks before poison is published.
         let pending = DEFERRED_GROUP_ADDED
-            .with_borrow_mut(Vec::pop)
+            .try_with(|slot| replace(&mut *slot.borrow_mut(), self.previous.take()))
+            .ok()
+            .flatten()
             .unwrap_or_default();
         for entry in pending {
-            entry
-                .state
-                .ensure_group_added_notified(&entry.runtime, entry.id);
+            entry.state.abort_deferred_group_added();
         }
     }
 }
@@ -107,7 +143,8 @@ impl WorkerGroups {
     #[must_use]
     #[inline]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
-        let state = Arc::new(WorkerGroupState::new(description));
+        let needs_notification = self.inner.runtime.has_lifecycle_hook();
+        let state = Arc::new(WorkerGroupState::new(description, needs_notification));
         // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
         let sequence = self
             .inner
@@ -130,23 +167,28 @@ impl WorkerGroups {
             groups.push(group.clone());
         }
 
-        // If `add` was called inside `BoundPolicy::select_group`, defer `GroupAdded` until
-        // `select_group` returns so the policy's route publication completes first. Otherwise,
-        // notify immediately after releasing the groups lock.
-        let deferred = DEFERRED_GROUP_ADDED.with_borrow_mut(|stack| {
-            if let Some(frame) = stack.last_mut() {
-                frame.push(DeferredGroupAdded {
-                    runtime: Arc::clone(&self.inner.runtime),
-                    state: Arc::clone(&state),
-                    id,
-                });
-                true
-            } else {
-                false
+        if needs_notification {
+            // If `add` was called inside `BoundPolicy::select_group`, defer `GroupAdded` until
+            // `select_group` returns so the policy's route publication completes first. Use
+            // `try_with` so a retained `WorkerGroups` clone used during thread-local teardown
+            // falls back to immediate notification instead of panicking.
+            let deferred = DEFERRED_GROUP_ADDED
+                .try_with(|slot| {
+                    if let Some(frame) = slot.borrow_mut().as_mut() {
+                        frame.push(DeferredGroupAdded {
+                            runtime: Arc::clone(&self.inner.runtime),
+                            state: Arc::clone(&state),
+                            id,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !deferred {
+                state.notify_group_added(&self.inner.runtime, id);
             }
-        });
-        if !deferred {
-            state.ensure_group_added_notified(&self.inner.runtime, id);
         }
 
         group
@@ -181,12 +223,12 @@ impl WorkerGroups {
             "policy returned a worker group ID from another pool; return an ID from this registry"
         );
 
-        // SAFETY: With the matching unique owner, this ID came from our add_inner. That
-        // method takes a non-null, aligned pointer to the initialized Arc state, passes the
-        // exact pair to the handle and retains its clone in this registry before exposing it.
-        // The registry never removes a group, so its borrow keeps that allocation alive.
-        // State is shared through Arc and modified only via interior synchronization; no
-        // exclusive reference exists alongside the returned shared reference.
+        // SAFETY: With the matching unique owner, this ID came from our `add`. That method takes
+        // a non-null, aligned pointer to the initialized Arc state, passes the exact pair to the
+        // handle and retains its clone in this registry before exposing it. The registry never
+        // removes a group, so its borrow keeps that allocation alive. State is shared through Arc
+        // and modified only via interior synchronization; no exclusive reference exists alongside
+        // the returned shared reference.
         unsafe { group.state.as_ref() }
     }
 
@@ -290,6 +332,7 @@ unsafe impl Sync for WorkerGroupId {}
 
 /// Formats the worker-group identity as a consistent opaque label suitable for telemetry and logs.
 ///
+/// Distinct groups within a live [`WorkerGroups`] registry produce distinct formatted labels.
 /// Callers must not parse the formatted output or rely on it as a persistent identifier across
 /// runs.
 impl Display for WorkerGroupId {

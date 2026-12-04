@@ -42,9 +42,11 @@ thread. This establishes the binding reservation before the thread starts.
 The runtime separately retains a strong snapshot of each group state for terminal signaling
 and failure cleanup, and owns `PoolHooks` so worker threads, group registration, and task
 wrappers can dispatch observational callbacks without holding pool locks. Group state does not
-retain the runtime, so these registrations cannot form a strong cycle. Cleanup may clone
-registered group-state handles, but ordinary task routing resolves IDs to registry-owned state
-without changing a reference count.
+directly retain the runtime, so group registration itself cannot form a strong cycle. Queued
+observed tasks transiently reference the runtime from inside a group's queue until a worker
+executes them or shutdown/poisoning drains the queue, breaking the transient cycle. Cleanup
+may clone registered group-state handles, but ordinary task routing resolves IDs to
+registry-owned state without changing a reference count.
 
 The default configuration uses two workers per processor, an internal tuning choice rather
 than a numeric API promise. Thread names prefix the processor ID with `p` or the memory region

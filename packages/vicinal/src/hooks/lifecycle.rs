@@ -1,6 +1,7 @@
 //! Pool and worker lifecycle event types.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 use crate::worker_policy::WorkerGroupId;
 
@@ -8,7 +9,7 @@ use crate::worker_policy::WorkerGroupId;
 ///
 /// The callback is only invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic),
 /// so its captures do not need to be unwind-safe.
-pub(crate) type LifecycleHook = AssertUnwindSafe<Box<dyn Fn(LifecycleEvent<'_>) + Send + Sync>>;
+pub(crate) type LifecycleHook = AssertUnwindSafe<Arc<dyn Fn(LifecycleEvent<'_>) + Send + Sync>>;
 
 /// Pool and worker lifecycle transitions reported to [`PoolBuilder::on_lifecycle`](crate::PoolBuilder::on_lifecycle).
 ///

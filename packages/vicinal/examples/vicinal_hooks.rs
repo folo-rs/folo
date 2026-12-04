@@ -70,7 +70,7 @@ async fn main() -> Result<(), AppError> {
             }
             _ => {}
         })
-        .on_task(TaskEvents::TERMINAL, {
+        .on_task(TaskEvents::FINISHED, {
             let completed = Arc::clone(&completed);
             move |event| {
                 if let TaskEvent::Finished {
@@ -78,8 +78,8 @@ async fn main() -> Result<(), AppError> {
                     ..
                 } = event
                 {
-                    // Relaxed ordering suffices: `drop(pool)` joins all workers before the main
-                    // thread reads the final count.
+                    // Relaxed ordering suffices: `await`ing the task handles and `drop(pool)`
+                    // both establish happens-before before the main thread reads the final count.
                     completed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -116,6 +116,7 @@ async fn main() -> Result<(), AppError> {
 
     println!(
         "total returned tasks counted by on_task: {}",
+        // Relaxed ordering suffices because `drop(pool)` joined all workers that wrote to it.
         completed.load(Ordering::Relaxed)
     );
     Ok(())

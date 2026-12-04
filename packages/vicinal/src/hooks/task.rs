@@ -2,6 +2,7 @@
 
 use std::ops::{BitOr, BitOrAssign};
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 use crate::hooks::WorkerEvent;
 use crate::worker_policy::WorkerGroupId;
@@ -10,7 +11,7 @@ use crate::worker_policy::WorkerGroupId;
 ///
 /// The callback is only invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic),
 /// so its captures do not need to be unwind-safe.
-pub(crate) type TaskHook = AssertUnwindSafe<Box<dyn Fn(TaskEvent<'_>) + Send + Sync>>;
+pub(crate) type TaskHook = AssertUnwindSafe<Arc<dyn Fn(TaskEvent<'_>) + Send + Sync>>;
 
 /// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).
 ///
@@ -20,6 +21,10 @@ pub(crate) type TaskHook = AssertUnwindSafe<Box<dyn Fn(TaskEvent<'_>) + Send + S
 #[non_exhaustive]
 pub enum TaskEvent<'a> {
     /// The task was admitted into its worker group's queue.
+    ///
+    /// Delivered on the submitting thread after the queue lock is released. Because a worker
+    /// may dequeue and start the task as soon as the lock is released, this event can arrive
+    /// concurrently with or after [`TaskEvent::Started`].
     Admitted {
         /// Metadata for the admitted task.
         task: TaskInfo<'a>,

@@ -310,8 +310,10 @@ impl PoolBuilder {
     /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
     ///
     /// Hooks are purely observational: any panic raised by the callback is caught, logged via
-    /// [`tracing`], and discarded without poisoning the pool. The callback is released after
-    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
+    /// [`tracing`], and discarded without poisoning the pool. Shutdown detaches the registration
+    /// after [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
+    /// [`Scheduler`] clones do not keep it alive; captures retained by an in-flight or reserved
+    /// delivery are destroyed when that delivery finishes.
     ///
     /// By default, no lifecycle hook is configured. Repeated calls replace the callback.
     #[must_use]
@@ -319,7 +321,7 @@ impl PoolBuilder {
         mut self,
         callback: impl Fn(LifecycleEvent<'_>) + Send + Sync + 'static,
     ) -> Self {
-        self.hooks.lifecycle = Some(AssertUnwindSafe(Box::new(callback)));
+        self.hooks.lifecycle = Some(AssertUnwindSafe(Arc::new(callback)));
         self
     }
 
@@ -329,9 +331,10 @@ impl PoolBuilder {
     /// task event callbacks and clears any previously configured task hook.
     ///
     /// Hooks are purely observational: any panic raised by the callback is caught, logged via
-    /// [`tracing`], and discarded without poisoning the pool or altering task outcomes. The
-    /// callback is released after [`LifecycleEvent::PoolStopped`] is delivered, or when
-    /// [`Self::build`] fails.
+    /// [`tracing`], and discarded without poisoning the pool or altering task outcomes. Shutdown
+    /// detaches the registration after [`LifecycleEvent::PoolStopped`] is delivered, or when
+    /// [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it alive; captures
+    /// retained by an in-flight or reserved delivery are destroyed when that delivery finishes.
     ///
     /// By default, no task hook is configured. Repeated calls replace the callback and mask.
     #[must_use]
@@ -340,22 +343,20 @@ impl PoolBuilder {
         events: TaskEvents,
         callback: impl Fn(TaskEvent<'_>) + Send + Sync + 'static,
     ) -> Self {
-        if events.is_empty() {
-            self.hooks.task_events = TaskEvents::NONE;
-            self.hooks.task = None;
-        } else {
-            self.hooks.task_events = events;
-            self.hooks.task = Some(AssertUnwindSafe(Box::new(callback)));
-        }
+        self.hooks.task =
+            crate::hooks::TaskHookConfig::new(events, AssertUnwindSafe(Arc::new(callback)));
         self
     }
 
-    /// Registers a per-task observer factory invoked on the submitting thread for each task.
+    /// Registers a per-task observer factory invoked on the submitting thread once routing
+    /// selects a worker group for a submission.
     ///
-    /// When the factory returns `Some(observer)`, Vicinal moves that observer with the task to
-    /// the executing worker, calls [`TaskObserver::started`] before running the task closure
-    /// (keeping the returned worker-local [`TaskObserver::Guard`] alive across execution),
-    /// and calls [`TaskObserver::finished`] once with the task's terminal disposition (including
+    /// Submissions rejected before group selection (such as clean-shutdown fast rejection or a
+    /// panicking policy selection) do not invoke the factory. When the factory returns
+    /// `Some(observer)`, Vicinal moves that observer with the task to the executing worker, calls
+    /// [`TaskObserver::started`] before running the task closure (keeping the returned
+    /// worker-local [`TaskObserver::Guard`] alive across execution), and calls
+    /// [`TaskObserver::finished`] once with the task's terminal disposition (including
     /// [`TaskObserverEnd::NotAdmitted`](crate::hooks::TaskObserverEnd::NotAdmitted) and
     /// [`TaskObserverEnd::Cancelled`](crate::hooks::TaskObserverEnd::Cancelled)). Returning
     /// `None` opts the task out of stateful observation; independent [`Self::on_task`]
@@ -373,7 +374,7 @@ impl PoolBuilder {
         mut self,
         factory: impl Fn(TaskSubmission<'_>) -> Option<O> + Send + Sync + 'static,
     ) -> Self {
-        self.hooks.observer_factory = Some(AssertUnwindSafe(Box::new(move |submission| {
+        self.hooks.observer_factory = Some(AssertUnwindSafe(Arc::new(move |submission| {
             factory(submission)
                 .map(|observer| -> Box<dyn ErasedTaskObserver> { Box::new(observer) })
         })));
@@ -466,7 +467,14 @@ impl fmt::Debug for PoolBuilder {
             .field("has_policy", &self.policy.is_some())
             .field("has_thread_init", &self.thread_init.is_some())
             .field("has_lifecycle_hook", &self.hooks.lifecycle.is_some())
-            .field("task_events", &self.hooks.task_events)
+            .field(
+                "task_events",
+                &self
+                    .hooks
+                    .task
+                    .as_ref()
+                    .map_or(TaskEvents::NONE, |config| config.events),
+            )
             .field("has_task_hook", &self.hooks.task.is_some())
             .field("has_task_observer", &self.hooks.observer_factory.is_some())
             .field("eager", &self.eager)

@@ -4,22 +4,27 @@ Hook storage lives in `PoolHooks` on `PoolRuntime` under `src/hooks/`.
 
 ## Storage and fast path
 
-`PoolHooks` keeps two lock-free fast-path indicators (`task_event_mask: AtomicU8` and
-`has_observer_factory: AtomicBool`) alongside a `Mutex<PoolHooksSlots>` holding the optional
-`Arc` callbacks (`lifecycle`, `task`, and `observer_factory`).
+`PoolHooks` keeps lock-free fast-path indicators (`has_lifecycle: AtomicBool`,
+`task_event_mask: AtomicU8`, and `has_observer_factory: AtomicBool`) alongside independent
+per-slot mutexes holding the optional `Arc` callbacks (`lifecycle`, `task`, and
+`observer_factory`). Separate slot locks ensure that cloning or releasing one hook kind never
+contends with another, and Vicinal always releases the slot lock before invoking or dropping a
+cloned callback.
 
 * On every task submission, `Scheduler` reads `task_event_mask` and `has_observer_factory`
   with `Ordering::Relaxed`. When both are empty (the default), submission takes the standard
   `TaskWrapper` path with no extra task allocation, mutex acquisition, or wrapper overhead.
 * When only `TaskEvents::ADMITTED` is enabled and no observer factory is installed, submission
-  still uses the standard task wrapper, retains the `Arc<TaskHook>` before `enqueue_result`,
-  and emits `TaskEvent::Admitted` directly after `enqueue_result` returns
-  `Ok(AdmissionOutcome::Admitted)` so concurrent shutdown cannot drop the registration in
-  between.
-* When any worker-side task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a per-task
+  still uses the standard task wrapper, retains the `Arc` task callback before
+  `enqueue_result`, and emits `TaskEvent::Admitted` directly after admission succeeds so
+  concurrent shutdown cannot detach the registration in between.
+* When any post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a per-task
   observer is active, `Scheduler` wraps the task body in `ObservedTask<B>`, which is stored
-  inline inside the same heterogeneous `infinity_pool` task slot. Only a non-`None`
-  `TaskObserver` adds a single `Box<dyn ErasedTaskObserver>` allocation.
+  inline inside the same heterogeneous `infinity_pool` task slot. `ObservedTask` also retains
+  the `CANCELLED` callback when enabled so admitted-task cancellation still delivers
+  `TaskEvent::Cancelled` even if concurrent shutdown detaches the registry while an observer is
+  finishing. Only a non-`None` `TaskObserver` adds a single `Box<dyn ErasedTaskObserver>`
+  allocation.
 
 ## Admission tracking and deterministic happens-before
 
@@ -58,13 +63,23 @@ is logged via `tracing::error!` and disposed of through `PanicFailures` without 
 pool.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears all three callback slots under
-the mutex. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`,
+their respective slot mutexes, dropping each taken callback outside the lock behind panic
+containment. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`,
 `release_thread_init()` runs first so a panicking initializer destructor still emits
-`PoolPoisoned`, followed by `notify_pool_stopped()` and `release_hooks()`. On failed builds,
-`runtime_build_error()` calls `release_thread_init()` before `release_hooks()`, and
-`PoolInner::drop()` acts as a final safety net.
+`PoolPoisoned`, followed by `notify_pool_stopped()` and `release_hooks()`. On infrastructure
+failure, `PoolRuntime::fail` and `fail_for_submission` retain the lifecycle callback before
+publishing `poisoned = true` so concurrent shutdown cannot detach `PoolPoisoned` in between.
+On failed builds, `runtime_build_error()` calls `release_thread_init()` before
+`release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
 
-Built-in lazy policies register new groups with `WorkerGroups::add_without_notify` inside their
-route `OnceLock`, then call `WorkerGroups::notify_group_added` and start workers after the
-`OnceLock` publishes the route. This orders `GroupAdded` before `WorkerReady` while allowing
-reentrant submissions from `GroupAdded` without deadlocking route initialization.
+Built-in and custom policies both register new groups through `WorkerGroups::add`. When a
+lifecycle hook is configured, `PoolInner::select_group` enters a thread-local
+`DeferredGroupAddedGuard` scope for the duration of `BoundPolicy::select_group`. Any group
+added during that call defers its `GroupAdded` callback until `select_group` returns normally
+(after any policy-internal route lock or `OnceLock` has published the route), while an unwind
+from `select_group` aborts deferred delivery instead of invoking user code during unwinding.
+Each group tracks completion of its `GroupAdded` notification with a condition variable;
+workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::signal_shutdown`
+wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without
+deadlock. Pools without a lifecycle hook bypass both the thread-local deferral scope and the
+worker gate.

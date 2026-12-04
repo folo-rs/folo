@@ -1151,9 +1151,227 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
 }
 
 #[test]
+fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
+    #[derive(Debug)]
+    struct LazySpawnPolicy {
+        group: OnceLock<WorkerGroupId>,
+    }
+
+    impl WorkerPolicy for LazySpawnPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for LazySpawnPolicy {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            *self.group.get_or_init(|| {
+                let group = groups.add("lazy-drop-group");
+                let worker = group.add_worker();
+                thread::spawn(move || worker.run());
+                group.id()
+            })
+        }
+    }
+
+    let pool_slot: Arc<Mutex<Option<Pool>>> = Arc::new(Mutex::new(None));
+    let group_added_ran = Arc::new(AtomicBool::new(false));
+    let worker_ready_ran = Arc::new(AtomicBool::new(false));
+
+    let pool = Pool::builder()
+        .name("group-added-drops-pool")
+        .worker_policy(LazySpawnPolicy {
+            group: OnceLock::new(),
+        })
+        .on_lifecycle({
+            let pool_slot = Arc::clone(&pool_slot);
+            let group_added_ran = Arc::clone(&group_added_ran);
+            let worker_ready_ran = Arc::clone(&worker_ready_ran);
+            move |event| match event {
+                LifecycleEvent::GroupAdded(_) => {
+                    group_added_ran.store(true, Ordering::Relaxed);
+                    // Dropping the pool from inside `GroupAdded` must wake the worker waiting on
+                    // the group-added gate so shutdown completes without deadlocking.
+                    drop(pool_slot.lock().unwrap().take());
+                }
+                LifecycleEvent::WorkerReady(_) => {
+                    worker_ready_ran.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        })
+        .build()
+        .unwrap();
+
+    let scheduler = pool.scheduler();
+    *pool_slot.lock().unwrap() = Some(pool);
+
+    // Submitting triggers `select_group`, which adds the group and starts the worker; the
+    // deferred `GroupAdded` callback then drops the pool cleanly.
+    let _handle = scheduler.spawn(|| 1);
+
+    assert!(group_added_ran.load(Ordering::Relaxed));
+    assert!(!worker_ready_ran.load(Ordering::Relaxed));
+}
+
+#[test]
+fn select_group_panic_after_group_add_does_not_invoke_group_added() {
+    #[derive(Debug)]
+    struct AddThenPanicPolicy;
+
+    impl WorkerPolicy for AddThenPanicPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for AddThenPanicPolicy {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            let _group = groups.add("aborted-group");
+            panic!("select_group boom after add");
+        }
+    }
+
+    let group_added_count = Arc::new(AtomicUsize::new(0));
+    let poisoned_count = Arc::new(AtomicUsize::new(0));
+
+    let pool = Pool::builder()
+        .name("select-group-panic")
+        .worker_policy(AddThenPanicPolicy)
+        .on_lifecycle({
+            let group_added_count = Arc::clone(&group_added_count);
+            let poisoned_count = Arc::clone(&poisoned_count);
+            move |event| match event {
+                LifecycleEvent::GroupAdded(_) => {
+                    group_added_count.fetch_add(1, Ordering::Relaxed);
+                }
+                LifecycleEvent::PoolPoisoned(_) => {
+                    poisoned_count.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        })
+        .build()
+        .unwrap();
+
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(pool.scheduler().spawn(|| 1));
+    }));
+    assert!(panic_result.is_err());
+    assert!(pool.is_poisoned());
+    drop(pool);
+
+    assert_eq!(group_added_count.load(Ordering::Relaxed), 0);
+    assert_eq!(poisoned_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn post_admission_trace_panic_delivers_admitted_and_cancelled_without_workers() {
+    use std::fmt::Display;
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct PanickingDescription;
+
+    impl Display for PanickingDescription {
+        fn fmt(&self, _f: &mut Formatter<'_>) -> FmtResult {
+            panic!("description display boom");
+        }
+    }
+
+    #[derive(Debug)]
+    struct WorkerFreePanickingDescriptionPolicy {
+        group: OnceLock<WorkerGroupId>,
+    }
+
+    impl WorkerPolicy for WorkerFreePanickingDescriptionPolicy {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            let group = context.groups().add(PanickingDescription);
+            self.group.set(group.id()).unwrap();
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for WorkerFreePanickingDescriptionPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            *self.group.get().unwrap()
+        }
+    }
+
+    struct FormattingVisitor;
+
+    impl Visit for FormattingVisitor {
+        fn record_debug(&mut self, _field: &Field, value: &dyn Debug) {
+            drop(format!("{value:?}"));
+        }
+    }
+
+    struct FormattingSubscriber;
+
+    impl Subscriber for FormattingSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut FormattingVisitor);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    let admitted_count = Arc::new(AtomicUsize::new(0));
+    let cancelled_count = Arc::new(AtomicUsize::new(0));
+
+    let pool = Pool::builder()
+        .name("post-admission-trace-panic")
+        .worker_policy(WorkerFreePanickingDescriptionPolicy {
+            group: OnceLock::new(),
+        })
+        .on_task(TaskEvents::ADMITTED | TaskEvents::CANCELLED, {
+            let admitted_count = Arc::clone(&admitted_count);
+            let cancelled_count = Arc::clone(&cancelled_count);
+            move |event| match event {
+                TaskEvent::Admitted { .. } => {
+                    admitted_count.fetch_add(1, Ordering::Relaxed);
+                }
+                TaskEvent::Cancelled { .. } => {
+                    cancelled_count.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        })
+        .build()
+        .unwrap();
+
+    let panic_result = tracing::subscriber::with_default(FormattingSubscriber, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(pool.scheduler().spawn(|| 42));
+        }))
+    });
+    assert!(panic_result.is_err());
+    assert!(pool.is_poisoned());
+    drop(pool);
+
+    assert_eq!(admitted_count.load(Ordering::Relaxed), 1);
+    assert_eq!(cancelled_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() {
-    use std::sync::OnceLock;
-    use std::sync::mpsc;
+    use std::sync::{OnceLock, mpsc};
     use std::thread;
 
     use vicinal::Scheduler;

@@ -14,6 +14,9 @@ pub(crate) use lifecycle::LifecycleHook;
 pub use lifecycle::{GroupEvent, LifecycleEvent, PoolEvent, WorkerEvent};
 pub(crate) use observer::{ErasedTaskObserver, TaskObserverFactory};
 pub use observer::{TaskObserver, TaskObserverEnd, TaskSubmission};
-pub(crate) use registry::{PoolHooks, PoolHooksConfig, RetainedTaskHook, contain_hook_panic};
+pub(crate) use registry::{
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskHookConfig,
+    contain_hook_panic, invoke_retained_task_cancelled,
+};
 pub(crate) use task::TaskHook;
 pub use task::{TaskEvent, TaskEvents, TaskInfo, TaskKind, TaskOutcome, TaskPriority};

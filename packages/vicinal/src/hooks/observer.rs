@@ -1,6 +1,7 @@
 //! Per-task stateful observer trait and submission metadata.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 use crate::hooks::{TaskKind, TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic};
 use crate::worker_policy::WorkerGroupId;
@@ -10,7 +11,7 @@ use crate::worker_policy::WorkerGroupId;
 /// Invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic), so its
 /// captures do not need to be unwind-safe.
 pub(crate) type TaskObserverFactory = AssertUnwindSafe<
-    Box<dyn Fn(TaskSubmission<'_>) -> Option<Box<dyn ErasedTaskObserver>> + Send + Sync>,
+    Arc<dyn Fn(TaskSubmission<'_>) -> Option<Box<dyn ErasedTaskObserver>> + Send + Sync>,
 >;
 
 /// Submission-time metadata passed to [`PoolBuilder::observe_tasks`](crate::PoolBuilder::observe_tasks).

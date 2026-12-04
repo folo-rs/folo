@@ -4,7 +4,7 @@ use std::any::type_name;
 use std::fmt::{self, Debug, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tracing::error;
 
@@ -17,24 +17,41 @@ use crate::pool_inner::POOL_LOG_TARGET;
 use crate::task_panic::{PanicFailures, extract_panic_message};
 use crate::worker_policy::WorkerGroupId;
 
+/// Paired per-task hook callback and non-empty event mask collected on [`PoolBuilder`](crate::PoolBuilder).
+pub(crate) struct TaskHookConfig {
+    pub(crate) events: TaskEvents,
+    callback: TaskHook,
+}
+
+impl TaskHookConfig {
+    /// Returns `None` when `events` is empty so builder configuration cannot represent
+    /// partial task-hook state.
+    pub(crate) fn new(events: TaskEvents, callback: TaskHook) -> Option<Self> {
+        if events.is_empty() {
+            None
+        } else {
+            Some(Self { events, callback })
+        }
+    }
+}
+
 /// Unbuilt hook configuration collected on [`PoolBuilder`](crate::PoolBuilder).
 ///
 /// Transferred into [`PoolHooks`] when constructing [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
 #[derive(Default)]
 pub(crate) struct PoolHooksConfig {
     pub(crate) lifecycle: Option<LifecycleHook>,
-    pub(crate) task_events: TaskEvents,
-    pub(crate) task: Option<TaskHook>,
+    pub(crate) task: Option<TaskHookConfig>,
     pub(crate) observer_factory: Option<TaskObserverFactory>,
 }
 
 /// Retained task hook handle whose destructor contains panics on every exit path.
 ///
 /// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
-/// this handle, dropping the last `Arc<TaskHook>` on rejection or early error return cannot
+/// this handle, dropping the last callback reference on rejection or early error return cannot
 /// escape containment and poison the pool.
 pub(crate) struct RetainedTaskHook<'a> {
-    hook: Option<Arc<TaskHook>>,
+    hook: Option<TaskHook>,
     pool_name: &'a str,
 }
 
@@ -64,11 +81,11 @@ impl Drop for RetainedTaskHook<'_> {
 
 /// Retained lifecycle hook handle whose destructor contains panics on every exit path.
 ///
-/// Allows `PoolRuntime::complete_failure` to reserve delivery of `LifecycleEvent::PoolPoisoned`
-/// before running tracing or queue-drain cleanup that may race with or reentrantly trigger
-/// pool shutdown and hook detachment.
+/// Allows `PoolRuntime::fail` and `PoolRuntime::fail_for_submission` to reserve delivery of
+/// `LifecycleEvent::PoolPoisoned` before publishing poison and running cleanup that may race
+/// with or reentrantly trigger pool shutdown and hook detachment.
 pub(crate) struct RetainedLifecycleHook<'a> {
-    hook: Option<Arc<LifecycleHook>>,
+    hook: Option<LifecycleHook>,
     pool_name: &'a str,
 }
 
@@ -95,7 +112,7 @@ impl Drop for RetainedLifecycleHook<'_> {
 
 /// Shared runtime hook registry owned by [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
 ///
-/// Stores `Arc`-wrapped callback slots behind short-lived mutexes alongside lock-free
+/// Stores `Arc`-backed callback slots behind short-lived mutexes alongside lock-free
 /// presence flags so turning off task observation adds no per-task allocation, registry lock
 /// acquisition, or observer wrapper to ordinary submission. After the pool stops,
 /// [`release`](Self::release) detaches the callback slots so idle
@@ -105,22 +122,22 @@ pub(crate) struct PoolHooks {
     // construction and cleared when hooks are released after shutdown.
     has_lifecycle: AtomicBool,
 
-    // Guards the `Arc<LifecycleHook>` slot only long enough to clone the handle or take it
+    // Guards the `LifecycleHook` slot only long enough to clone the handle or take it
     // during shutdown release. The callback itself is never invoked while holding this lock.
-    lifecycle: Mutex<Option<Arc<LifecycleHook>>>,
+    lifecycle: Mutex<Option<LifecycleHook>>,
 
     // Fast-path bitmask of subscribed `TaskEvents`. Zero when no task hook is configured or
     // after shutdown release, allowing unhooked submissions to skip all task-hook overhead.
     task_event_mask: AtomicU8,
 
-    // Guards the `Arc<TaskHook>` slot only long enough to clone or take it during shutdown.
-    task: Mutex<Option<Arc<TaskHook>>>,
+    // Guards the `TaskHook` slot only long enough to clone or take it during shutdown.
+    task: Mutex<Option<TaskHook>>,
 
     // Fast-path flag indicating whether `observer_factory` is currently populated.
     has_observer_factory: AtomicBool,
 
-    // Guards the `Arc<TaskObserverFactory>` slot only long enough to clone or take it on stop.
-    observer_factory: Mutex<Option<Arc<TaskObserverFactory>>>,
+    // Guards the `TaskObserverFactory` slot only long enough to clone or take it on stop.
+    observer_factory: Mutex<Option<TaskObserverFactory>>,
 
     // Ensures `PoolStopped` is emitted at most once even if `Pool::drop` retries shutdown
     // cleanup after a panic.
@@ -131,21 +148,25 @@ impl PoolHooks {
     pub(crate) fn new(config: PoolHooksConfig) -> Self {
         let has_lifecycle = config.lifecycle.is_some();
         let (task_mask, task) = match config.task {
-            Some(hook) if !config.task_events.is_empty() => {
-                (config.task_events.bits(), Some(Arc::new(hook)))
-            }
-            _ => (0, None),
+            Some(task_config) => (task_config.events.bits(), Some(task_config.callback)),
+            None => (0, None),
         };
         let has_observer_factory = config.observer_factory.is_some();
         Self {
             has_lifecycle: AtomicBool::new(has_lifecycle),
-            lifecycle: Mutex::new(config.lifecycle.map(Arc::new)),
+            lifecycle: Mutex::new(config.lifecycle),
             task_event_mask: AtomicU8::new(task_mask),
             task: Mutex::new(task),
             has_observer_factory: AtomicBool::new(has_observer_factory),
-            observer_factory: Mutex::new(config.observer_factory.map(Arc::new)),
+            observer_factory: Mutex::new(config.observer_factory),
             stopped_notified: AtomicBool::new(false),
         }
+    }
+
+    /// Returns whether a lifecycle callback is currently registered.
+    pub(crate) fn has_lifecycle(&self) -> bool {
+        // Relaxed suffices: hooks are fixed at construction and cleared on shutdown release.
+        self.has_lifecycle.load(Ordering::Relaxed)
     }
 
     /// Invokes the configured task observer factory.
@@ -170,8 +191,10 @@ impl PoolHooks {
             let guard = self
                 .observer_factory
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().map(Arc::clone)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .as_ref()
+                .map(|factory| AssertUnwindSafe(Arc::clone(&factory.0)))
         }?;
         // Keep the Arc outside the invocation boundary so a panicking capture destructor on
         // the last reference cannot double-panic during unwind or discard a returned observer.
@@ -201,22 +224,25 @@ impl PoolHooks {
         &self,
         pool_name: &'a str,
     ) -> Option<RetainedTaskHook<'a>> {
-        if !self.task_event_mask().contains(TaskEvents::ADMITTED) {
-            return None;
-        }
-        let guard = self
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map(|hook| RetainedTaskHook {
-            hook: Some(Arc::clone(hook)),
-            pool_name,
-        })
+        self.clone_task_hook(TaskEvents::ADMITTED)
+            .map(|hook| RetainedTaskHook {
+                hook: Some(hook),
+                pool_name,
+            })
+    }
+
+    /// Clones the subscribed task hook if `TaskEvents::CANCELLED` is currently enabled.
+    ///
+    /// Stored on `ObservedTask` before queue admission so an admitted task that is later
+    /// cancelled during submission-failure cleanup still delivers `TaskEvent::Cancelled` even
+    /// if concurrent pool shutdown detaches the registry while a stateful observer is running.
+    pub(crate) fn retain_cancelled_task_hook(&self) -> Option<TaskHook> {
+        self.clone_task_hook(TaskEvents::CANCELLED)
     }
 
     /// Clones the lifecycle hook if one is currently installed.
     ///
-    /// Used by infrastructure-failure completion to preserve `PoolPoisoned` delivery across
+    /// Used by infrastructure-failure publication to preserve `PoolPoisoned` delivery across
     /// concurrent or reentrant pool shutdown.
     pub(crate) fn retain_lifecycle_hook<'a>(
         &self,
@@ -228,9 +254,9 @@ impl PoolHooks {
         let guard = self
             .lifecycle
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().map(|hook| RetainedLifecycleHook {
-            hook: Some(Arc::clone(hook)),
+            hook: Some(AssertUnwindSafe(Arc::clone(&hook.0))),
             pool_name,
         })
     }
@@ -299,18 +325,10 @@ impl PoolHooks {
         });
     }
 
-    /// Emits `LifecycleEvent::PoolPoisoned` if a lifecycle hook is installed.
-    #[cfg(test)]
-    pub(crate) fn notify_pool_poisoned(&self, pool_name: &str) {
-        self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name))
-        });
-    }
-
     /// Emits `LifecycleEvent::PoolStopped` at most once if a lifecycle hook is installed.
     pub(crate) fn notify_pool_stopped(&self, pool_name: &str) {
-        // Relaxed is sufficient for deduplication: only shutdown paths call this after all
-        // workers have exited and joined.
+        // Relaxed is sufficient for deduplication: shutdown calls this only after pool-tracked
+        // worker participation has ended (all participating workers have left `Worker::run()`).
         if self.stopped_notified.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -330,34 +348,24 @@ impl PoolHooks {
         self.task_event_mask.store(0, Ordering::Relaxed);
         self.has_observer_factory.store(false, Ordering::Relaxed);
 
-        let lifecycle = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(lifecycle) = lifecycle {
-            contain_hook_panic(pool_name, "drop lifecycle hook", || drop(lifecycle));
-        }
+        release_slot(&self.lifecycle, pool_name, "drop lifecycle hook");
+        release_slot(&self.task, pool_name, "drop task hook");
+        release_slot(
+            &self.observer_factory,
+            pool_name,
+            "drop task observer factory",
+        );
+    }
 
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            contain_hook_panic(pool_name, "drop task hook", || drop(task));
+    /// Clones the task hook if `flag` is currently enabled in the subscription mask.
+    fn clone_task_hook(&self, flag: TaskEvents) -> Option<TaskHook> {
+        if !self.task_event_mask().contains(flag) {
+            return None;
         }
-
-        let observer_factory = self
-            .observer_factory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(observer_factory) = observer_factory {
-            contain_hook_panic(pool_name, "drop task observer factory", || {
-                drop(observer_factory);
-            });
-        }
+        let guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|hook| AssertUnwindSafe(Arc::clone(&hook.0)))
     }
 
     /// Shared dispatcher for per-task hooks.
@@ -371,17 +379,7 @@ impl PoolHooks {
         pool_name: &'a str,
         build_event: impl FnOnce() -> TaskEvent<'a>,
     ) {
-        if !self.task_event_mask().contains(flag) {
-            return;
-        }
-        let hook = {
-            let guard = self
-                .task
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().map(Arc::clone)
-        };
-        if let Some(hook) = hook {
+        if let Some(hook) = self.clone_task_hook(flag) {
             invoke_task_hook(hook, pool_name, build_event);
         }
     }
@@ -406,8 +404,10 @@ impl PoolHooks {
             let guard = self
                 .lifecycle
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().map(Arc::clone)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .as_ref()
+                .map(|hook| AssertUnwindSafe(Arc::clone(&hook.0)))
         };
         if let Some(hook) = hook {
             contain_hook_panic(pool_name, "on_lifecycle", || {
@@ -420,9 +420,31 @@ impl PoolHooks {
     }
 }
 
+/// Detaches one callback slot under its lock and drops any detached handle outside the lock
+/// inside a panic boundary.
+fn release_slot<T>(slot: &Mutex<Option<T>>, pool_name: &str, hook_kind: &str) {
+    let detached = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(detached) = detached {
+        contain_hook_panic(pool_name, hook_kind, || drop(detached));
+    }
+}
+
+/// Invokes a retained task hook for `TaskEvent::Cancelled` and drops it in a separate boundary.
+pub(crate) fn invoke_retained_task_cancelled(
+    hook: TaskHook,
+    pool_name: &str,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+    kind: TaskKind,
+) {
+    invoke_task_hook(hook, pool_name, || TaskEvent::Cancelled {
+        task: TaskInfo::new(pool_name, group_id, priority, kind),
+    });
+}
+
 /// Invokes a cloned task hook and releases its `Arc` in separate panic boundaries.
 fn invoke_task_hook<'a>(
-    hook: Arc<TaskHook>,
+    hook: TaskHook,
     pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
@@ -486,38 +508,71 @@ mod tests {
         let lifecycle_calls = Arc::new(AtomicUsize::new(0));
         let task_calls = Arc::new(AtomicUsize::new(0));
         let config = PoolHooksConfig {
-            lifecycle: Some(AssertUnwindSafe(Box::new({
+            lifecycle: Some(AssertUnwindSafe(Arc::new({
                 let lifecycle_calls = Arc::clone(&lifecycle_calls);
                 move |_| {
                     lifecycle_calls.fetch_add(1, Ordering::Relaxed);
                 }
             }))),
-            task_events: TaskEvents::ADMITTED,
-            task: Some(AssertUnwindSafe(Box::new({
-                let task_calls = Arc::clone(&task_calls);
-                move |_| {
-                    task_calls.fetch_add(1, Ordering::Relaxed);
-                }
-            }))),
+            task: TaskHookConfig::new(
+                TaskEvents::ADMITTED,
+                AssertUnwindSafe(Arc::new({
+                    let task_calls = Arc::clone(&task_calls);
+                    move |_| {
+                        task_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+            ),
             observer_factory: None,
         };
         let hooks = Arc::new(PoolHooks::new(config));
+
+        // Deterministic pre-release observation establishes that both callbacks are active before
+        // racing with `release()`.
+        hooks
+            .retain_lifecycle_hook("test")
+            .expect("lifecycle hook is installed before release")
+            .notify_pool_poisoned();
+        assert_eq!(lifecycle_calls.load(Ordering::Relaxed), 1);
+
+        let runtime =
+            crate::PoolRuntime::new(0, "test".to_owned(), None, PoolHooksConfig::default());
+        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let group_id = groups.add("test").id();
+
+        hooks
+            .retain_admitted_task_hook("test")
+            .expect("task hook is installed before release")
+            .notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+        assert_eq!(task_calls.load(Ordering::Relaxed), 1);
 
         let dispatcher = thread::spawn({
             let hooks = Arc::clone(&hooks);
             move || {
                 for _ in 0..4 {
-                    hooks.notify_pool_poisoned("test");
-                    let _ = hooks.retain_admitted_task_hook("test");
+                    if let Some(hook) = hooks.retain_lifecycle_hook("test") {
+                        hook.notify_pool_poisoned();
+                    }
+                    if let Some(hook) = hooks.retain_admitted_task_hook("test") {
+                        hook.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+                    }
                 }
             }
         });
         hooks.release("test");
         dispatcher.join().unwrap();
 
+        let lifecycle_after_release = lifecycle_calls.load(Ordering::Relaxed);
+        let task_after_release = task_calls.load(Ordering::Relaxed);
+        assert!((1..=5).contains(&lifecycle_after_release));
+        assert!((1..=5).contains(&task_after_release));
         assert!(hooks.task_event_mask().is_empty());
+        assert!(hooks.retain_lifecycle_hook("test").is_none());
         assert!(hooks.retain_admitted_task_hook("test").is_none());
-        assert!(lifecycle_calls.load(Ordering::Relaxed) <= 4);
-        assert_eq!(task_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            lifecycle_calls.load(Ordering::Relaxed),
+            lifecycle_after_release
+        );
+        assert_eq!(task_calls.load(Ordering::Relaxed), task_after_release);
     }
 }
