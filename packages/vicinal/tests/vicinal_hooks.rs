@@ -577,6 +577,8 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
     }
 
     impl TaskObserver for ContextObserver {
+        type Guard<'a> = ();
+
         fn started(&mut self, _worker: WorkerEvent<'_>) {
             self.trace.lock().unwrap().push("observer_started");
             ACTIVE_CORRELATION.set(self.correlation);
@@ -664,6 +666,8 @@ struct OutcomeObserver {
 }
 
 impl TaskObserver for OutcomeObserver {
+    type Guard<'a> = ();
+
     fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
     fn finished(self, outcome: TaskObserverEnd) {
@@ -974,6 +978,8 @@ fn task_observer_panics_are_contained_without_poisoning() {
     struct PanickingObserver;
 
     impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
         fn started(&mut self, _worker: WorkerEvent<'_>) {
             panic!("observer started panic");
         }
@@ -1003,4 +1009,139 @@ fn task_observer_panics_are_contained_without_poisoning() {
 
     assert_eq!(block_on(pool2.scheduler().spawn(|| 99)).unwrap(), 99);
     drop(pool2);
+}
+
+#[test]
+fn task_observer_holds_non_send_borrowing_guard_across_execution() {
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+    use std::thread::{self, ThreadId};
+
+    struct LocalGuard<'a> {
+        trace: &'a Mutex<Vec<&'static str>>,
+        worker_tid: ThreadId,
+        _span_guard: tracing::span::Entered<'a>,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Drop for LocalGuard<'_> {
+        fn drop(&mut self) {
+            assert_eq!(thread::current().id(), self.worker_tid);
+            self.trace.lock().unwrap().push("guard_drop");
+        }
+    }
+
+    struct BorrowingSpanObserver {
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        span: tracing::Span,
+    }
+
+    impl TaskObserver for BorrowingSpanObserver {
+        type Guard<'a> = LocalGuard<'a>;
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+            self.trace.lock().unwrap().push("started");
+            LocalGuard {
+                trace: &self.trace,
+                worker_tid: thread::current().id(),
+                _span_guard: self.span.enter(),
+                _not_send: PhantomData,
+            }
+        }
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Returned);
+            self.trace.lock().unwrap().push("finished");
+        }
+    }
+
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let processors = SystemHardware::current().processors();
+    let pool = Pool::builder()
+        .name("non-send-guard")
+        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+        .eager(processors)
+        .observe_tasks({
+            let trace = Arc::clone(&trace);
+            move |_| {
+                Some(BorrowingSpanObserver {
+                    trace: Arc::clone(&trace),
+                    span: tracing::info_span!("observed_task"),
+                })
+            }
+        })
+        .build()
+        .unwrap();
+
+    let result = block_on(pool.scheduler().spawn({
+        let trace = Arc::clone(&trace);
+        move || {
+            trace.lock().unwrap().push("body");
+            123
+        }
+    }))
+    .unwrap();
+    assert_eq!(result, 123);
+    drop(pool);
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["started", "body", "guard_drop", "finished"]
+    );
+}
+
+#[test]
+fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
+    use std::marker::PhantomData;
+    use std::rc::Rc;
+
+    struct PanickingLocalGuard(PhantomData<Rc<()>>);
+
+    impl Drop for PanickingLocalGuard {
+        fn drop(&mut self) {
+            panic!("guard drop panic");
+        }
+    }
+
+    struct PanickingGuardObserver {
+        outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+    }
+
+    impl TaskObserver for PanickingGuardObserver {
+        type Guard<'a> = PanickingLocalGuard;
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+            PanickingLocalGuard(PhantomData)
+        }
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            self.outcomes.lock().unwrap().push(outcome);
+        }
+    }
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let processors = SystemHardware::current().processors();
+    let pool = Pool::builder()
+        .name("panicking-guard-drop")
+        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+        .eager(processors)
+        .observe_tasks({
+            let outcomes = Arc::clone(&outcomes);
+            move |_| {
+                Some(PanickingGuardObserver {
+                    outcomes: Arc::clone(&outcomes),
+                })
+            }
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(block_on(pool.scheduler().spawn(|| 7)).unwrap(), 7);
+    assert_eq!(block_on(pool.scheduler().spawn(|| 8)).unwrap(), 8);
+    drop(pool);
+
+    assert_eq!(
+        *outcomes.lock().unwrap(),
+        vec![TaskObserverEnd::Returned, TaskObserverEnd::Returned]
+    );
 }

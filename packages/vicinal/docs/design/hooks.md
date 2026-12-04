@@ -66,12 +66,16 @@ configured task hook.
 observer overhead. Returning `Some(observer)` attaches a `TaskObserver` (`Send + 'static`) to
 that individual task:
 
-* `TaskObserver::started(&mut self, worker: WorkerEvent<'_>)` runs on the worker thread
-  immediately before the task closure executes.
+* `TaskObserver::started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>` runs on the
+  worker thread immediately before the task closure executes. The returned worker-local
+  `Guard<'_>` does not need to be `Send` (so observers can return `tracing::span::Entered<'_>`
+  or `tracing::span::EnteredSpan`), stays alive on the worker stack while the task closure
+  executes, and drops on that same thread before `finished` runs.
 * `TaskObserver::finished(self, outcome: TaskObserverEnd)` is guaranteed to run exactly once
   for every created observer with `Returned`, `Panicked`, `Cancelled`, or `NotAdmitted`
   (when the task was rejected after factory creation, such as during a concurrent shutdown).
 
 When both `on_task` and `observe_tasks` are configured, execution is bracketed in LIFO order:
-`on_task(Started)` runs before `observer.started()`, and `observer.finished()` runs before
-`on_task(Finished)` (and before `on_task(Cancelled)` on cancellation).
+`on_task(Started)` runs before `observer.started()`, and after the worker-local guard drops,
+`observer.finished()` runs before `on_task(Finished)` (and before `on_task(Cancelled)` on
+cancellation).

@@ -353,7 +353,8 @@ impl PoolBuilder {
     /// Registers a per-task observer factory invoked on the submitting thread for each task.
     ///
     /// When the factory returns `Some(observer)`, Vicinal moves that observer with the task to
-    /// the executing worker, calls [`TaskObserver::started`] before running the task closure,
+    /// the executing worker, calls [`TaskObserver::started`] before running the task closure
+    /// (keeping the returned worker-local [`TaskObserver::Guard`] alive across execution),
     /// and calls [`TaskObserver::finished`] once with the task's terminal disposition (including
     /// [`TaskObserverEnd::NotAdmitted`](crate::hooks::TaskObserverEnd::NotAdmitted) and
     /// [`TaskObserverEnd::Cancelled`](crate::hooks::TaskObserverEnd::Cancelled)). Returning
@@ -361,9 +362,10 @@ impl PoolBuilder {
     /// subscriptions remain unaffected.
     ///
     /// Hooks are purely observational: any panic raised by the factory, by [`TaskObserver`]
-    /// methods, or by dropping an observer is caught, logged via [`tracing`], and discarded
-    /// without poisoning the pool or altering task outcomes. The factory registration is detached
-    /// after [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
+    /// methods, by dropping [`TaskObserver::Guard`], or by dropping an observer is caught, logged
+    /// via [`tracing`], and discarded without poisoning the pool or altering task outcomes. The
+    /// factory registration is detached after [`LifecycleEvent::PoolStopped`] is delivered, or
+    /// when [`Self::build`] fails.
     ///
     /// By default, no observer factory is configured. Repeated calls replace the factory.
     #[must_use]

@@ -2,7 +2,7 @@
 
 use std::panic::AssertUnwindSafe;
 
-use crate::hooks::{TaskKind, TaskOutcome, TaskPriority, WorkerEvent};
+use crate::hooks::{TaskKind, TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic};
 use crate::worker_policy::WorkerGroupId;
 
 /// Type-erased observer factory stored in [`PoolHooks`](crate::hooks::PoolHooks).
@@ -99,13 +99,32 @@ impl From<TaskOutcome> for TaskObserverEnd {
 /// attach per-task state—such as a `tracing::Span`, start timestamp, or correlation handle—at
 /// submission time and bracket execution on the worker thread without external map lookups.
 ///
+/// [`started`](Self::started) returns a worker-local [`Guard`](Self::Guard) that stays alive on
+/// the worker stack while the task closure executes and drops on that same thread before
+/// [`finished`](Self::finished) runs. Because [`Guard`](Self::Guard) is not required to be
+/// [`Send`], observers can return thread-affine guards such as `tracing::span::Entered<'_>`
+/// (borrowing from `&self`) or `tracing::span::EnteredSpan`.
+///
 /// Every observer returned by the factory is guaranteed to receive [`finished`](Self::finished)
 /// exactly once, whether the task runs, is cancelled, or is rejected before admission. Any panic
-/// raised by [`started`](Self::started), [`finished`](Self::finished), or dropping the observer
-/// is caught, logged via [`tracing`], and discarded without poisoning the pool.
+/// raised by [`started`](Self::started), dropping [`Guard`](Self::Guard),
+/// [`finished`](Self::finished), or dropping the observer is caught, logged via [`tracing`], and
+/// discarded without poisoning the pool.
 pub trait TaskObserver: Send + 'static {
+    /// Worker-local guard held on the worker thread while the task closure executes.
+    ///
+    /// Does not require [`Send`], enabling thread-affine guards such as
+    /// `tracing::span::Entered<'_>` or `tracing::span::EnteredSpan`. Use `type Guard<'a> = ();`
+    /// when no worker-local guard is needed.
+    type Guard<'a>
+    where
+        Self: 'a;
+
     /// Invoked on the worker thread immediately before the task closure executes.
-    fn started(&mut self, worker: WorkerEvent<'_>);
+    ///
+    /// The returned guard stays alive on the worker thread across the task closure and drops
+    /// before [`finished`](Self::finished) runs.
+    fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>;
 
     /// Invoked once when the task reaches its terminal disposition.
     ///
@@ -117,13 +136,24 @@ pub trait TaskObserver: Send + 'static {
 
 /// Internal object-safe bridge allowing `ObservedTask` to store any [`TaskObserver`].
 pub(crate) trait ErasedTaskObserver: Send + 'static {
-    fn started(&mut self, worker: WorkerEvent<'_>);
+    /// Invokes [`TaskObserver::started`] behind panic containment, executes `body` while holding
+    /// the returned worker-local guard on the stack, and drops the guard behind panic containment.
+    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut());
+
     fn finished(self: Box<Self>, outcome: TaskObserverEnd);
 }
 
 impl<T: TaskObserver> ErasedTaskObserver for T {
-    fn started(&mut self, worker: WorkerEvent<'_>) {
-        TaskObserver::started(self, worker);
+    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
+        // Keep `guard` on the worker stack across `body()` so `!Send` and borrowing guards
+        // (`T::Guard<'_>`) require no extra heap allocation and always drop on the worker thread.
+        let guard = contain_hook_panic(pool_name, "TaskObserver::started", || {
+            TaskObserver::started(self, worker)
+        });
+        body();
+        contain_hook_panic(pool_name, "TaskObserver::Guard::drop", || {
+            drop(guard);
+        });
     }
 
     fn finished(self: Box<Self>, outcome: TaskObserverEnd) {

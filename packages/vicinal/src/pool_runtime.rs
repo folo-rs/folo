@@ -190,16 +190,19 @@ impl PoolRuntime {
             .create_task_observer(&self.pool_name, group_id, priority, kind)
     }
 
-    /// Invokes `TaskObserver::started` behind panic containment, borrowing the observer so the
-    /// task retains ownership for its terminal callback.
+    /// Invokes `TaskObserver::started` behind panic containment, runs `body` while holding the
+    /// returned worker-local guard on the stack, and drops the guard behind panic containment.
     pub(crate) fn run_observer_started(
         &self,
         observer: &mut dyn ErasedTaskObserver,
         group_id: WorkerGroupId,
+        body: &mut dyn FnMut(),
     ) {
-        contain_hook_panic(&self.pool_name, "TaskObserver::started", || {
-            observer.started(WorkerEvent::new(&self.pool_name, group_id));
-        });
+        observer.run_started(
+            &self.pool_name,
+            WorkerEvent::new(&self.pool_name, group_id),
+            body,
+        );
     }
 
     /// Invokes `TaskObserver::finished` behind panic containment, transferring the owned box to

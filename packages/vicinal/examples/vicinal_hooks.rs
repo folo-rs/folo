@@ -19,6 +19,8 @@ struct TimingObserver {
 }
 
 impl TaskObserver for TimingObserver {
+    type Guard<'a> = ();
+
     fn started(&mut self, worker: WorkerEvent<'_>) {
         let now = Instant::now();
         let wait = now.saturating_duration_since(self.created_at);

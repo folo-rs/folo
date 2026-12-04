@@ -325,28 +325,41 @@ impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
         let scheduling_delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
         SCHEDULING_DELAY_MS.with(|event| event.observe_millis(scheduling_delay));
 
-        // Bracketing order: flat `on_task(Started)` outer, per-task `observer.started()` inner.
+        // Bracketing order: flat `on_task(Started)` outer, per-task `observer.started()` inner,
+        // holding the observer's worker-local guard on the stack across body execution.
         this.runtime
             .notify_task_started(*this.group_id, *this.priority, B::KIND);
+
+        let mut result_slot = None;
+        let mut metric_result = Ok(());
+        let mut execute_body = || {
+            let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
+            let body = this
+                .body
+                .take()
+                .expect("body was checked to be present before execution");
+            result_slot = Some(body.run());
+
+            // Contain any panic in execution-time metric recording so the observer guard,
+            // terminal hooks, and result delivery still complete before propagating.
+            metric_result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+                EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+            }));
+        };
+
         if let Some(observer) = this.observer.as_deref_mut() {
-            this.runtime.run_observer_started(observer, *this.group_id);
+            this.runtime
+                .run_observer_started(observer, *this.group_id, &mut execute_body);
+        } else {
+            execute_body();
         }
 
-        let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
-        let body = this
-            .body
-            .take()
-            .expect("body was checked to be present before execution");
-        let (outcome, completion) = body.run();
+        let (outcome, completion) =
+            result_slot.expect("execute_body runs once whether or not an observer is attached");
 
-        // Contain any panic in execution-time metric recording so terminal hooks and result
-        // delivery still complete before propagating the infrastructure failure.
-        let metric_result = panic::catch_unwind(AssertUnwindSafe(|| {
-            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
-            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
-        }));
-
-        // LIFO teardown: per-task `observer.finished()` inner, flat `on_task(Finished)` outer.
+        // LIFO teardown: observer guard already dropped, then `observer.finished()` inner,
+        // then flat `on_task(Finished)` outer.
         if let Some(observer) = this.observer.take() {
             this.runtime
                 .run_observer_finished(observer, TaskObserverEnd::from(outcome));

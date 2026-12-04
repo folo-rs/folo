@@ -33,12 +33,14 @@ queue, then returns `Ok(AdmissionOutcome::Admitted)` once admitted or
 
 * On execution (`VicinalTask::call`), `ObservedTask` keeps `body` intact across scheduling-delay
   metric preparation so a panic before execution falls through to `PinnedDrop` cancellation. It
-  then invokes `on_task(Started)` and `observer.started(worker)`, takes `body` and runs it
-  inside `catch_unwind`, captures any execution-time metric panic so terminal hooks and result
-  delivery still run first, invokes `observer.finished(Returned | Panicked)` and
-  `on_task(Finished)`, and only then runs `B::finish(completion)` (sending joined results or
-  logging and discarding fire-and-forget panic payloads). Callers awaiting `JoinHandle`
-  therefore observe all terminal hooks already completed.
+  then invokes `on_task(Started)` and delegates execution through
+  `ErasedTaskObserver::run_started`, which runs `observer.started(worker)` behind panic
+  containment, holds the concrete `T::Guard<'_>` on the worker stack with no extra heap
+  allocation while `body.run()` and execution-time metric observation execute, and drops the
+  guard behind panic containment before returning. Any execution-time metric panic is held until
+  after `observer.finished(Returned | Panicked)`, `on_task(Finished)`, and `B::finish(completion)`
+  (sending joined results or logging and discarding fire-and-forget panic payloads) complete.
+  Callers awaiting `JoinHandle` therefore observe all terminal hooks already completed.
 * On drop (`PinnedDrop::drop`), if `body` is still `Some`:
   * If `admitted` is true, `ObservedTask` invokes `observer.finished(Cancelled)` and
     `on_task(Cancelled)` before `body.cancel()` delivers `Err(TaskError::cancelled(...))`.
