@@ -409,9 +409,17 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
                     this.runtime
                         .notify_task_cancelled(*this.group_id, *this.priority, B::KIND);
                 }
-            } else if let Some(observer) = this.observer.take() {
-                this.runtime
-                    .run_observer_finished(observer, TaskObserverEnd::NotAdmitted);
+            } else {
+                if let Some(observer) = this.observer.take() {
+                    this.runtime
+                        .run_observer_finished(observer, TaskObserverEnd::NotAdmitted);
+                }
+                // Release the unused `Cancelled` hook behind containment before `body.cancel()`
+                // so a panic in a fire-and-forget capture's destructor cannot unwind into an
+                // uncontained hook drop.
+                if let Some(hook) = this.cancelled_hook.take() {
+                    contain_hook_panic(this.runtime.pool_name(), "drop task hook", || drop(hook));
+                }
             }
             body.cancel();
         }

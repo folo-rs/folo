@@ -1216,8 +1216,12 @@ fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
 
 #[test]
 fn select_group_panic_after_group_add_does_not_invoke_group_added() {
+    use std::thread::{self, JoinHandle};
+
     #[derive(Debug)]
-    struct AddThenPanicPolicy;
+    struct AddThenPanicPolicy {
+        worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    }
 
     impl WorkerPolicy for AddThenPanicPolicy {
         fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
@@ -1227,23 +1231,38 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
 
     impl BoundPolicy for AddThenPanicPolicy {
         fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
-            let _group = groups.add("aborted-group");
+            let group = groups.add("aborted-group");
+            let worker = group.add_worker();
+            *self.worker_handle.lock().unwrap() = Some(thread::spawn(move || worker.run()));
             panic!("select_group boom after add");
         }
     }
 
+    let worker_handle = Arc::new(Mutex::new(None));
     let group_added_count = Arc::new(AtomicUsize::new(0));
+    let worker_ready_count = Arc::new(AtomicUsize::new(0));
+    let worker_leaving_count = Arc::new(AtomicUsize::new(0));
     let poisoned_count = Arc::new(AtomicUsize::new(0));
 
     let pool = Pool::builder()
         .name("select-group-panic")
-        .worker_policy(AddThenPanicPolicy)
+        .worker_policy(AddThenPanicPolicy {
+            worker_handle: Arc::clone(&worker_handle),
+        })
         .on_lifecycle({
             let group_added_count = Arc::clone(&group_added_count);
+            let worker_ready_count = Arc::clone(&worker_ready_count);
+            let worker_leaving_count = Arc::clone(&worker_leaving_count);
             let poisoned_count = Arc::clone(&poisoned_count);
             move |event| match event {
                 LifecycleEvent::GroupAdded(_) => {
                     group_added_count.fetch_add(1, Ordering::Relaxed);
+                }
+                LifecycleEvent::WorkerReady(_) => {
+                    worker_ready_count.fetch_add(1, Ordering::Relaxed);
+                }
+                LifecycleEvent::WorkerLeaving(_) => {
+                    worker_leaving_count.fetch_add(1, Ordering::Relaxed);
                 }
                 LifecycleEvent::PoolPoisoned(_) => {
                     poisoned_count.fetch_add(1, Ordering::Relaxed);
@@ -1259,9 +1278,20 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
     }));
     assert!(panic_result.is_err());
     assert!(pool.is_poisoned());
+    // The worker spawned before the panic must wake from the aborted notification and exit
+    // cleanly without emitting `WorkerReady` or `WorkerLeaving` for the unannounced group.
+    worker_handle
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
     drop(pool);
 
     assert_eq!(group_added_count.load(Ordering::Relaxed), 0);
+    assert_eq!(worker_ready_count.load(Ordering::Relaxed), 0);
+    assert_eq!(worker_leaving_count.load(Ordering::Relaxed), 0);
     assert_eq!(poisoned_count.load(Ordering::Relaxed), 1);
 }
 
@@ -1428,4 +1458,84 @@ fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() 
     assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
     reentrant_rx.recv().unwrap();
     drop(pool);
+}
+
+#[test]
+fn nested_eager_pool_construction_in_select_group_does_not_deadlock() {
+    use std::sync::OnceLock;
+    use std::thread;
+
+    #[derive(Debug)]
+    struct NestedEagerPoolPolicy {
+        inner_group_added: Arc<AtomicUsize>,
+    }
+
+    #[derive(Debug)]
+    struct BoundNestedEagerPoolPolicy {
+        group: OnceLock<WorkerGroupId>,
+        inner_pool: OnceLock<Pool>,
+        inner_group_added: Arc<AtomicUsize>,
+    }
+
+    impl WorkerPolicy for NestedEagerPoolPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(BoundNestedEagerPoolPolicy {
+                group: OnceLock::new(),
+                inner_pool: OnceLock::new(),
+                inner_group_added: self.inner_group_added,
+            })
+        }
+    }
+
+    impl BoundPolicy for BoundNestedEagerPoolPolicy {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            *self.group.get_or_init(|| {
+                // Building an unrelated eager, hook-enabled pool inside `select_group` must
+                // notify its own `GroupAdded` immediately rather than deferring into the outer
+                // pool's frame (which would deadlock eager worker-readiness waiting).
+                let inner_group_added = Arc::clone(&self.inner_group_added);
+                let inner = Pool::builder()
+                    .name("nested-inner")
+                    .on_lifecycle(move |event| {
+                        if let LifecycleEvent::GroupAdded(_) = event {
+                            inner_group_added.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                    .build()
+                    .unwrap();
+                assert_eq!(block_on(inner.scheduler().spawn(|| 7)).unwrap(), 7);
+                self.inner_pool.set(inner).unwrap();
+
+                let group = groups.add("outer-lazy");
+                let worker = group.add_worker();
+                thread::spawn(move || worker.run());
+                group.id()
+            })
+        }
+    }
+
+    let outer_group_added = Arc::new(AtomicUsize::new(0));
+    let inner_group_added = Arc::new(AtomicUsize::new(0));
+
+    let pool = Pool::builder()
+        .name("nested-outer")
+        .worker_policy(NestedEagerPoolPolicy {
+            inner_group_added: Arc::clone(&inner_group_added),
+        })
+        .on_lifecycle({
+            let outer_group_added = Arc::clone(&outer_group_added);
+            move |event| {
+                if let LifecycleEvent::GroupAdded(_) = event {
+                    outer_group_added.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
+    drop(pool);
+
+    assert_eq!(outer_group_added.load(Ordering::Relaxed), 1);
+    assert!(inner_group_added.load(Ordering::Relaxed) >= 1);
 }

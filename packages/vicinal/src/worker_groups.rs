@@ -25,34 +25,50 @@ struct DeferredGroupAdded {
     id: WorkerGroupId,
 }
 
+/// Active thread-local deferral frame scoped to one pool's `WorkerGroups` registry owner.
+///
+/// Tagging each frame with the selecting registry's `owner` ensures that constructing or
+/// adding groups to an unrelated pool inside `select_group` notifies immediately rather than
+/// deferring into the outer pool's batch.
+struct DeferredGroupAddedFrame {
+    owner: u64,
+    pending: Vec<DeferredGroupAdded>,
+}
+
 thread_local! {
-    // Active deferred `GroupAdded` batch for the current `PoolInner::select_group` frame on this
-    // thread. Nested frames save and restore the previous batch on the stack inside
+    // Active deferred `GroupAdded` frame for the current `PoolInner::select_group` call on this
+    // thread. Nested frames save and restore the previous frame on the stack inside
     // `DeferredGroupAddedGuard`, avoiding an outer vector allocation on the first selection.
-    static DEFERRED_GROUP_ADDED: RefCell<Option<Vec<DeferredGroupAdded>>> = const { RefCell::new(None) };
+    static DEFERRED_GROUP_ADDED: RefCell<Option<DeferredGroupAddedFrame>> = const { RefCell::new(None) };
 }
 
 /// Scoped guard that defers `LifecycleEvent::GroupAdded` callbacks emitted on the current
-/// thread until `BoundPolicy::select_group` returns and its route publication is complete.
+/// thread for a specific registry until `BoundPolicy::select_group` returns and its route
+/// publication is complete.
 ///
 /// Bound to its originating thread (`!Send`, `!Sync`) because it saves and restores
 /// thread-local deferral state.
 pub(crate) struct DeferredGroupAddedGuard {
-    previous: Option<Vec<DeferredGroupAdded>>,
+    previous: Option<DeferredGroupAddedFrame>,
     finished: bool,
     // Prevents moving the guard across threads where it would corrupt another thread's TLS slot.
     _not_send: PhantomData<*const ()>,
 }
 
 impl DeferredGroupAddedGuard {
-    /// Enters a deferral frame when a lifecycle hook is installed; returns `None` on unhooked
-    /// pools so ordinary routing performs no thread-local access.
-    pub(crate) fn enter(runtime: &PoolRuntime) -> Option<Self> {
+    /// Enters a deferral frame for `owner` when a lifecycle hook is installed; returns `None` on
+    /// unhooked pools so ordinary routing performs no thread-local access.
+    pub(crate) fn enter(runtime: &PoolRuntime, owner: u64) -> Option<Self> {
         if !runtime.has_lifecycle_hook() {
             return None;
         }
         let previous = DEFERRED_GROUP_ADDED
-            .try_with(|slot| slot.borrow_mut().replace(Vec::new()))
+            .try_with(|slot| {
+                slot.borrow_mut().replace(DeferredGroupAddedFrame {
+                    owner,
+                    pending: Vec::new(),
+                })
+            })
             .ok()?;
         Some(Self {
             previous,
@@ -69,6 +85,7 @@ impl DeferredGroupAddedGuard {
             .try_with(|slot| replace(&mut *slot.borrow_mut(), self.previous.take()))
             .ok()
             .flatten()
+            .map(|frame| frame.pending)
             .unwrap_or_default();
         for entry in pending {
             entry.state.notify_group_added(&entry.runtime, entry.id);
@@ -81,12 +98,13 @@ impl Drop for DeferredGroupAddedGuard {
         if self.finished {
             return;
         }
-        // `select_group` unwound before returning. Restore the outer frame and unblock any
-        // workers waiting for `GroupAdded` without invoking hooks before poison is published.
+        // `select_group` unwound before returning. Restore the outer frame and abort any
+        // deferred notifications so workers spawned before the panic exit without `WorkerReady`.
         let pending = DEFERRED_GROUP_ADDED
             .try_with(|slot| replace(&mut *slot.borrow_mut(), self.previous.take()))
             .ok()
             .flatten()
+            .map(|frame| frame.pending)
             .unwrap_or_default();
         for entry in pending {
             entry.state.abort_deferred_group_added();
@@ -168,14 +186,18 @@ impl WorkerGroups {
         }
 
         if needs_notification {
-            // If `add` was called inside `BoundPolicy::select_group`, defer `GroupAdded` until
-            // `select_group` returns so the policy's route publication completes first. Use
-            // `try_with` so a retained `WorkerGroups` clone used during thread-local teardown
+            // If `add` was called inside this registry's `BoundPolicy::select_group`, defer
+            // `GroupAdded` until `select_group` returns so the policy's route publication
+            // completes first. Matching on `self.inner.owner` ensures an unrelated pool built
+            // inside `select_group` notifies immediately instead of deadlocking eager startup.
+            // Use `try_with` so a retained `WorkerGroups` clone used during thread-local teardown
             // falls back to immediate notification instead of panicking.
             let deferred = DEFERRED_GROUP_ADDED
                 .try_with(|slot| {
-                    if let Some(frame) = slot.borrow_mut().as_mut() {
-                        frame.push(DeferredGroupAdded {
+                    if let Some(frame) = slot.borrow_mut().as_mut()
+                        && frame.owner == self.inner.owner
+                    {
+                        frame.pending.push(DeferredGroupAdded {
                             runtime: Arc::clone(&self.inner.runtime),
                             state: Arc::clone(&state),
                             id,
@@ -192,6 +214,11 @@ impl WorkerGroups {
         }
 
         group
+    }
+
+    /// Returns this registry's unique owner identifier for scoping thread-local deferral frames.
+    pub(crate) fn owner(&self) -> u64 {
+        self.inner.owner
     }
 
     /// Returns the number of worker groups in this registry.

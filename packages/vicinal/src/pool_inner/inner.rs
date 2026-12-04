@@ -148,7 +148,10 @@ impl PoolInner {
 
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
-        let defer = crate::worker_groups::DeferredGroupAddedGuard::enter(&self.runtime);
+        let defer = crate::worker_groups::DeferredGroupAddedGuard::enter(
+            &self.runtime,
+            self.groups.owner(),
+        );
         let group_id = self
             .policy
             .as_deref()

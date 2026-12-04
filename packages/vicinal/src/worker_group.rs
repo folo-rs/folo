@@ -638,8 +638,10 @@ enum GroupAddedState {
     Pending,
     /// Notification is currently running on the creator/selecting thread.
     Notifying,
-    /// Notification finished or was aborted by unwind; workers may proceed.
+    /// Notification completed (or no lifecycle hook was configured when the group was created).
     Done,
+    /// Selection unwound before `GroupAdded` ran; workers exit without emitting `WorkerReady`.
+    Aborted,
 }
 
 /// Owns the queues and shared state of one worker group.
@@ -757,18 +759,25 @@ impl WorkerGroupState {
         self.finish_group_added_notification();
     }
 
-    /// Marks a deferred `GroupAdded` notification complete without invoking the hook.
+    /// Marks a deferred `GroupAdded` notification aborted without invoking the hook.
     ///
-    /// Called when `BoundPolicy::select_group` unwinds so no worker spawned before the panic
-    /// remains blocked waiting for `GroupAdded`.
+    /// Called when `BoundPolicy::select_group` unwinds so any worker spawned before the panic
+    /// wakes and exits without emitting `WorkerReady` or `WorkerLeaving` for the unannounced group.
     pub(crate) fn abort_deferred_group_added(&self) {
-        self.finish_group_added_notification();
+        let mut state = self
+            .group_added_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *state == GroupAddedState::Pending {
+            *state = GroupAddedState::Aborted;
+            self.group_added_changed.notify_all();
+        }
     }
 
-    /// Waits until `GroupAdded` completes or shutdown interrupts startup.
+    /// Waits until `GroupAdded` completes, is aborted, or shutdown interrupts startup.
     ///
-    /// Returns `true` when `GroupAdded` has completed and `false` when shutdown interrupted
-    /// the wait before notification finished.
+    /// Returns `true` when `GroupAdded` has completed and `false` when shutdown or selection
+    /// unwind aborted startup before notification finished.
     pub(crate) fn wait_for_group_added(&self, runtime: &PoolRuntime) -> bool {
         if self.group_added_done.load(Ordering::Acquire) {
             return true;
@@ -777,16 +786,21 @@ impl WorkerGroupState {
             .group_added_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while *state != GroupAddedState::Done {
-            if self.shutdown_flag.load(Ordering::Acquire) || runtime.is_shutdown() {
-                return false;
+        loop {
+            match *state {
+                GroupAddedState::Done => return true,
+                GroupAddedState::Aborted => return false,
+                GroupAddedState::Pending | GroupAddedState::Notifying => {
+                    if self.shutdown_flag.load(Ordering::Acquire) || runtime.is_shutdown() {
+                        return false;
+                    }
+                    state = self
+                        .group_added_changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
             }
-            state = self
-                .group_added_changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
         }
-        true
     }
 
     fn finish_group_added_notification(&self) {
