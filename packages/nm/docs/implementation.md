@@ -24,11 +24,13 @@ low-precision clock. Event handles remain single-threaded so observation can use
 mutation without synchronization overhead on the hot path.
 
 Registration connects a thread-local event handle to process-wide reporting by event name
-and histogram configuration. Per-thread uniqueness prevents ambiguous ownership of a local
-registration. Cross-thread registrations with the same name are merged only when their
-configurations are compatible. Thread teardown merges compatible observations into compact
-archives and retains incompatible configurations separately, allowing report collection to
-enforce the public configuration contract without panicking from a destructor.
+and histogram configuration. The global registry records the canonical histogram buckets from
+the first registration of each event name and applies them to every subsequent registration of
+that name across all threads, ignoring later metadata. On a given thread, duplicate pull
+registrations share one observation bag, while each push registration receives its own global
+bag so distinct pushers do not overwrite one another during `copy_from`. Thread teardown merges
+all of a thread's observations into a single process-wide archive map, which is always compatible
+because every bag for an event name shares its canonical buckets.
 
 ## Publishing models
 
@@ -44,10 +46,9 @@ responsibility.
 ## Report assembly
 
 Report collection snapshots registered report-visible storage, groups snapshots by event
-name, validates compatible histogram configuration, and combines their count, sum, and
-bucket counts. The resulting event metrics are sorted by name to make human-readable output
-deterministic. Reports own their snapshots, so callers can inspect or render them without
-holding registry access.
+name, and combines their count, sum, and bucket counts. The resulting event metrics are sorted
+by name to make human-readable output deterministic. Reports own their snapshots, so callers
+can inspect or render them without holding registry access.
 
 ## API contract validation
 

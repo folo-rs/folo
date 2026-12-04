@@ -248,8 +248,7 @@ impl Publisher {
     ///
     /// # Panics
     ///
-    /// Panics if nm report collection finds incompatible configurations for the same event, or
-    /// if successive collections contain different histogram bucket counts for one event.
+    /// Panics if successive collections contain different histogram bucket counts for one event.
     ///
     /// # Reentrancy
     ///

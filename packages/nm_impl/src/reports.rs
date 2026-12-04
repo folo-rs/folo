@@ -37,10 +37,6 @@ impl Report {
     /// let report = Report::collect();
     /// println!("{report}");
     /// ```
-    ///
-    /// # Panics
-    ///
-    /// Panics if the same event is registered on different threads with a different configuration.
     #[must_use]
     pub fn collect() -> Self {
         Self::collect_from(&GLOBAL_REGISTRY)
@@ -50,16 +46,14 @@ impl Report {
         let mut event_name_to_merged_snapshot: HashMap<EventName, ObservationBagSnapshot> =
             HashMap::default();
 
-        registry.inspect(|observation_bags| {
-            for (event_name, observation_bag) in observation_bags {
-                if let Some(existing_snapshot) =
-                    event_name_to_merged_snapshot.get_mut(event_name.as_ref())
-                {
-                    existing_snapshot.merge_from_observations(observation_bag);
-                } else {
-                    event_name_to_merged_snapshot
-                        .insert(event_name.clone(), observation_bag.snapshot());
-                }
+        registry.inspect(|event_name, observation_bag| {
+            if let Some(existing_snapshot) =
+                event_name_to_merged_snapshot.get_mut(event_name.as_ref())
+            {
+                existing_snapshot.merge_from_observations(observation_bag);
+            } else {
+                event_name_to_merged_snapshot
+                    .insert(event_name.clone(), observation_bag.snapshot());
             }
         });
 
@@ -626,14 +620,14 @@ mod tests {
     #![allow(clippy::indexing_slicing, reason = "Panicking is acceptable in tests.")]
 
     use std::panic::{RefUnwindSafe, UnwindSafe};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
     use std::thread;
 
     use static_assertions::assert_impl_all;
-    use testing::{assert_panics, with_watchdog};
+    use testing::with_watchdog;
 
     use super::*;
-    use crate::{LocalEventRegistry, ObservationBagSync, Observations};
+    use crate::{LocalEventRegistry, Observations};
 
     assert_impl_all!(Report: UnwindSafe, RefUnwindSafe);
     assert_impl_all!(EventMetrics: UnwindSafe, RefUnwindSafe);
@@ -814,9 +808,8 @@ mod tests {
 
             thread::scope(|scope| {
                 let worker = scope.spawn(|| {
-                    let observations = Arc::new(ObservationBagSync::new(&[]));
                     let local_registry = LocalEventRegistry::new(&registry);
-                    local_registry.register(EVENT_NAME.into(), Arc::clone(&observations));
+                    let observations = local_registry.register_pull(EVENT_NAME.into(), &[]);
 
                     checkpoint.wait();
                     for _ in 0..OBSERVATION_COUNT {
@@ -853,36 +846,47 @@ mod tests {
     }
 
     #[test]
-    fn collection_rejects_incompatible_archived_configurations() {
+    fn collection_merges_cross_thread_differing_buckets_using_first_configuration() {
         with_watchdog(|| {
-            const EVENT_NAME: &str = "incompatible_archived_report";
+            const EVENT_NAME: &str = "merged_differing_buckets_report";
             const FIRST_BUCKETS: &[Magnitude] = &[10];
             const SECOND_BUCKETS: &[Magnitude] = &[10, 20];
 
             let registry = GlobalEventRegistry::new();
             thread::scope(|scope| {
-                for buckets in [FIRST_BUCKETS, SECOND_BUCKETS] {
-                    let registry = &registry;
-                    scope
-                        .spawn(move || {
-                            let observations = Arc::new(ObservationBagSync::new(buckets));
-                            let local_registry = LocalEventRegistry::new(registry);
-                            local_registry.register(EVENT_NAME.into(), observations);
-                        })
-                        .join()
-                        .unwrap();
-                }
+                scope
+                    .spawn(|| {
+                        let local_registry = LocalEventRegistry::new(&registry);
+                        let observations =
+                            local_registry.register_pull(EVENT_NAME.into(), FIRST_BUCKETS);
+                        observations.insert(5, 1);
+                    })
+                    .join()
+                    .unwrap();
+
+                scope
+                    .spawn(|| {
+                        let local_registry = LocalEventRegistry::new(&registry);
+                        let observations =
+                            local_registry.register_pull(EVENT_NAME.into(), SECOND_BUCKETS);
+                        observations.insert(15, 1);
+                    })
+                    .join()
+                    .unwrap();
             });
 
-            assert_panics(|| {
-                _ = Report::collect_from(&registry);
-            });
+            let report = Report::collect_from(&registry);
+            let metrics = report
+                .events()
+                .find(|event| event.name() == EVENT_NAME)
+                .unwrap();
 
-            let mut retained_configurations = 0;
-            registry.inspect(|observation_bags| {
-                retained_configurations += usize::from(observation_bags.contains_key(EVENT_NAME));
-            });
-            assert_eq!(retained_configurations, 2);
+            assert_eq!(metrics.count(), 2);
+            assert_eq!(metrics.sum(), 20);
+
+            let histogram = metrics.histogram().unwrap();
+            let buckets: Vec<_> = histogram.buckets().collect();
+            assert_eq!(buckets, [(10, 1), (Magnitude::MAX, 1)]);
         });
     }
 

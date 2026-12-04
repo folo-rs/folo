@@ -16,10 +16,11 @@ Event names use the `big_medium_small_units` convention. A runtime discriminator
 the name together with the property and unit it describes, so reports remain interpretable
 without external naming context.
 
-Event handles are single-threaded. A multithreaded application creates an identically
-configured handle on each observing thread; reports combine those observations by event
-name. Event names may be constructed at runtime, but each unique name can be registered
-only once per thread. Registering the same name again on that thread panics.
+Event handles are single-threaded. A multithreaded application creates a handle on each
+observing thread; reports combine observations by event name. Event names may be constructed at
+runtime. Duplicate registrations of the same event name (on the same thread or across threads)
+are accepted and merged into the same event: the first registration establishes the event's
+metadata (including histogram buckets), and later registrations' metadata is ignored.
 
 ## Histograms
 
@@ -51,8 +52,7 @@ Observation does not panic for mathematical overflow or underflow. Instantaneous
 cumulative values near integer limits may yield unspecified metric values, so callers keep
 expected workloads away from those limits.
 
-Registration may panic for invalid event configuration. Report collection panics when
-matching event names from different threads have incompatible configurations.
+Registration may panic for invalid event configuration.
 
 The [implementation guide](implementation.md) describes how the `nm` package family
 realizes these behaviors.
