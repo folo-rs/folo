@@ -1493,9 +1493,12 @@ fn nested_eager_pool_construction_in_select_group_does_not_deadlock() {
                 // Building an unrelated eager, hook-enabled pool inside `select_group` must
                 // notify its own `GroupAdded` immediately rather than deferring into the outer
                 // pool's frame (which would deadlock eager worker-readiness waiting).
+                let processors = SystemHardware::current().processors();
                 let inner_group_added = Arc::clone(&self.inner_group_added);
                 let inner = Pool::builder()
                     .name("nested-inner")
+                    .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+                    .eager(processors)
                     .on_lifecycle(move |event| {
                         if let LifecycleEvent::GroupAdded(_) = event {
                             inner_group_added.fetch_add(1, Ordering::Relaxed);
@@ -1503,6 +1506,9 @@ fn nested_eager_pool_construction_in_select_group_does_not_deadlock() {
                     })
                     .build()
                     .unwrap();
+                // Eager build must have already delivered the inner pool's `GroupAdded` while
+                // the outer `select_group` deferral frame is still active.
+                assert_eq!(self.inner_group_added.load(Ordering::Relaxed), 1);
                 assert_eq!(block_on(inner.scheduler().spawn(|| 7)).unwrap(), 7);
                 self.inner_pool.set(inner).unwrap();
 
