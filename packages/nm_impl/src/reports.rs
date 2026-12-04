@@ -891,6 +891,56 @@ mod tests {
     }
 
     #[test]
+    fn collection_merges_duplicate_push_registrations_before_and_after_teardown() {
+        const EVENT_NAME: &str = "merged_duplicate_push_report";
+        const FIRST_BUCKETS: &[Magnitude] = &[10, 50];
+        const SECOND_BUCKETS: &[Magnitude] = &[1, 2, 3];
+
+        let registry = GlobalEventRegistry::new();
+        let local_registry = LocalEventRegistry::new(&registry);
+
+        let first = local_registry.register_push(EVENT_NAME.into(), FIRST_BUCKETS);
+        let second = local_registry.register_push(EVENT_NAME.into(), SECOND_BUCKETS);
+
+        first.insert(5, 1);
+        second.insert(25, 1);
+
+        let live_report = Report::collect_from(&registry);
+        let live_metrics = live_report
+            .events()
+            .find(|event| event.name() == EVENT_NAME)
+            .unwrap();
+        assert_eq!(live_metrics.count(), 2);
+        assert_eq!(live_metrics.sum(), 30);
+        assert_eq!(
+            live_metrics
+                .histogram()
+                .unwrap()
+                .buckets()
+                .collect::<Vec<_>>(),
+            [(10, 1), (50, 1), (Magnitude::MAX, 0)]
+        );
+
+        drop(local_registry);
+
+        let archived_report = Report::collect_from(&registry);
+        let archived_metrics = archived_report
+            .events()
+            .find(|event| event.name() == EVENT_NAME)
+            .unwrap();
+        assert_eq!(archived_metrics.count(), 2);
+        assert_eq!(archived_metrics.sum(), 30);
+        assert_eq!(
+            archived_metrics
+                .histogram()
+                .unwrap()
+                .buckets()
+                .collect::<Vec<_>>(),
+            [(10, 1), (50, 1), (Magnitude::MAX, 0)]
+        );
+    }
+
+    #[test]
     fn report_display_contains_expected_events() {
         let event1 = EventMetrics {
             name: "event1".to_string().into(),

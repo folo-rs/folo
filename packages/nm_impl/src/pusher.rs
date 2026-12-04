@@ -352,7 +352,15 @@ mod tests {
         let second_global =
             Arc::clone(&second_pusher.push_registry.borrow().first().unwrap().global);
 
-        assert_eq!(first_global.snapshot().count, ONE_OBSERVATION as u64);
-        assert_eq!(second_global.snapshot().count, ONE_OBSERVATION as u64);
+        let first_snapshot = first_global.snapshot();
+        let second_snapshot = second_global.snapshot();
+
+        assert_eq!(first_snapshot.count, ONE_OBSERVATION as u64);
+        assert_eq!(first_snapshot.sum, 5);
+        assert_eq!(first_snapshot.bucket_counts.as_ref(), [1, 0]);
+
+        assert_eq!(second_snapshot.count, ONE_OBSERVATION as u64);
+        assert_eq!(second_snapshot.sum, 25);
+        assert_eq!(second_snapshot.bucket_counts.as_ref(), [0, 1]);
     }
 }
