@@ -765,7 +765,7 @@ fn task_observer_reports_not_admitted_outcome() {
 #[test]
 fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
     let scheduler_slot: Arc<OnceLock<vicinal::Scheduler>> = Arc::new(OnceLock::new());
-    let reentrant_done = Arc::new(AtomicBool::new(false));
+    let (reentrant_tx, reentrant_rx) = mpsc::channel();
     let events = Arc::new(Mutex::new(Vec::new()));
 
     let pool = Pool::builder()
@@ -773,16 +773,16 @@ fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
         .on_lifecycle({
             let scheduler_slot = Arc::clone(&scheduler_slot);
-            let reentrant_done = Arc::clone(&reentrant_done);
+            let reentrant_tx = Mutex::new(Some(reentrant_tx));
             let events = Arc::clone(&events);
             move |event| {
                 record_lifecycle(&events, event);
                 if matches!(event, LifecycleEvent::GroupAdded(_))
                     && let Some(scheduler) = scheduler_slot.get()
+                    && let Some(tx) = reentrant_tx.lock().unwrap().take()
                 {
-                    let reentrant_done = Arc::clone(&reentrant_done);
                     scheduler.spawn_and_forget(move || {
-                        reentrant_done.store(true, Ordering::Release);
+                        tx.send(()).unwrap();
                     });
                 }
             }
@@ -794,9 +794,10 @@ fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
     scheduler_slot.set(scheduler.clone()).unwrap();
 
     assert_eq!(block_on(scheduler.spawn(|| 42)).unwrap(), 42);
+    // Wait for the reentrant fire-and-forget task before shutting down the pool.
+    reentrant_rx.recv().unwrap();
     drop(pool);
 
-    assert!(reentrant_done.load(Ordering::Acquire));
     let recorded = events.lock().unwrap();
     let group_idx = recorded
         .iter()
@@ -922,9 +923,14 @@ fn fire_and_forget_panicking_payload_drop_still_runs_terminal_hooks() {
         .build()
         .unwrap();
 
-    pool.scheduler().spawn_and_forget(|| {
+    let (started_tx, started_rx) = mpsc::channel();
+    pool.scheduler().spawn_and_forget(move || {
+        started_tx.send(()).unwrap();
         panic_any(PanickingPayloadDrop);
     });
+    // Wait until the worker pops and starts the task so `drop(pool)` cannot
+    // drain it as `Cancelled` before it runs.
+    started_rx.recv().unwrap();
     drop(pool);
 
     assert_eq!(
