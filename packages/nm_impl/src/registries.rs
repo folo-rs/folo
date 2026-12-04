@@ -1,30 +1,18 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::thread::{self, ThreadId};
 
-use crate::{EventName, HashMap, Magnitude, ObservationBagSync};
+use crate::{EventName, HashMap, ObservationBagSync, ValidatedHistogramBuckets};
 
-// Registry code never invokes caller code while holding a write guard, so a poisoned registry
-// lock indicates an internal invariant failure.
-const ERR_POISONED_REGISTRY_LOCK: &str =
-    "registry write paths cannot panic during supported operation, so the lock cannot be poisoned";
-
-/// Maps each event name to the shared observation storage that records that event within one
-/// scope. A scope is either a single thread's pull registrations or the process-wide archive.
-type ObservationBagMap = HashMap<EventName, Arc<ObservationBagSync>>;
-
-/// The live observation bags registered on a single thread.
-///
-/// Pull registrations share one bag per event name because observations merge atomically.
-/// Push registrations each keep their own bag because `MetricsPusher::push` overwrites its
-/// global bag via `copy_from`, so sharing a bag across distinct pushers would clobber data.
-#[derive(Debug, Default)]
-struct ThreadObservationBags {
-    pull: ObservationBagMap,
-    push: Vec<(EventName, Arc<ObservationBagSync>)>,
-}
+// Registry writers establish canonical buckets before constructing bags (so archive merges stay
+// compatible) and never invoke caller code while holding a write guard.
+const ERR_POISONED_REGISTRY_LOCK: &str = concat!(
+    "registry lock poisoned; verify that canonical buckets are recorded before bag creation ",
+    "and no panicking operation runs while holding a registry write guard"
+);
 
 /// Keeps track of the events registered on a single thread, for local access only.
 ///
@@ -60,7 +48,7 @@ impl<'g> LocalEventRegistry<'g> {
     pub(crate) fn register_pull(
         &self,
         name: EventName,
-        requested_buckets: &'static [Magnitude],
+        requested_buckets: ValidatedHistogramBuckets,
     ) -> Arc<ObservationBagSync> {
         self.global_registry
             .register_pull(self.thread_id, name, requested_buckets)
@@ -74,17 +62,18 @@ impl<'g> LocalEventRegistry<'g> {
     pub(crate) fn register_push(
         &self,
         name: EventName,
-        requested_buckets: &'static [Magnitude],
+        requested_buckets: ValidatedHistogramBuckets,
     ) -> Arc<ObservationBagSync> {
         self.global_registry
             .register_push(self.thread_id, name, requested_buckets)
     }
 
+    /// Returns the number of live observation bags currently registered for this thread.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn event_count(&self) -> usize {
+    pub(crate) fn live_bag_count(&self) -> usize {
         // The global registry is authoritative for this thread's registrations.
-        self.global_registry.thread_event_count(self.thread_id)
+        self.global_registry.thread_live_bag_count(self.thread_id)
     }
 }
 
@@ -104,29 +93,6 @@ pub(crate) struct GlobalEventRegistry {
     state: RwLock<GlobalObservationBagsState>,
 }
 
-/// The mutable state of the global registry, guarded as a unit by the registry's lock.
-///
-/// It holds the canonical histogram buckets established by the first registration of each event
-/// name, the live observation bags of every currently registered thread, and a single archive map
-/// of observation bags inherited from threads that have terminated.
-#[derive(Debug)]
-struct GlobalObservationBagsState {
-    // Records the histogram bucket boundaries from the first registration of each event name in
-    // the process. Subsequent registrations (on the same or any other thread) adopt these buckets
-    // so every observation bag for an event name has an identical shape and can always be merged.
-    canonical_buckets: HashMap<EventName, &'static [Magnitude]>,
-
-    // Each thread has a separate lock so registration and teardown can locate its entries without
-    // placing synchronization on the observation hot path.
-    thread_observation_bags: HashMap<ThreadId, RwLock<ThreadObservationBags>>,
-
-    // If a thread is unregistered, its observations are merged into the archive.
-    // It is normal for threads to go away, but this must not cause data loss: observations
-    // made on past threads remain valid until the end of the process. Because all bags for an
-    // event name share the canonical bucket configuration, a single archive map suffices.
-    archived_observation_bags: ObservationBagMap,
-}
-
 impl GlobalEventRegistry {
     pub(crate) fn new() -> Self {
         Self {
@@ -134,6 +100,7 @@ impl GlobalEventRegistry {
                 canonical_buckets: HashMap::default(),
                 thread_observation_bags: HashMap::default(),
                 archived_observation_bags: HashMap::default(),
+                retained_writable_bags: Vec::new(),
             }),
         }
     }
@@ -144,7 +111,7 @@ impl GlobalEventRegistry {
         &self,
         thread_id: ThreadId,
         name: EventName,
-        requested_buckets: &'static [Magnitude],
+        requested_buckets: ValidatedHistogramBuckets,
     ) -> Arc<ObservationBagSync> {
         self.register_with(thread_id, name, requested_buckets, register_pull_core)
     }
@@ -155,7 +122,7 @@ impl GlobalEventRegistry {
         &self,
         thread_id: ThreadId,
         name: EventName,
-        requested_buckets: &'static [Magnitude],
+        requested_buckets: ValidatedHistogramBuckets,
     ) -> Arc<ObservationBagSync> {
         self.register_with(thread_id, name, requested_buckets, register_push_core)
     }
@@ -170,10 +137,10 @@ impl GlobalEventRegistry {
         &self,
         thread_id: ThreadId,
         name: EventName,
-        requested_buckets: &'static [Magnitude],
+        requested_buckets: ValidatedHistogramBuckets,
         insert: fn(
             EventName,
-            &'static [Magnitude],
+            ValidatedHistogramBuckets,
             &RwLock<ThreadObservationBags>,
         ) -> Arc<ObservationBagSync>,
     ) -> Arc<ObservationBagSync> {
@@ -216,6 +183,9 @@ impl GlobalEventRegistry {
         // with its canonical buckets, so `merge_from` cannot hit its panicking path.
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
 
+        // Compact any previously retained bags whose external handles have since been dropped.
+        Self::compact_retained_writable_bags(&mut state);
+
         let Some(removed_bags) = state.thread_observation_bags.remove(&thread_id) else {
             return;
         };
@@ -228,29 +198,37 @@ impl GlobalEventRegistry {
             .unwrap_or_else(PoisonError::into_inner);
 
         for (name, observation_bag) in removed.pull.into_iter().chain(removed.push) {
-            Self::archive_observation_bag(
-                &mut state.archived_observation_bags,
-                name,
-                observation_bag,
-            );
+            if Arc::strong_count(&observation_bag) > 1 {
+                // Another handle (for example a thread-local pusher whose destructor has not yet
+                // run) still holds this bag. Keep it separate and report-visible so a later
+                // `copy_from` cannot overwrite merged archive totals or write into a detached bag.
+                state.retained_writable_bags.push((name, observation_bag));
+            } else {
+                Self::archive_observation_bag(
+                    &mut state.archived_observation_bags,
+                    name,
+                    observation_bag,
+                );
+            }
         }
     }
 
-    /// Returns the number of registrations currently active for the given thread.
+    /// Returns the number of live observation bags currently registered for the given thread.
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn thread_event_count(&self, thread_id: ThreadId) -> usize {
+    fn thread_live_bag_count(&self, thread_id: ThreadId) -> usize {
         let state = self.state.read().unwrap();
 
         state
             .thread_observation_bags
             .get(&thread_id)
             .map_or(0, |thread_bags| {
-                let bags = thread_bags.read().unwrap();
-                bags.pull
+                let thread_bags = thread_bags.read().unwrap();
+                thread_bags
+                    .pull
                     .len()
-                    .checked_add(bags.push.len())
-                    .expect("thread registration count fits in usize")
+                    .checked_add(thread_bags.push.len())
+                    .expect("thread live bag count fits in usize")
             })
     }
 
@@ -266,19 +244,43 @@ impl GlobalEventRegistry {
         let state = self.state.read().expect(ERR_POISONED_REGISTRY_LOCK);
 
         for thread_bags in state.thread_observation_bags.values() {
-            let bags = thread_bags.read().expect(ERR_POISONED_REGISTRY_LOCK);
+            let thread_bags = thread_bags.read().expect(ERR_POISONED_REGISTRY_LOCK);
 
-            for (name, bag) in &bags.pull {
+            for (name, bag) in &thread_bags.pull {
                 f(name, bag);
             }
 
-            for (name, bag) in &bags.push {
+            for (name, bag) in &thread_bags.push {
                 f(name, bag);
             }
         }
 
+        for (name, bag) in &state.retained_writable_bags {
+            f(name, bag);
+        }
+
         for (name, bag) in &state.archived_observation_bags {
             f(name, bag);
+        }
+    }
+
+    /// Merges any retained bags whose external handles have all been dropped into the archive map.
+    fn compact_retained_writable_bags(state: &mut GlobalObservationBagsState) {
+        let mut index = 0;
+        while index < state.retained_writable_bags.len() {
+            let can_archive = state
+                .retained_writable_bags
+                .get(index)
+                .is_some_and(|(_, bag)| Arc::strong_count(bag) == 1);
+
+            if can_archive {
+                let (name, bag) = state.retained_writable_bags.swap_remove(index);
+                Self::archive_observation_bag(&mut state.archived_observation_bags, name, bag);
+            } else {
+                index = index
+                    .checked_add(1)
+                    .expect("retained bag count fits in usize");
+            }
         }
     }
 
@@ -299,30 +301,95 @@ impl GlobalEventRegistry {
     }
 }
 
+/// The mutable state of the global registry, guarded as a unit by the registry's lock.
+///
+/// It holds the canonical histogram buckets established by the first registration of each event
+/// name, the live observation bags of every currently registered thread, any bags still held by
+/// writable handles after thread teardown, and a single archive map of compacted bags.
+struct GlobalObservationBagsState {
+    // Records the histogram bucket boundaries from the first registration of each event name in
+    // the process. Subsequent registrations (on the same or any other thread) adopt these buckets
+    // so every observation bag for an event name has an identical shape and can always be merged.
+    canonical_buckets: HashMap<EventName, ValidatedHistogramBuckets>,
+
+    // Each thread has a separate lock so registration and teardown can locate its entries without
+    // placing synchronization on the observation hot path.
+    thread_observation_bags: HashMap<ThreadId, RwLock<ThreadObservationBags>>,
+
+    // If a thread is unregistered, its observations are merged into the archive once no external
+    // handle can still write to them. Because all bags for an event name share the canonical
+    // bucket configuration, a single archive map suffices.
+    archived_observation_bags: ObservationBagMap,
+
+    // Bags from unregistered threads that still have a live external handle (such as a pusher
+    // whose thread-local destructor runs after `LOCAL_REGISTRY`), kept report-visible and
+    // separate from compacted archives until those handles drop.
+    retained_writable_bags: Vec<(EventName, Arc<ObservationBagSync>)>,
+}
+
+impl fmt::Debug for GlobalObservationBagsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalObservationBagsState")
+            .field("canonical_bucket_count", &self.canonical_buckets.len())
+            .field("live_thread_count", &self.thread_observation_bags.len())
+            .field("archived_bag_count", &self.archived_observation_bags.len())
+            .field(
+                "retained_writable_bag_count",
+                &self.retained_writable_bags.len(),
+            )
+            .finish()
+    }
+}
+
+/// Maps each event name to the shared observation storage that records that event within one
+/// scope. A scope is either a single thread's pull registrations or the process-wide archive.
+type ObservationBagMap = HashMap<EventName, Arc<ObservationBagSync>>;
+
+/// The live observation bags registered on a single thread.
+///
+/// Pull registrations share one bag per event name because observations merge atomically.
+/// Push registrations each keep their own bag because `MetricsPusher::push` overwrites its
+/// global bag via `copy_from`, so sharing a bag across distinct pushers would clobber data.
+#[derive(Default)]
+struct ThreadObservationBags {
+    pull: ObservationBagMap,
+    push: Vec<(EventName, Arc<ObservationBagSync>)>,
+}
+
+impl fmt::Debug for ThreadObservationBags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadObservationBags")
+            .field("pull_bag_count", &self.pull.len())
+            .field("push_bag_count", &self.push.len())
+            .finish()
+    }
+}
+
 /// Inserts or reuses a thread's pull observation bag for `name` using the canonical `buckets`.
 fn register_pull_core(
     name: EventName,
-    buckets: &'static [Magnitude],
+    buckets: ValidatedHistogramBuckets,
     thread_bags: &RwLock<ThreadObservationBags>,
 ) -> Arc<ObservationBagSync> {
-    let mut bags = thread_bags.write().expect(ERR_POISONED_REGISTRY_LOCK);
+    let mut thread_bags = thread_bags.write().expect(ERR_POISONED_REGISTRY_LOCK);
 
     Arc::clone(
-        bags.pull
+        thread_bags
+            .pull
             .entry(name)
-            .or_insert_with(|| Arc::new(ObservationBagSync::new(buckets))),
+            .or_insert_with(|| Arc::new(ObservationBagSync::new(buckets.as_slice()))),
     )
 }
 
 /// Allocates and records a dedicated push observation bag for `name` using the canonical `buckets`.
 fn register_push_core(
     name: EventName,
-    buckets: &'static [Magnitude],
+    buckets: ValidatedHistogramBuckets,
     thread_bags: &RwLock<ThreadObservationBags>,
 ) -> Arc<ObservationBagSync> {
-    let bag = Arc::new(ObservationBagSync::new(buckets));
-    let mut bags = thread_bags.write().expect(ERR_POISONED_REGISTRY_LOCK);
-    bags.push.push((name, Arc::clone(&bag)));
+    let bag = Arc::new(ObservationBagSync::new(buckets.as_slice()));
+    let mut thread_bags = thread_bags.write().expect(ERR_POISONED_REGISTRY_LOCK);
+    thread_bags.push.push((name, Arc::clone(&bag)));
     bag
 }
 
@@ -369,10 +436,10 @@ mod tests {
         let global_registry = GlobalEventRegistry::new();
         let local_registry = LocalEventRegistry::new(&global_registry);
 
-        _ = local_registry.register_pull(TEST_EVENT_NAME.into(), &[]);
+        _ = local_registry.register_pull(TEST_EVENT_NAME.into(), ValidatedHistogramBuckets::EMPTY);
 
         // The global registry is the authoritative owner of the registration.
-        assert_eq!(local_registry.event_count(), 1);
+        assert_eq!(local_registry.live_bag_count(), 1);
         assert!(
             global_registry
                 .state
@@ -418,12 +485,18 @@ mod tests {
         let global_registry = GlobalEventRegistry::new();
         let local_registry = LocalEventRegistry::new(&global_registry);
 
-        let first = local_registry.register_pull(TEST_EVENT_NAME.into(), FIRST_BUCKETS);
-        let second = local_registry.register_pull(TEST_EVENT_NAME.into(), SECOND_BUCKETS);
+        let first = local_registry.register_pull(
+            TEST_EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+        );
+        let second = local_registry.register_pull(
+            TEST_EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+        );
 
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(second.bucket_magnitudes(), FIRST_BUCKETS);
-        assert_eq!(local_registry.event_count(), 1);
+        assert_eq!(local_registry.live_bag_count(), 1);
 
         first.insert(5, 1);
         second.insert(25, 1);
@@ -442,31 +515,99 @@ mod tests {
         let global_registry = GlobalEventRegistry::new();
         let local_registry = LocalEventRegistry::new(&global_registry);
 
-        let first = local_registry.register_push(TEST_EVENT_NAME.into(), FIRST_BUCKETS);
-        let second = local_registry.register_push(TEST_EVENT_NAME.into(), SECOND_BUCKETS);
+        let first = local_registry.register_push(
+            TEST_EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+        );
+        let second = local_registry.register_push(
+            TEST_EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+        );
 
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.bucket_magnitudes(), FIRST_BUCKETS);
-        assert_eq!(local_registry.event_count(), 2);
+        assert_eq!(local_registry.live_bag_count(), 2);
 
         first.insert(5, 1);
         second.insert(25, 1);
 
         drop(local_registry);
 
-        let mut archived = Vec::new();
+        let mut total_count = 0;
+        let mut total_sum = 0;
         global_registry.inspect(|name, observations| {
             if name == TEST_EVENT_NAME {
                 let snapshot = observations.snapshot();
-                archived.push((
-                    snapshot.bucket_magnitudes.to_vec(),
-                    snapshot.count,
-                    snapshot.sum,
-                ));
+                assert_eq!(snapshot.bucket_magnitudes, FIRST_BUCKETS);
+                total_count += snapshot.count;
+                total_sum += snapshot.sum;
             }
         });
 
-        assert_eq!(archived, [(FIRST_BUCKETS.to_vec(), 2, 30)]);
+        assert_eq!(total_count, 2);
+        assert_eq!(total_sum, 30);
+    }
+
+    #[test]
+    fn writable_push_bag_survives_registry_teardown_without_clobbering_archive() {
+        use crate::ObservationBag;
+
+        const EVENT_NAME: &str = "writable_push_after_teardown";
+        const BUCKETS: &[Magnitude] = &[10, 50];
+
+        let global_registry = GlobalEventRegistry::new();
+        let local_registry = LocalEventRegistry::new(&global_registry);
+
+        let first_global = local_registry
+            .register_push(EVENT_NAME.into(), ValidatedHistogramBuckets::new(BUCKETS));
+        let second_global = local_registry
+            .register_push(EVENT_NAME.into(), ValidatedHistogramBuckets::new(BUCKETS));
+
+        let first_local = ObservationBag::new(BUCKETS);
+        first_local.insert(5, 1);
+        first_global.copy_from(&first_local);
+
+        let second_local = ObservationBag::new(BUCKETS);
+        second_local.insert(25, 1);
+        second_global.copy_from(&second_local);
+
+        // Simulate `second_global` being released before teardown while `first_global` is still
+        // held by a pusher whose thread-local destructor runs after `LOCAL_REGISTRY` drops.
+        drop(second_global);
+        drop(local_registry);
+
+        // A final push from the still-live pusher must remain visible and not overwrite the
+        // archived observations from the other pusher.
+        first_local.insert(15, 1);
+        first_global.copy_from(&first_local);
+
+        let mut total_count = 0;
+        let mut total_sum = 0;
+        global_registry.inspect(|name, observations| {
+            if name == EVENT_NAME {
+                let snapshot = observations.snapshot();
+                total_count += snapshot.count;
+                total_sum += snapshot.sum;
+            }
+        });
+        assert_eq!(total_count, 3);
+        assert_eq!(total_sum, 45);
+
+        // Dropping the last external handle allows subsequent teardown to compact the bag.
+        drop(first_global);
+        global_registry.unregister_thread(thread::current().id());
+
+        let state = global_registry.state.read().unwrap();
+        assert!(state.retained_writable_bags.is_empty());
+        assert_eq!(
+            state
+                .archived_observation_bags
+                .get(EVENT_NAME)
+                .unwrap()
+                .snapshot()
+                .count,
+            3
+        );
     }
 
     #[test]
@@ -475,14 +616,18 @@ mod tests {
             let global_registry = GlobalEventRegistry::new();
 
             let thread1_local_registry = LocalEventRegistry::new(&global_registry);
-            _ = thread1_local_registry.register_pull(TEST_EVENT_NAME.into(), &[]);
+            _ = thread1_local_registry
+                .register_pull(TEST_EVENT_NAME.into(), ValidatedHistogramBuckets::EMPTY);
 
             thread::scope(|scope| {
                 // Registering on another thread creates a distinct live bag for the same event.
                 scope
                     .spawn(|| {
                         let thread2_local_registry = LocalEventRegistry::new(&global_registry);
-                        _ = thread2_local_registry.register_pull(TEST_EVENT_NAME.into(), &[]);
+                        _ = thread2_local_registry.register_pull(
+                            TEST_EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::EMPTY,
+                        );
 
                         let mut seen_bags: usize = 0;
 
@@ -510,7 +655,10 @@ mod tests {
                 scope
                     .spawn(|| {
                         let local_registry = LocalEventRegistry::new(&global_registry);
-                        _ = local_registry.register_pull(TEST_EVENT_NAME.into(), &[]);
+                        _ = local_registry.register_pull(
+                            TEST_EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::EMPTY,
+                        );
                     })
                     .join()
                     .unwrap();
@@ -544,8 +692,10 @@ mod tests {
                     scope.spawn(move || {
                         let local_registry = LocalEventRegistry::new(global_registry);
 
-                        _ = local_registry
-                            .register_pull(format!("concurrent_event_{index}").into(), &[]);
+                        _ = local_registry.register_pull(
+                            format!("concurrent_event_{index}").into(),
+                            ValidatedHistogramBuckets::EMPTY,
+                        );
 
                         checkpoint.wait();
                         checkpoint.wait();
@@ -586,8 +736,10 @@ mod tests {
                 scope
                     .spawn(|| {
                         let local_registry = LocalEventRegistry::new(&global_registry);
-                        let observations =
-                            local_registry.register_pull(EVENT_NAME.into(), FIRST_BUCKETS);
+                        let observations = local_registry.register_pull(
+                            EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+                        );
                         observations.insert(5, 1);
                     })
                     .join()
@@ -596,8 +748,10 @@ mod tests {
                 scope
                     .spawn(|| {
                         let local_registry = LocalEventRegistry::new(&global_registry);
-                        let observations =
-                            local_registry.register_pull(EVENT_NAME.into(), SECOND_BUCKETS);
+                        let observations = local_registry.register_pull(
+                            EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+                        );
                         assert_eq!(observations.bucket_magnitudes(), FIRST_BUCKETS);
                         observations.insert(15, 1);
                     })
@@ -605,19 +759,19 @@ mod tests {
                     .unwrap();
             });
 
-            let mut archived = Vec::new();
+            let mut total_count = 0;
+            let mut total_first_bucket = 0;
             global_registry.inspect(|name, observations| {
                 if name == EVENT_NAME {
                     let snapshot = observations.snapshot();
-                    archived.push((
-                        snapshot.bucket_magnitudes.to_vec(),
-                        snapshot.count,
-                        snapshot.bucket_counts.to_vec(),
-                    ));
+                    assert_eq!(snapshot.bucket_magnitudes, FIRST_BUCKETS);
+                    total_count += snapshot.count;
+                    total_first_bucket += snapshot.bucket_counts.first().unwrap();
                 }
             });
 
-            assert_eq!(archived, [(FIRST_BUCKETS.to_vec(), 2, vec![1])]);
+            assert_eq!(total_count, 2);
+            assert_eq!(total_first_bucket, 1);
         });
     }
 
@@ -635,14 +789,20 @@ mod tests {
                 let t1 = scope.spawn(|| {
                     let local_registry = LocalEventRegistry::new(&global_registry);
                     start.wait();
-                    let bag = local_registry.register_pull(EVENT_NAME.into(), FIRST_BUCKETS);
+                    let bag = local_registry.register_pull(
+                        EVENT_NAME.into(),
+                        ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+                    );
                     bag.insert(5, 1);
                     bag.bucket_magnitudes()
                 });
                 let t2 = scope.spawn(|| {
                     let local_registry = LocalEventRegistry::new(&global_registry);
                     start.wait();
-                    let bag = local_registry.register_pull(EVENT_NAME.into(), SECOND_BUCKETS);
+                    let bag = local_registry.register_pull(
+                        EVENT_NAME.into(),
+                        ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+                    );
                     bag.insert(15, 1);
                     bag.bucket_magnitudes()
                 });

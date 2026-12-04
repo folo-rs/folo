@@ -8,6 +8,42 @@ use crate::{
     PusherPreRegistration,
 };
 
+/// Histogram bucket boundaries that have been validated as strictly ascending and excluding
+/// `Magnitude::MAX`.
+///
+/// Wrapping the validated slice at the builder boundary prevents internal registration paths from
+/// persisting unvalidated bounds as process-wide canonical metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ValidatedHistogramBuckets(&'static [Magnitude]);
+
+impl ValidatedHistogramBuckets {
+    /// Empty bucket list representing an event without a histogram.
+    pub(crate) const EMPTY: Self = Self(&[]);
+
+    /// Validates that `buckets` are strictly ascending and do not contain `Magnitude::MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buckets` are not strictly ascending or contain `Magnitude::MAX`.
+    #[must_use]
+    pub(crate) fn new(buckets: &'static [Magnitude]) -> Self {
+        assert!(
+            buckets
+                .array_windows::<2>()
+                .all(|[lower, upper]| lower < upper)
+        );
+        assert!(!buckets.contains(&Magnitude::MAX));
+
+        Self(buckets)
+    }
+
+    /// Returns the validated bucket upper bounds.
+    #[must_use]
+    pub(crate) const fn as_slice(self) -> &'static [Magnitude] {
+        self.0
+    }
+}
+
 /// Configures and builds instances of [`Event`].
 ///
 /// The event name is required.
@@ -24,10 +60,7 @@ where
 
     /// Upper bounds (inclusive) of histogram buckets to use.
     /// Defaults to empty, which means no histogram for this event.
-    ///
-    /// Must be in ascending order if provided.
-    /// Must not have a `Magnitude::MAX` bucket (automatically synthesized).
-    histogram_buckets: &'static [Magnitude],
+    histogram_buckets: ValidatedHistogramBuckets,
 
     /// If configured for the push publishing model, this is a pre-registration ticket
     /// from the pusher that will deliver the data to the reporting system.
@@ -50,7 +83,7 @@ where
     pub(crate) fn new() -> Self {
         Self {
             name: EventName::default(),
-            histogram_buckets: &[],
+            histogram_buckets: ValidatedHistogramBuckets::EMPTY,
             push_via: None,
             _p: PhantomData,
             _single_threaded: PhantomData,
@@ -112,15 +145,8 @@ where
     /// that exceed the user-defined buckets.
     #[must_use]
     pub fn histogram(self, buckets: &'static [Magnitude]) -> Self {
-        assert!(
-            buckets
-                .array_windows::<2>()
-                .all(|[lower, upper]| lower < upper)
-        );
-        assert!(!buckets.contains(&Magnitude::MAX));
-
         Self {
-            histogram_buckets: buckets,
+            histogram_buckets: ValidatedHistogramBuckets::new(buckets),
             ..self
         }
     }
@@ -229,6 +255,10 @@ impl EventBuilder<Push> {
     /// existing event and the metadata from the first registration is retained. Mixing pull and
     /// push publishing models for the same event name is not supported and may result in data loss.
     ///
+    /// Dropping a push event handle does not unregister its pusher or registry storage; prefer
+    /// reusing long-lived handles rather than repeatedly creating push events across distinct
+    /// pushers.
+    ///
     /// # Panics
     ///
     /// Panics if the event name is not set.
@@ -326,7 +356,7 @@ mod tests {
 
     #[test]
     fn pull_build_registers_with_registry() {
-        let previous_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::event_count);
+        let previous_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::live_bag_count);
 
         // Dropping the event handle does not unregister its observation state; it only
         // prevents further observations through this handle.
@@ -336,7 +366,7 @@ mod tests {
                 .build(),
         );
 
-        let new_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::event_count);
+        let new_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::live_bag_count);
 
         assert_eq!(new_count, previous_count + 1);
     }

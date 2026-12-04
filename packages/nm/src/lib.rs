@@ -295,8 +295,10 @@
 //!
 //! Registering the same event name more than once is supported. Duplicate registrations merge into
 //! the same event, retaining the metadata (such as histogram buckets) from the first registration
-//! and ignoring the metadata of later registrations. Mixing pull and push publishing models for
-//! the same event name is not supported and may result in data loss.
+//! and ignoring the metadata of later registrations. Every registration still validates its own
+//! configuration (such as histogram bucket bounds) before any metadata is ignored. Mixing pull
+//! and push publishing models for the same event name is not supported and may result in data
+//! loss.
 //!
 //! # Panic policy
 //!

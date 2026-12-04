@@ -32,6 +32,7 @@ mod reports;
 
 pub(crate) use constants::*;
 pub use event::*;
+pub(crate) use event_builder::ValidatedHistogramBuckets;
 pub use event_builder::*;
 pub use event_name::*;
 pub(crate) use hashing::*;

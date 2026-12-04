@@ -627,7 +627,7 @@ mod tests {
     use testing::with_watchdog;
 
     use super::*;
-    use crate::{LocalEventRegistry, Observations};
+    use crate::{LocalEventRegistry, Observations, ValidatedHistogramBuckets};
 
     assert_impl_all!(Report: UnwindSafe, RefUnwindSafe);
     assert_impl_all!(EventMetrics: UnwindSafe, RefUnwindSafe);
@@ -809,7 +809,8 @@ mod tests {
             thread::scope(|scope| {
                 let worker = scope.spawn(|| {
                     let local_registry = LocalEventRegistry::new(&registry);
-                    let observations = local_registry.register_pull(EVENT_NAME.into(), &[]);
+                    let observations = local_registry
+                        .register_pull(EVENT_NAME.into(), ValidatedHistogramBuckets::EMPTY);
 
                     checkpoint.wait();
                     for _ in 0..OBSERVATION_COUNT {
@@ -857,8 +858,10 @@ mod tests {
                 scope
                     .spawn(|| {
                         let local_registry = LocalEventRegistry::new(&registry);
-                        let observations =
-                            local_registry.register_pull(EVENT_NAME.into(), FIRST_BUCKETS);
+                        let observations = local_registry.register_pull(
+                            EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+                        );
                         observations.insert(5, 1);
                     })
                     .join()
@@ -867,8 +870,10 @@ mod tests {
                 scope
                     .spawn(|| {
                         let local_registry = LocalEventRegistry::new(&registry);
-                        let observations =
-                            local_registry.register_pull(EVENT_NAME.into(), SECOND_BUCKETS);
+                        let observations = local_registry.register_pull(
+                            EVENT_NAME.into(),
+                            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+                        );
                         observations.insert(15, 1);
                     })
                     .join()
@@ -899,8 +904,14 @@ mod tests {
         let registry = GlobalEventRegistry::new();
         let local_registry = LocalEventRegistry::new(&registry);
 
-        let first = local_registry.register_push(EVENT_NAME.into(), FIRST_BUCKETS);
-        let second = local_registry.register_push(EVENT_NAME.into(), SECOND_BUCKETS);
+        let first = local_registry.register_push(
+            EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+        );
+        let second = local_registry.register_push(
+            EVENT_NAME.into(),
+            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+        );
 
         first.insert(5, 1);
         second.insert(25, 1);
