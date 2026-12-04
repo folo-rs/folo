@@ -55,12 +55,11 @@ impl PoolInner {
         if let Some(processors) = eager
             && let Err(error) = validate_eager_processors(hardware, processors)
         {
-            // Configuration destructors may panic. Dispose of their captured state before
-            // allocating the fallible return value so that this incidental panic cannot
-            // bypass normal destruction of the eager-hardware error during unwind.
-            drop(hooks);
-            drop(thread_init);
+            // Release non-hook build state before dropping hooks so a panicking hook destructor
+            // cannot skip cleanup of the remaining build state before propagating.
             drop(policy);
+            drop(thread_init);
+            drop(hooks);
             return Err(error.into());
         }
         let runtime = PoolRuntime::new(pool_id, pool_name, thread_init, hooks);
@@ -175,9 +174,11 @@ impl PoolInner {
                 self.runtime.fail(PanicFailures::new(payload));
             }
         });
+        // Release `thread_init` before emitting `PoolStopped` and detaching lifecycle hooks so a
+        // panicking initializer capture destructor still delivers `PoolPoisoned`.
+        self.runtime.release_thread_init();
         self.runtime.notify_pool_stopped();
         self.runtime.release_hooks();
-        self.runtime.release_thread_init();
     }
 }
 
@@ -188,8 +189,8 @@ impl Drop for PoolInner {
         {
             self.runtime.fail(PanicFailures::new(payload));
         }
-        self.runtime.release_hooks();
         self.runtime.release_thread_init();
+        self.runtime.release_hooks();
     }
 }
 
@@ -204,10 +205,9 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.stop_workers();
     runtime.wait_for_binding_workers();
     runtime.wait_for_workers();
-    runtime.release_hooks();
 }
 
-/// Releases builder-owned initialization state before converting the selected primary failure.
+/// Releases builder-owned initialization state and hooks before converting the selected failure.
 ///
 /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // Returning no error after a retained failure makes failed construction continue into waiters
@@ -215,6 +215,7 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     runtime.release_thread_init();
+    runtime.release_hooks();
     let failure = runtime.take_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }

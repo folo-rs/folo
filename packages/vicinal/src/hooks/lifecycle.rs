@@ -12,7 +12,8 @@ pub(crate) type LifecycleHook = AssertUnwindSafe<Box<dyn Fn(LifecycleEvent<'_>) 
 
 /// Pool and worker lifecycle transitions reported to [`PoolBuilder::on_lifecycle`](crate::PoolBuilder::on_lifecycle).
 ///
-/// New variants may be added in future versions without a breaking change.
+/// Additional event variants may be added in future versions; match expressions should handle
+/// unknown variants.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum LifecycleEvent<'a> {
@@ -28,7 +29,10 @@ pub enum LifecycleEvent<'a> {
     /// The pool transitioned from healthy to poisoned after an infrastructure failure.
     PoolPoisoned(PoolEvent<'a>),
 
-    /// All workers have exited and the pool has stopped.
+    /// All pool-tracked worker participation has ended and the pool has stopped.
+    ///
+    /// Emitted once participating workers leave [`Worker::run()`](crate::worker_policy::Worker::run).
+    /// Does not wait for policy-owned operating-system threads to exit.
     PoolStopped(PoolEvent<'a>),
 }
 
@@ -39,7 +43,6 @@ pub struct PoolEvent<'a> {
 }
 
 impl<'a> PoolEvent<'a> {
-    #[inline]
     pub(crate) fn new(pool_name: &'a str) -> Self {
         Self { pool_name }
     }
@@ -60,7 +63,6 @@ pub struct GroupEvent<'a> {
 }
 
 impl<'a> GroupEvent<'a> {
-    #[inline]
     pub(crate) fn new(pool_name: &'a str, group_id: WorkerGroupId) -> Self {
         Self {
             pool_name,
@@ -91,7 +93,6 @@ pub struct WorkerEvent<'a> {
 }
 
 impl<'a> WorkerEvent<'a> {
-    #[inline]
     pub(crate) fn new(pool_name: &'a str, group_id: WorkerGroupId) -> Self {
         Self {
             pool_name,
@@ -123,8 +124,8 @@ mod tests {
 
     use super::*;
 
-    assert_impl_all!(LifecycleEvent<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(PoolEvent<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(GroupEvent<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(WorkerEvent<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(LifecycleEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(PoolEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(GroupEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(WorkerEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 }

@@ -12,7 +12,7 @@ User-visible behavior is defined in the package [design](design.md).
 * [Queue and worker lifecycle](implementation/worker-lifecycle.md) — queues, worker startup
   and initialization, eager construction, affinity and failure coordination, shutdown, and
   mutation-test termination boundaries.
-* [Lifecycle hooks](implementation/hooks.md) — `PoolHooks` storage, zero-overhead fast path,
+* [Lifecycle hooks](implementation/hooks.md) — `PoolHooks` storage, lock-free fast path,
   `ObservedTask` bracketing and cancellation tracking, panic containment, and callback release.
 * [Benchmarks and diagnostics](implementation/benchmarks-and-diagnostics.md) — initialization
   and inspection benchmarks, tracing targets, and logging coverage.

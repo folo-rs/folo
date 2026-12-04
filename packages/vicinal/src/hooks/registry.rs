@@ -1,5 +1,6 @@
 //! Hook storage, fast-path dispatch, panic containment, and callback release.
 
+use std::any::type_name;
 use std::fmt::{self, Debug, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -14,7 +15,7 @@ use crate::hooks::{
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::task_panic::{PanicFailures, extract_panic_message};
-use crate::worker_groups::WorkerGroupId;
+use crate::worker_policy::WorkerGroupId;
 
 /// Unbuilt hook configuration collected on [`PoolBuilder`](crate::PoolBuilder).
 ///
@@ -30,9 +31,10 @@ pub(crate) struct PoolHooksConfig {
 /// Shared runtime hook registry owned by [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
 ///
 /// Stores `Arc`-wrapped callback slots behind short-lived mutexes alongside lock-free
-/// presence flags so pools without hooks pay only a single relaxed atomic load. After the
-/// pool stops, [`release`](Self::release) drops the callback slots so captured resources do
-/// not outlive the pool while cloneable [`Scheduler`](crate::Scheduler) handles exist.
+/// presence flags so turning off task observation adds no per-task allocation, registry lock
+/// acquisition, or observer wrapper to ordinary submission. After the pool stops,
+/// [`release`](Self::release) detaches the callback slots so idle
+/// [`Scheduler`](crate::Scheduler) handles do not keep registered hooks alive.
 pub(crate) struct PoolHooks {
     // Fast-path flag indicating whether `lifecycle` is currently populated. Updated on
     // construction and cleared when hooks are released after shutdown.
@@ -81,8 +83,10 @@ impl PoolHooks {
         }
     }
 
-    /// Invokes the configured `observe_tasks` factory, returning `None` if no factory is
-    /// installed, if the factory opts out, or if the factory panics.
+    /// Invokes the configured task observer factory.
+    ///
+    /// Returns `None` if no factory is installed, if the factory opts out for this submission,
+    /// or if the factory panics.
     pub(crate) fn create_task_observer(
         &self,
         pool_name: &str,
@@ -91,6 +95,9 @@ impl PoolHooks {
         kind: TaskKind,
     ) -> Option<Box<dyn ErasedTaskObserver>> {
         // Fast path: skip locking when no observer factory is configured or after shutdown.
+        // Relaxed is sufficient because the factory is installed before the registry is shared,
+        // this flag is only a hint for the negative fast path, and the mutex-protected
+        // `observer_factory` slot is always checked before cloning the callback.
         if !self.has_observer_factory.load(Ordering::Relaxed) {
             return None;
         }
@@ -101,31 +108,50 @@ impl PoolHooks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.as_ref().map(Arc::clone)
         }?;
-        contain_hook_panic(pool_name, "observe_tasks", || {
-            let observer = (factory.0)(TaskSubmission::new(pool_name, group_id, priority, kind));
-            drop(factory);
-            observer
+        // Keep the Arc outside the invocation boundary so a panicking capture destructor on
+        // the last reference cannot double-panic during unwind or discard a returned observer.
+        let observer = contain_hook_panic(pool_name, "observe_tasks", || {
+            (factory.0)(TaskSubmission::new(pool_name, group_id, priority, kind))
         })
-        .flatten()
+        .flatten();
+        contain_hook_panic(pool_name, "drop task observer factory", || {
+            drop(factory);
+        });
+        observer
     }
 
     /// Returns the currently active [`TaskEvents`] mask.
-    #[inline]
     pub(crate) fn task_event_mask(&self) -> TaskEvents {
         // Relaxed is sufficient: mask is fixed at construction and cleared on shutdown release,
         // where the task mutex synchronizes any concurrent reader that observed non-zero bits.
         TaskEvents::from_bits(self.task_event_mask.load(Ordering::Relaxed))
     }
 
-    /// Emits `TaskEvent::Admitted` if subscribed.
-    pub(crate) fn notify_task_admitted(
-        &self,
+    /// Clones the subscribed task hook if `TaskEvents::ADMITTED` is currently enabled.
+    ///
+    /// Callers retain this handle before queue admission so an accepted task still delivers
+    /// `TaskEvent::Admitted` even if pool shutdown detaches the registry before the submitter
+    /// resumes after enqueueing.
+    pub(crate) fn retain_admitted_task_hook(&self) -> Option<Arc<TaskHook>> {
+        if !self.task_event_mask().contains(TaskEvents::ADMITTED) {
+            return None;
+        }
+        let guard = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(Arc::clone)
+    }
+
+    /// Emits `TaskEvent::Admitted` using a callback handle retained before admission.
+    pub(crate) fn notify_task_admitted_with(
+        hook: Arc<TaskHook>,
         pool_name: &str,
         group_id: WorkerGroupId,
         priority: TaskPriority,
         kind: TaskKind,
     ) {
-        self.notify_task(TaskEvents::ADMITTED, pool_name, || TaskEvent::Admitted {
+        invoke_task_hook(hook, pool_name, || TaskEvent::Admitted {
             task: TaskInfo::new(pool_name, group_id, priority, kind),
         });
     }
@@ -213,9 +239,9 @@ impl PoolHooks {
         });
     }
 
-    /// Drops all stored hook callbacks so captured state is released when the pool stops.
+    /// Detaches all stored hook callbacks so idle handles do not keep captures alive after stop.
     ///
-    /// Called after `PoolStopped` has been emitted or when eager pool construction fails.
+    /// Called after `PoolStopped` has been emitted or when pool construction fails.
     /// Any panic raised by dropping a hook callback is contained and logged.
     pub(crate) fn release(&self, pool_name: &str) {
         // Relaxed suffices because the mutexes synchronize any concurrent reader that saw the
@@ -254,6 +280,11 @@ impl PoolHooks {
         }
     }
 
+    /// Shared dispatcher for per-task hooks.
+    ///
+    /// Filters by the subscribed `TaskEvents` mask, clones the callback while holding only its
+    /// slot lock, drops the guard before constructing the event lazily, and invokes the callback
+    /// unlocked inside a panic boundary while releasing its `Arc` in a separate boundary.
     fn notify_task<'a>(
         &self,
         flag: TaskEvents,
@@ -271,13 +302,15 @@ impl PoolHooks {
             guard.as_ref().map(Arc::clone)
         };
         if let Some(hook) = hook {
-            contain_hook_panic(pool_name, "on_task", || {
-                (hook.0)(build_event());
-                drop(hook);
-            });
+            invoke_task_hook(hook, pool_name, build_event);
         }
     }
 
+    /// Shared dispatcher for pool and worker lifecycle hooks.
+    ///
+    /// Filters by lifecycle callback presence, clones the callback while holding only its slot
+    /// lock, drops the guard before constructing the event lazily, and invokes the callback
+    /// unlocked inside a panic boundary while releasing its `Arc` in a separate boundary.
     fn notify_lifecycle<'a>(
         &self,
         pool_name: &'a str,
@@ -299,16 +332,32 @@ impl PoolHooks {
         if let Some(hook) = hook {
             contain_hook_panic(pool_name, "on_lifecycle", || {
                 (hook.0)(build_event());
+            });
+            contain_hook_panic(pool_name, "drop lifecycle hook", || {
                 drop(hook);
             });
         }
     }
 }
 
+/// Invokes a cloned task hook and releases its `Arc` in separate panic boundaries.
+fn invoke_task_hook<'a>(
+    hook: Arc<TaskHook>,
+    pool_name: &'a str,
+    build_event: impl FnOnce() -> TaskEvent<'a>,
+) {
+    contain_hook_panic(pool_name, "on_task", || {
+        (hook.0)(build_event());
+    });
+    contain_hook_panic(pool_name, "drop task hook", || {
+        drop(hook);
+    });
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl Debug for PoolHooks {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PoolHooks")
+        f.debug_struct(type_name::<Self>())
             .field("has_lifecycle", &self.has_lifecycle.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -340,5 +389,55 @@ pub(crate) fn contain_hook_panic<R>(
             drop(failures);
             None
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use super::*;
+
+    /// Exercises concurrent hook dispatch and `release()` across threads under `--lib` Miri runs.
+    #[test]
+    fn concurrent_dispatch_and_release_synchronize_cleanly() {
+        let lifecycle_calls = Arc::new(AtomicUsize::new(0));
+        let task_calls = Arc::new(AtomicUsize::new(0));
+        let config = PoolHooksConfig {
+            lifecycle: Some(AssertUnwindSafe(Box::new({
+                let lifecycle_calls = Arc::clone(&lifecycle_calls);
+                move |_| {
+                    lifecycle_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }))),
+            task_events: TaskEvents::ADMITTED,
+            task: Some(AssertUnwindSafe(Box::new({
+                let task_calls = Arc::clone(&task_calls);
+                move |_| {
+                    task_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }))),
+            observer_factory: None,
+        };
+        let hooks = Arc::new(PoolHooks::new(config));
+
+        let dispatcher = thread::spawn({
+            let hooks = Arc::clone(&hooks);
+            move || {
+                for _ in 0..4 {
+                    hooks.notify_pool_poisoned("test");
+                    let _ = hooks.retain_admitted_task_hook();
+                }
+            }
+        });
+        hooks.release("test");
+        dispatcher.join().unwrap();
+
+        assert!(hooks.task_event_mask().is_empty());
+        assert!(hooks.retain_admitted_task_hook().is_none());
+        assert!(lifecycle_calls.load(Ordering::Relaxed) <= 4);
+        assert_eq!(task_calls.load(Ordering::Relaxed), 0);
     }
 }

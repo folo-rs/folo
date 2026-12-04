@@ -211,8 +211,7 @@ impl WorkerGroup {
         }
         let exit = WorkerExitGuard {
             group: self,
-            participating: false,
-            ready: false,
+            phase: WorkerExitPhase::Registered,
             #[cfg(test)]
             initialized: false,
         };
@@ -236,7 +235,7 @@ impl WorkerGroup {
             // Startup tracing can re-enter submission. Participation is published first so
             // reentrant shutdown observes this worker before the subscriber can drop its pool.
             self.mark_worker_participating();
-            exit.participating = true;
+            exit.phase = WorkerExitPhase::Participating;
             #[cfg(test)]
             if let Some(before_startup_trace) = self.state.before_startup_trace.get() {
                 before_startup_trace();
@@ -260,7 +259,7 @@ impl WorkerGroup {
 
             // Emit `WorkerReady` after initialization and before unblocking the builder's
             // binding barrier so eager-build callers see `WorkerReady` before `build()` returns.
-            exit.ready = true;
+            exit.phase = WorkerExitPhase::Ready;
             self.runtime.notify_worker_ready(self.id);
 
             #[cfg(test)]
@@ -569,18 +568,27 @@ impl Debug for WorkerGroup {
 }
 
 /// Releases worker lifecycle accounting if failure handling starts unwinding.
+/// Tracks how far a worker progressed during startup so drop cleanup pairs every transition.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerExitPhase {
+    /// Registered with the runtime, before group participation was recorded.
+    Registered,
+    /// Participating in the group, before `WorkerReady` was emitted.
+    Participating,
+    /// `WorkerReady` was emitted, so `WorkerLeaving` must pair with it on exit.
+    Ready,
+}
+
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
-    participating: bool,
-    // Tracks whether `WorkerReady` was emitted so `WorkerLeaving` pairs 1:1 with it.
-    ready: bool,
+    phase: WorkerExitPhase,
     #[cfg(test)]
     initialized: bool,
 }
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
-        if self.ready {
+        if self.phase == WorkerExitPhase::Ready {
             // Emit before `mark_worker_finished` / `end_worker` so shutdown barriers do not
             // unblock until every ready worker has reported leaving.
             self.group.runtime.notify_worker_leaving(self.group.id);
@@ -594,7 +602,10 @@ impl Drop for WorkerExitGuard<'_> {
                 .fetch_sub(1, Ordering::Release);
         }
 
-        if self.participating {
+        if matches!(
+            self.phase,
+            WorkerExitPhase::Participating | WorkerExitPhase::Ready
+        ) {
             self.group.mark_worker_finished();
         }
         self.group.runtime.end_worker();

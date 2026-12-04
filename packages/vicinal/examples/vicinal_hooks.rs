@@ -12,36 +12,37 @@ use vicinal::hooks::{
 };
 use vicinal::{Pool, TaskError};
 
-/// Per-task observer that measures queue wait time and execution duration.
+/// Per-task observer that records factory-to-start wait and approximate execution duration.
 struct TimingObserver {
-    submitted_at: Instant,
+    created_at: Instant,
     started_at: Option<Instant>,
 }
 
 impl TaskObserver for TimingObserver {
     fn started(&mut self, worker: WorkerEvent<'_>) {
         let now = Instant::now();
-        self.started_at = Some(now);
-        let queue_wait = now.saturating_duration_since(self.submitted_at);
+        let wait = now.saturating_duration_since(self.created_at);
         println!(
-            "  [observer] started on group {} after waiting {queue_wait:?}",
+            "  [observer] started on group {} after {wait:?} since observer creation",
             worker.group_id()
         );
+        // Record after printing so the example's stdout formatting is excluded from execution time.
+        self.started_at = Some(Instant::now());
     }
 
     fn finished(self, outcome: TaskObserverEnd) {
-        let exec = self
-            .started_at
-            .map(|start| start.elapsed())
-            .unwrap_or_default();
-        println!("  [observer] finished with outcome {outcome:?} (exec {exec:?})");
+        if let Some(start) = self.started_at {
+            let exec = start.elapsed();
+            println!("  [observer] finished with outcome {outcome:?} (approx exec {exec:?})");
+        } else {
+            println!("  [observer] finished without starting: {outcome:?}");
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), AppError> {
     let completed = Arc::new(AtomicUsize::new(0));
-    let completed_for_hook = Arc::clone(&completed);
 
     let pool = Pool::builder()
         .name("hooks-demo")
@@ -67,13 +68,18 @@ async fn main() -> Result<(), AppError> {
             }
             _ => {}
         })
-        .on_task(TaskEvents::TERMINAL, move |event| {
-            if let TaskEvent::Finished {
-                outcome: TaskOutcome::Returned,
-                ..
-            } = event
-            {
-                completed_for_hook.fetch_add(1, Ordering::Relaxed);
+        .on_task(TaskEvents::TERMINAL, {
+            let completed = Arc::clone(&completed);
+            move |event| {
+                if let TaskEvent::Finished {
+                    outcome: TaskOutcome::Returned,
+                    ..
+                } = event
+                {
+                    // Relaxed ordering suffices: `drop(pool)` joins all workers before the main
+                    // thread reads the final count.
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
             }
         })
         .observe_tasks(|submission: TaskSubmission<'_>| {
@@ -84,7 +90,7 @@ async fn main() -> Result<(), AppError> {
                 submission.group_id()
             );
             Some(TimingObserver {
-                submitted_at: Instant::now(),
+                created_at: Instant::now(),
                 started_at: None,
             })
         })

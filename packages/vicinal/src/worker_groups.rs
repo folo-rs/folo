@@ -63,10 +63,20 @@ impl WorkerGroups {
     #[must_use]
     #[inline]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
-        self.add_inner(description)
+        let group = self.add_without_notify(description);
+        // Notify after releasing the groups lock so a reentrant hook may inspect or add groups.
+        self.notify_group_added(group.id());
+        group
     }
 
-    fn add_inner(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
+    /// Registers a worker group without immediately emitting `LifecycleEvent::GroupAdded`.
+    ///
+    /// Used by lazy built-in policies that publish a route before synchronously invoking
+    /// `GroupAdded`, preventing reentrant submissions from deadlocking route initialization.
+    pub(crate) fn add_without_notify(
+        &self,
+        description: impl Display + Send + Sync + 'static,
+    ) -> WorkerGroup {
         let state = Arc::new(WorkerGroupState::new(description));
         // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
         let sequence = self
@@ -86,10 +96,14 @@ impl WorkerGroups {
             let mut groups = self.inner.groups.lock().expect(NEVER_POISONED);
             groups.push(group.clone());
         }
-        // Notify after releasing the groups lock so a reentrant hook may inspect or add groups.
-        self.inner.runtime.notify_group_added(id);
 
         group
+    }
+
+    /// Emits `LifecycleEvent::GroupAdded` for a group previously registered with
+    /// [`Self::add_without_notify`].
+    pub(crate) fn notify_group_added(&self, id: WorkerGroupId) {
+        self.inner.runtime.notify_group_added(id);
     }
 
     /// Returns the number of worker groups in this registry.
@@ -228,6 +242,10 @@ unsafe impl Send for WorkerGroupId {}
 // it, returning a shared reference to state it retains for the duration of that borrow.
 unsafe impl Sync for WorkerGroupId {}
 
+/// Formats the worker-group identity as a consistent opaque label suitable for telemetry and logs.
+///
+/// Callers must not parse the formatted output or rely on it as a persistent identifier across
+/// runs.
 impl Display for WorkerGroupId {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{}-{}", self.owner, self.sequence)
@@ -332,6 +350,25 @@ mod tests {
         let foreign = first.inner.groups.add("").id();
 
         assert_panics(|| second.inner.groups.resolve(foreign));
+    }
+
+    #[test]
+    fn concurrent_group_id_generation_produces_distinct_display_strings() {
+        use std::array::from_fn;
+        use std::collections::HashSet;
+        use std::thread;
+
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
+        let pool = Pool::builder().hardware(hardware).build().unwrap();
+        let handles: [_; 4] = from_fn(|_| {
+            let groups = pool.inner.groups.clone();
+            thread::spawn(move || groups.add("").id().to_string())
+        });
+        let labels: HashSet<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 4);
     }
 
     #[test]

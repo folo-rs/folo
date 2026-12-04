@@ -12,6 +12,44 @@ use crate::worker_policy::WorkerGroupId;
 /// so its captures do not need to be unwind-safe.
 pub(crate) type TaskHook = AssertUnwindSafe<Box<dyn Fn(TaskEvent<'_>) + Send + Sync>>;
 
+/// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).
+///
+/// Additional event variants may be added in future versions; match expressions should handle
+/// unknown variants.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum TaskEvent<'a> {
+    /// The task was admitted into its worker group's queue.
+    Admitted {
+        /// Metadata for the admitted task.
+        task: TaskInfo<'a>,
+    },
+
+    /// A worker began executing the task.
+    Started {
+        /// Metadata for the task.
+        task: TaskInfo<'a>,
+        /// Metadata for the executing worker.
+        worker: WorkerEvent<'a>,
+    },
+
+    /// A worker finished executing the task.
+    Finished {
+        /// Metadata for the task.
+        task: TaskInfo<'a>,
+        /// Metadata for the executing worker.
+        worker: WorkerEvent<'a>,
+        /// Whether the task closure returned normally or panicked.
+        outcome: TaskOutcome,
+    },
+
+    /// An admitted task was cancelled before execution began.
+    Cancelled {
+        /// Metadata for the cancelled task.
+        task: TaskInfo<'a>,
+    },
+}
+
 /// Bitmask selecting which per-task lifecycle events a hook receives.
 ///
 /// Combine flags with [`TaskEvents::union`] or the `|` operator. Events not included in the
@@ -62,12 +100,10 @@ impl TaskEvents {
         self.0 == 0
     }
 
-    #[inline]
     pub(crate) const fn bits(self) -> u8 {
         self.0
     }
 
-    #[inline]
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
@@ -101,7 +137,6 @@ pub enum TaskPriority {
 }
 
 impl TaskPriority {
-    #[inline]
     pub(crate) const fn from_urgent(urgent: bool) -> Self {
         if urgent { Self::Urgent } else { Self::Regular }
     }
@@ -139,7 +174,6 @@ pub struct TaskInfo<'a> {
 }
 
 impl<'a> TaskInfo<'a> {
-    #[inline]
     pub(crate) fn new(
         pool_name: &'a str,
         group_id: WorkerGroupId,
@@ -183,43 +217,6 @@ impl<'a> TaskInfo<'a> {
     }
 }
 
-/// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).
-///
-/// New variants may be added in future versions without a breaking change.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub enum TaskEvent<'a> {
-    /// The task was admitted into its worker group's queue.
-    Admitted {
-        /// Metadata for the admitted task.
-        task: TaskInfo<'a>,
-    },
-
-    /// A worker began executing the task.
-    Started {
-        /// Metadata for the task.
-        task: TaskInfo<'a>,
-        /// Metadata for the executing worker.
-        worker: WorkerEvent<'a>,
-    },
-
-    /// A worker finished executing the task.
-    Finished {
-        /// Metadata for the task.
-        task: TaskInfo<'a>,
-        /// Metadata for the executing worker.
-        worker: WorkerEvent<'a>,
-        /// Whether the task closure returned normally or panicked.
-        outcome: TaskOutcome,
-    },
-
-    /// An admitted task was cancelled before execution began.
-    Cancelled {
-        /// Metadata for the cancelled task.
-        task: TaskInfo<'a>,
-    },
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -229,12 +226,12 @@ mod tests {
 
     use super::*;
 
-    assert_impl_all!(TaskEvents: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskPriority: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskKind: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskOutcome: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskInfo<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskEvent<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskEvents: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskPriority: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskKind: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskOutcome: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskInfo<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 
     #[test]
     fn task_events_bitops() {

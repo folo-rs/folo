@@ -2,15 +2,16 @@
 
 use std::sync::Arc;
 
+use events_once::PooledReceiver;
 use tracing::trace;
 
 use crate::hooks::{TaskEvents, TaskKind, TaskPriority};
 use crate::metrics::CLOCK;
-use crate::pool_inner::{POOL_LOG_TARGET, SubmissionFailure};
+use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, VicinalTask, WorkerGroupState,
-    cancel_joined_task, init_task, wrap_observed_task, wrap_observed_task_and_forget, wrap_task,
-    wrap_task_and_forget,
+    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, TaskResult, VicinalTask,
+    WorkerGroupState, cancel_joined_task, init_task, wrap_observed_task,
+    wrap_observed_task_and_forget, wrap_task, wrap_task_and_forget,
 };
 
 /// A handle for spawning tasks on a [`Pool`][crate::Pool].
@@ -210,16 +211,21 @@ impl Scheduler {
 
         let task_events = self.inner.runtime.task_event_mask();
         let priority = TaskPriority::from_urgent(urgent);
+        // Retain the `Admitted` callback before enqueue so concurrent shutdown cannot detach
+        // the registration between admission and emission.
+        let admitted_hook = self.inner.runtime.retain_admitted_task_hook();
         let observer = self
             .inner
             .runtime
             .create_task_observer(group, priority, TaskKind::Joined);
+        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
+        // wrapping the queued task in `ObservedTask`.
         let needs_wrapper = observer.is_some()
             || task_events.contains(TaskEvents::STARTED)
             || task_events.contains(TaskEvents::FINISHED)
             || task_events.contains(TaskEvents::CANCELLED);
 
-        let (handle, admitted) = if needs_wrapper {
+        let (handle, outcome) = if needs_wrapper {
             let wrapped = wrap_observed_task(
                 task.take()
                     .expect("submission keeps the task in this Option until first wrapping"),
@@ -230,20 +236,7 @@ impl Scheduler {
                 priority,
                 observer,
             );
-
-            self.inner
-                .submit_nested((Some(wrapped), receiver), |submission| {
-                    let (wrapped, _) = submission.as_mut().expect(
-                        "nested submit moves the wrapped task only after this borrow is released",
-                    );
-                    let task = allocate_task(state, wrapped);
-                    let admitted = self.inner.enqueue_result(state, task, urgent)?;
-
-                    let (_, receiver) = submission.take().expect(
-                        "successful admission is the sole branch that consumes the result receiver",
-                    );
-                    Ok((JoinHandle::new(receiver), admitted))
-                })?
+            self.submit_joined_task(state, wrapped, receiver, urgent)?
         } else {
             let wrapped = wrap_task(
                 task.take()
@@ -251,28 +244,15 @@ impl Scheduler {
                 sender,
                 spawn_time,
             );
-
-            // Retain both endpoints outside preparation's unwind: cancellation can move captures
-            // into the receiver, whose destruction must also happen behind the cleanup boundary.
-            self.inner
-                .submit_nested((Some(wrapped), receiver), |submission| {
-                    let (wrapped, _) = submission.as_mut().expect(
-                        "nested submit moves the wrapped task only after this borrow is released",
-                    );
-                    let task = allocate_task(state, wrapped);
-                    let admitted = self.inner.enqueue_result(state, task, urgent)?;
-
-                    let (_, receiver) = submission.take().expect(
-                        "successful admission is the sole branch that consumes the result receiver",
-                    );
-                    Ok((JoinHandle::new(receiver), admitted))
-                })?
+            self.submit_joined_task(state, wrapped, receiver, urgent)?
         };
 
-        if admitted && task_events.contains(TaskEvents::ADMITTED) {
+        if outcome == AdmissionOutcome::Admitted
+            && let Some(hook) = admitted_hook
+        {
             self.inner
                 .runtime
-                .notify_task_admitted(group, priority, TaskKind::Joined);
+                .notify_task_admitted_with(hook, group, priority, TaskKind::Joined);
         }
 
         Ok(handle)
@@ -309,16 +289,21 @@ impl Scheduler {
 
         let task_events = self.inner.runtime.task_event_mask();
         let priority = TaskPriority::from_urgent(urgent);
+        // Retain the `Admitted` callback before enqueue so concurrent shutdown cannot detach
+        // the registration between admission and emission.
+        let admitted_hook = self.inner.runtime.retain_admitted_task_hook();
         let observer =
             self.inner
                 .runtime
                 .create_task_observer(group, priority, TaskKind::FireAndForget);
+        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
+        // wrapping the queued task in `ObservedTask`.
         let needs_wrapper = observer.is_some()
             || task_events.contains(TaskEvents::STARTED)
             || task_events.contains(TaskEvents::FINISHED)
             || task_events.contains(TaskEvents::CANCELLED);
 
-        let admitted = if needs_wrapper {
+        let outcome = if needs_wrapper {
             let wrapped = wrap_observed_task_and_forget(
                 task.take().expect(
                     "fire-and-forget wrapping is the first operation that consumes this task",
@@ -329,11 +314,7 @@ impl Scheduler {
                 priority,
                 observer,
             );
-
-            self.inner.submit_nested(wrapped, |wrapped| {
-                let task = allocate_task(state, wrapped);
-                self.inner.enqueue_result(state, task, urgent)
-            })?
+            self.submit_fire_and_forget_task(state, wrapped, urgent)?
         } else {
             let wrapped = wrap_task_and_forget(
                 task.take().expect(
@@ -341,20 +322,66 @@ impl Scheduler {
                 ),
                 spawn_time,
             );
-
-            self.inner.submit_nested(wrapped, |wrapped| {
-                let task = allocate_task(state, wrapped);
-                self.inner.enqueue_result(state, task, urgent)
-            })?
+            self.submit_fire_and_forget_task(state, wrapped, urgent)?
         };
 
-        if admitted && task_events.contains(TaskEvents::ADMITTED) {
-            self.inner
-                .runtime
-                .notify_task_admitted(group, priority, TaskKind::FireAndForget);
+        if outcome == AdmissionOutcome::Admitted
+            && let Some(hook) = admitted_hook
+        {
+            self.inner.runtime.notify_task_admitted_with(
+                hook,
+                group,
+                priority,
+                TaskKind::FireAndForget,
+            );
         }
 
         Ok(())
+    }
+
+    /// Allocates and enqueues a wrapped joined task while retaining its receiver across failure.
+    fn submit_joined_task<R, T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        receiver: PooledReceiver<TaskResult<R>>,
+        urgent: bool,
+    ) -> Result<(JoinHandle<R>, AdmissionOutcome), SubmissionFailure>
+    where
+        R: Send + 'static,
+        T: VicinalTask + 'static,
+    {
+        // Retain both endpoints outside preparation's unwind: cancellation can move captures
+        // into the receiver, whose destruction must also happen behind the cleanup boundary.
+        self.inner
+            .submit_nested((Some(wrapped), receiver), |submission| {
+                let (wrapped, _) = submission.as_mut().expect(
+                    "nested submit moves the wrapped task only after this borrow is released",
+                );
+                let task = allocate_task(state, wrapped);
+                let outcome = self.inner.enqueue_result(state, task, urgent)?;
+
+                let (_, receiver) = submission.take().expect(
+                    "successful admission is the sole branch that consumes the result receiver",
+                );
+                Ok((JoinHandle::new(receiver), outcome))
+            })
+    }
+
+    /// Allocates and enqueues a wrapped fire-and-forget task while retaining it across failure.
+    fn submit_fire_and_forget_task<T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        urgent: bool,
+    ) -> Result<AdmissionOutcome, SubmissionFailure>
+    where
+        T: VicinalTask + 'static,
+    {
+        self.inner.submit_nested(wrapped, |wrapped| {
+            let task = allocate_task(state, wrapped);
+            self.inner.enqueue_result(state, task, urgent)
+        })
     }
 }
 

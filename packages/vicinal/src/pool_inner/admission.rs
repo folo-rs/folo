@@ -17,6 +17,15 @@ use crate::{
     discard_task_after_failure,
 };
 
+/// Outcome of attempting to enqueue a prepared task into a worker group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionOutcome {
+    /// The task was pushed onto the worker group's queue.
+    Admitted,
+    /// The task was rejected because the pool had already started clean shutdown.
+    RejectedByShutdown,
+}
+
 /// Carries a claimed infrastructure failure across nested submission boundaries.
 ///
 /// `None` means another boundary already claimed the pool's original failure, so this submission
@@ -132,15 +141,15 @@ impl PoolInner {
 
     /// Admits a task while retaining any claimed failure for an enclosing submission.
     ///
-    /// Returns `Ok(true)` if the task was admitted into the queue, or `Ok(false)` if it was
-    /// rejected due to clean shutdown.
+    /// Enqueues a prepared task into `state`, returning whether it was admitted or rejected by
+    /// clean shutdown.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn enqueue_result(
         self: &Arc<Self>,
         state: &WorkerGroupState,
         task: ErasedTaskHandle,
         urgent: bool,
-    ) -> Result<bool, SubmissionFailure> {
+    ) -> Result<AdmissionOutcome, SubmissionFailure> {
         let queue = if urgent {
             &state.urgent_queue
         } else {
@@ -213,7 +222,10 @@ impl PoolInner {
             let cleanup = task.take().and_then(discard_task_after_failure);
             return Err(SubmissionFailure::new(failures, cleanup));
         }
-        Ok(matches!(admitted, ControlFlow::Continue(())))
+        Ok(match admitted {
+            ControlFlow::Continue(()) => AdmissionOutcome::Admitted,
+            ControlFlow::Break(()) => AdmissionOutcome::RejectedByShutdown,
+        })
     }
 
     /// Adapts controlled worker startup into the production admission path for race fixtures.

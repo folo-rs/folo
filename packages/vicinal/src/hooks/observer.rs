@@ -23,7 +23,6 @@ pub struct TaskSubmission<'a> {
 }
 
 impl<'a> TaskSubmission<'a> {
-    #[inline]
     pub(crate) fn new(
         pool_name: &'a str,
         group_id: WorkerGroupId,
@@ -141,6 +140,6 @@ mod tests {
 
     use super::*;
 
-    assert_impl_all!(TaskSubmission<'_>: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskObserverEnd: Copy, Send, Sync, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskSubmission<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskObserverEnd: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 }

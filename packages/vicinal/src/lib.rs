@@ -132,7 +132,8 @@
 //!   tasks to propagate context or measure per-task queue and execution timing.
 //!
 //! Hooks are strictly observational: hook panics are caught, logged, and discarded without
-//! poisoning the pool. Pools without task hooks incur no per-task allocation or wrapping cost.
+//! poisoning the pool. Pools without execution-side task hooks or per-task observers incur no
+//! extra per-task allocation or wrapping cost.
 //!
 //! # Choosing a processor set
 //!

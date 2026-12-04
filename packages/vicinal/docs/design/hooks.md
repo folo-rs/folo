@@ -10,20 +10,22 @@ replace the previously configured callback (last setter wins).
 * **Strictly observational.** Hook callbacks never alter admission, routing, execution, or
   task outcomes. Any panic raised by a hook callback, observer method, or observer destructor
   is caught, logged via `tracing`, and discarded without poisoning the pool.
-* **Zero overhead when unused.** Pools without task hooks pay no per-task allocation, wrapper,
-  or synchronization cost beyond a single relaxed atomic check on submission.
+* **No extra per-task wrapping when unused.** Pools without execution-side task hooks or
+  per-task observers use the standard task path without extra per-task allocation or wrapping.
 * **No locks held during user callbacks.** Hooks never run while holding a queue, registry,
   or failure-coordination lock, so callbacks may safely inspect the pool or submit follow-up
   work.
-* **Bounded callback lifetime.** Configured hook closures are dropped once `PoolStopped` has
-  been delivered (or when `PoolBuilder::build()` fails), so captured resources do not outlive
-  the pool while retained `Scheduler` clones exist.
+* **Bounded callback lifetime.** Configured hook registrations are detached once `PoolStopped`
+  has been delivered (or when `PoolBuilder::build()` fails), so captured resources do not
+  outlive the pool while retained `Scheduler` clones exist.
 
 ## Pool and worker lifecycle (`on_lifecycle`)
 
 `PoolBuilder::on_lifecycle` registers a callback receiving `LifecycleEvent`:
 
-* `GroupAdded(GroupEvent)` — emitted after a worker group is registered in the pool.
+* `GroupAdded(GroupEvent)` — emitted after a worker group is registered and its route is
+  published in the pool, before workers for that group report `WorkerReady`. Reentrant
+  submissions from `GroupAdded` can therefore route to the newly added group without deadlock.
 * `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
   `PoolBuilder::thread_init` succeed and before the worker executes tasks. For binding-reserved
   workers, `WorkerReady` completes before `PoolBuilder::build()` returns.
@@ -33,7 +35,8 @@ replace the previously configured callback (last setter wins).
 * `PoolPoisoned(PoolEvent)` — emitted at most once when the pool transitions from healthy to
   poisoned after an infrastructure failure.
 * `PoolStopped(PoolEvent)` — emitted at most once during `Pool::drop` after all participating
-  workers have exited. Not emitted when `PoolBuilder::build()` fails.
+  workers have exited and builder-owned `thread_init` state has been released (including when
+  the pool was previously poisoned). Not emitted when `PoolBuilder::build()` fails.
 
 `PoolBuilder::thread_init` remains separate from `on_lifecycle`: `thread_init` is a worker
 setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.

@@ -21,11 +21,11 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    ErasedTaskObserver, PoolHooks, PoolHooksConfig, TaskEvents, TaskKind, TaskObserverEnd,
-    TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic,
+    ErasedTaskObserver, PoolHooks, PoolHooksConfig, TaskEvents, TaskHook, TaskKind,
+    TaskObserverEnd, TaskOutcome, TaskPriority, WorkerEvent, contain_hook_panic,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::worker_groups::WorkerGroupId;
+use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
     extract_panic_message,
@@ -119,7 +119,7 @@ impl PoolRuntime {
         self.hooks.notify_worker_leaving(&self.pool_name, group_id);
     }
 
-    pub(crate) fn notify_pool_poisoned(&self) {
+    fn notify_pool_poisoned(&self) {
         self.hooks.notify_pool_poisoned(&self.pool_name);
     }
 
@@ -131,19 +131,22 @@ impl PoolRuntime {
         self.hooks.release(&self.pool_name);
     }
 
-    #[inline]
     pub(crate) fn task_event_mask(&self) -> TaskEvents {
         self.hooks.task_event_mask()
     }
 
-    pub(crate) fn notify_task_admitted(
+    pub(crate) fn retain_admitted_task_hook(&self) -> Option<Arc<TaskHook>> {
+        self.hooks.retain_admitted_task_hook()
+    }
+
+    pub(crate) fn notify_task_admitted_with(
         &self,
+        hook: Arc<TaskHook>,
         group_id: WorkerGroupId,
         priority: TaskPriority,
         kind: TaskKind,
     ) {
-        self.hooks
-            .notify_task_admitted(&self.pool_name, group_id, priority, kind);
+        PoolHooks::notify_task_admitted_with(hook, &self.pool_name, group_id, priority, kind);
     }
 
     pub(crate) fn notify_task_started(
@@ -187,6 +190,8 @@ impl PoolRuntime {
             .create_task_observer(&self.pool_name, group_id, priority, kind)
     }
 
+    /// Invokes `TaskObserver::started` behind panic containment, borrowing the observer so the
+    /// task retains ownership for its terminal callback.
     pub(crate) fn run_observer_started(
         &self,
         observer: &mut dyn ErasedTaskObserver,
@@ -197,6 +202,8 @@ impl PoolRuntime {
         });
     }
 
+    /// Invokes `TaskObserver::finished` behind panic containment, transferring the owned box to
+    /// the terminal callback.
     pub(crate) fn run_observer_finished(
         &self,
         observer: Box<dyn ErasedTaskObserver>,

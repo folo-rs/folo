@@ -357,13 +357,13 @@ impl PoolBuilder {
     /// and calls [`TaskObserver::finished`] once with the task's terminal disposition (including
     /// [`TaskObserverEnd::NotAdmitted`](crate::hooks::TaskObserverEnd::NotAdmitted) and
     /// [`TaskObserverEnd::Cancelled`](crate::hooks::TaskObserverEnd::Cancelled)). Returning
-    /// `None` opts the task out of observation with no per-task wrapper overhead when no
-    /// execution-side [`Self::on_task`] events are active.
+    /// `None` opts the task out of stateful observation; independent [`Self::on_task`]
+    /// subscriptions remain unaffected.
     ///
     /// Hooks are purely observational: any panic raised by the factory, by [`TaskObserver`]
     /// methods, or by dropping an observer is caught, logged via [`tracing`], and discarded
-    /// without poisoning the pool or altering task outcomes. The factory is released after
-    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
+    /// without poisoning the pool or altering task outcomes. The factory registration is detached
+    /// after [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails.
     ///
     /// By default, no observer factory is configured. Repeated calls replace the factory.
     #[must_use]
@@ -372,10 +372,8 @@ impl PoolBuilder {
         factory: impl Fn(TaskSubmission<'_>) -> Option<O> + Send + Sync + 'static,
     ) -> Self {
         self.hooks.observer_factory = Some(AssertUnwindSafe(Box::new(move |submission| {
-            factory(submission).map(|observer| {
-                let erased: Box<dyn ErasedTaskObserver> = Box::new(observer);
-                erased
-            })
+            factory(submission)
+                .map(|observer| -> Box<dyn ErasedTaskObserver> { Box::new(observer) })
         })));
         self
     }
@@ -423,7 +421,19 @@ impl PoolBuilder {
         };
         let hardware = match hardware {
             Some(hardware) => hardware,
-            None => contain_build_setup(|| SystemHardware::current().clone())?,
+            None => match contain_build_setup(|| SystemHardware::current().clone()) {
+                Ok(hardware) => hardware,
+                Err(error) => {
+                    // Release non-hook build state before dropping hooks so a panicking hook
+                    // destructor cannot skip cleanup of the remaining build state.
+                    drop(name);
+                    drop(policy);
+                    drop(thread_init);
+                    drop(eager);
+                    drop(hooks);
+                    return Err(error);
+                }
+            },
         };
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let pool_name = name.unwrap_or_else(|| format!("vicinal-{pool_id}"));
