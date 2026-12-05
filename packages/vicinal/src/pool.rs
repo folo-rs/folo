@@ -312,6 +312,9 @@ impl PoolBuilder {
     /// [`Scheduler`] clones do not keep it alive; captures retained by an in-flight or reserved
     /// delivery are destroyed when that delivery finishes.
     ///
+    /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work submitted to its new
+    /// group. A callback running on a worker must not synchronously shut down its own pool.
+    ///
     /// By default, no lifecycle hook is configured. Repeated calls replace the callback.
     #[must_use]
     pub fn on_lifecycle(

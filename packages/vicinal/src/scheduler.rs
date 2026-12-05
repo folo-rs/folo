@@ -13,10 +13,10 @@ use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
 use crate::worker_policy::WorkerGroupId;
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, PoolRuntime, TaskResult, VicinalTask,
-    WorkerGroupState, cancel_joined_task, init_task, wrap_task, wrap_task_and_forget,
-    wrap_task_and_forget_with_hooks, wrap_task_and_forget_with_observer, wrap_task_with_hooks,
-    wrap_task_with_observer,
+    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, PoolRuntime, TaskAdmissionTracking,
+    TaskResult, VicinalTask, WorkerGroupState, cancel_joined_task, init_task, wrap_task,
+    wrap_task_and_forget, wrap_task_and_forget_with_hooks, wrap_task_and_forget_with_observer,
+    wrap_task_with_hooks, wrap_task_with_observer,
 };
 
 /// A handle for spawning tasks on a [`Pool`][crate::Pool].
@@ -480,7 +480,7 @@ impl Scheduler {
     ) -> Result<(JoinHandle<R>, AdmissionOutcome), SubmissionFailure>
     where
         R: Send + 'static,
-        T: VicinalTask + 'static,
+        T: VicinalTask + TaskAdmissionTracking + 'static,
     {
         // Retain both endpoints outside preparation's unwind: cancellation can move captures
         // into the receiver, whose destruction must also happen behind the cleanup boundary.
@@ -490,7 +490,13 @@ impl Scheduler {
                     "nested submit moves the wrapped task only after this borrow is released",
                 );
                 let task = allocate_task(state, wrapped);
-                let outcome = self.inner.enqueue_result(state, task, urgent)?;
+                // Select one of two shared admission instantiations after allocation, while `T`
+                // still exposes its concrete wrapper's admission requirement.
+                let outcome = if T::TRACK_ADMISSION {
+                    self.inner.enqueue_result::<true>(state, task, urgent)?
+                } else {
+                    self.inner.enqueue_result::<false>(state, task, urgent)?
+                };
 
                 let (_, receiver) = submission.take().expect(
                     "successful admission is the sole branch that consumes the result receiver",
@@ -507,11 +513,15 @@ impl Scheduler {
         urgent: bool,
     ) -> Result<AdmissionOutcome, SubmissionFailure>
     where
-        T: VicinalTask + 'static,
+        T: VicinalTask + TaskAdmissionTracking + 'static,
     {
         self.inner.submit_nested(wrapped, |wrapped| {
             let task = allocate_task(state, wrapped);
-            self.inner.enqueue_result(state, task, urgent)
+            if T::TRACK_ADMISSION {
+                self.inner.enqueue_result::<true>(state, task, urgent)
+            } else {
+                self.inner.enqueue_result::<false>(state, task, urgent)
+            }
         })
     }
 }

@@ -27,10 +27,14 @@ dropping a cloned callback.
 
 ## Admission tracking and deterministic happens-before
 
-`VicinalTask` exposes `mark_admitted(self: Pin<&mut Self>)` (default no-op). `enqueue_result`
-calls `mark_admitted` under the queue mutex immediately before pushing the handle onto the
-queue, then returns `Ok(AdmissionOutcome::Admitted)` once admitted or
-`Ok(AdmissionOutcome::RejectedByShutdown)` on clean shutdown rejection.
+`VicinalTask` exposes `mark_admitted(self: Pin<&mut Self>)` (default no-op).
+`TaskAdmissionTracking` records the concrete wrapper's requirement before type erasure, and
+`Scheduler` selects one of two monomorphized `enqueue_result` admission paths. Ordinary
+unobserved submissions therefore do not dispatch the virtual method or create an admission body
+per closure type, while submissions wrapped in `ObservedTask` call it under the queue mutex
+immediately before pushing the handle onto the queue. `enqueue_result` then returns
+`Ok(AdmissionOutcome::Admitted)` once admitted or `Ok(AdmissionOutcome::RejectedByShutdown)` on
+clean shutdown rejection.
 
 `ObservedTask<B, O>` uses `#[pin_project(PinnedDrop)]` and tracks `body: Option<B>` and
 `admitted: bool`:
@@ -84,11 +88,14 @@ On failed builds, `runtime_build_error()` calls `release_thread_init()` before
 `release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
 
 Built-in and custom policies both register new groups through `WorkerGroups::add`. When a
-lifecycle hook is configured, `PoolInner::select_group` enters a thread-local
-`DeferredGroupAddedGuard` scope for the duration of `BoundPolicy::select_group`. Any group
-added during that call defers its `GroupAdded` callback until `select_group` returns normally
-(after any policy-internal route lock or `OnceLock` has published the route), while an unwind
-from `select_group` aborts deferred delivery instead of invoking user code during unwinding.
+lifecycle hook is configured, `PoolInner::select_group` enters a `DeferredGroupAddedGuard`
+scope for the duration of `BoundPolicy::select_group`. A group added to the same registry
+defers its `GroupAdded` callback until the outermost selection for that registry returns
+normally, after policy-internal route locks and `OnceLock` initializers have published the
+route. An unwind aborts that scope's deferred delivery instead of invoking user code.
+Scopes normally use thread-local storage; when that storage is unavailable during thread
+teardown, the registry holds per-thread scopes until selection finishes. Both paths release
+their storage before invoking callbacks.
 Each group tracks completion of its `GroupAdded` notification with a condition variable;
 workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::signal_shutdown`
 wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without

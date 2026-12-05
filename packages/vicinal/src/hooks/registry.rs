@@ -449,73 +449,75 @@ mod tests {
     /// Exercises concurrent hook dispatch and `release()` across threads under `--lib` Miri runs.
     #[test]
     fn concurrent_dispatch_and_release_synchronize_cleanly() {
-        let lifecycle_calls = Arc::new(AtomicUsize::new(0));
-        let task_calls = Arc::new(AtomicUsize::new(0));
-        let config = PoolHooksConfig {
-            lifecycle: Some(AssertUnwindSafe(Arc::new({
-                let lifecycle_calls = Arc::clone(&lifecycle_calls);
-                move |_| {
-                    lifecycle_calls.fetch_add(1, Ordering::Relaxed);
-                }
-            }))),
-            task: TaskHookConfig::new(
-                TaskEvents::ADMITTED,
-                AssertUnwindSafe(Arc::new({
-                    let task_calls = Arc::clone(&task_calls);
+        testing::with_watchdog(|| {
+            let lifecycle_calls = Arc::new(AtomicUsize::new(0));
+            let task_calls = Arc::new(AtomicUsize::new(0));
+            let config = PoolHooksConfig {
+                lifecycle: Some(AssertUnwindSafe(Arc::new({
+                    let lifecycle_calls = Arc::clone(&lifecycle_calls);
                     move |_| {
-                        task_calls.fetch_add(1, Ordering::Relaxed);
+                        lifecycle_calls.fetch_add(1, Ordering::Relaxed);
                     }
-                })),
-            ),
-        };
-        let hooks = Arc::new(PoolHooks::new(config));
+                }))),
+                task: TaskHookConfig::new(
+                    TaskEvents::ADMITTED,
+                    AssertUnwindSafe(Arc::new({
+                        let task_calls = Arc::clone(&task_calls);
+                        move |_| {
+                            task_calls.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })),
+                ),
+            };
+            let hooks = Arc::new(PoolHooks::new(config));
 
-        // Deterministic pre-release observation establishes that both callbacks are active before
-        // racing with `release()`.
-        hooks
-            .retain_lifecycle_hook("test")
-            .expect("lifecycle hook is installed before release")
-            .notify_pool_poisoned();
-        assert_eq!(lifecycle_calls.load(Ordering::Relaxed), 1);
+            // Deterministic pre-release observation establishes that both callbacks are active
+            // before racing with `release()`.
+            hooks
+                .retain_lifecycle_hook("test")
+                .expect("lifecycle hook is installed before release")
+                .notify_pool_poisoned();
+            assert_eq!(lifecycle_calls.load(Ordering::Relaxed), 1);
 
-        let runtime =
-            crate::PoolRuntime::new(0, "test".to_owned(), None, PoolHooksConfig::default());
-        let groups = crate::worker_policy::WorkerGroups::new(runtime);
-        let group_id = groups.add("test").id();
+            let runtime =
+                crate::PoolRuntime::new(0, "test".to_owned(), None, PoolHooksConfig::default());
+            let groups = crate::worker_policy::WorkerGroups::new(runtime);
+            let group_id = groups.add("test").id();
 
-        hooks
-            .retain_admitted_task_hook("test")
-            .expect("task hook is installed before release")
-            .notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
-        assert_eq!(task_calls.load(Ordering::Relaxed), 1);
+            hooks
+                .retain_admitted_task_hook("test")
+                .expect("task hook is installed before release")
+                .notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+            assert_eq!(task_calls.load(Ordering::Relaxed), 1);
 
-        let dispatcher = thread::spawn({
-            let hooks = Arc::clone(&hooks);
-            move || {
-                for _ in 0..4 {
-                    if let Some(hook) = hooks.retain_lifecycle_hook("test") {
-                        hook.notify_pool_poisoned();
-                    }
-                    if let Some(hook) = hooks.retain_admitted_task_hook("test") {
-                        hook.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+            let dispatcher = thread::spawn({
+                let hooks = Arc::clone(&hooks);
+                move || {
+                    for _ in 0..4 {
+                        if let Some(hook) = hooks.retain_lifecycle_hook("test") {
+                            hook.notify_pool_poisoned();
+                        }
+                        if let Some(hook) = hooks.retain_admitted_task_hook("test") {
+                            hook.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+                        }
                     }
                 }
-            }
-        });
-        hooks.release("test");
-        dispatcher.join().unwrap();
+            });
+            hooks.release("test");
+            dispatcher.join().unwrap();
 
-        let lifecycle_after_release = lifecycle_calls.load(Ordering::Relaxed);
-        let task_after_release = task_calls.load(Ordering::Relaxed);
-        assert!((1..=5).contains(&lifecycle_after_release));
-        assert!((1..=5).contains(&task_after_release));
-        assert!(hooks.task_event_mask().is_empty());
-        assert!(hooks.retain_lifecycle_hook("test").is_none());
-        assert!(hooks.retain_admitted_task_hook("test").is_none());
-        assert_eq!(
-            lifecycle_calls.load(Ordering::Relaxed),
-            lifecycle_after_release
-        );
-        assert_eq!(task_calls.load(Ordering::Relaxed), task_after_release);
+            let lifecycle_after_release = lifecycle_calls.load(Ordering::Relaxed);
+            let task_after_release = task_calls.load(Ordering::Relaxed);
+            assert!((1..=5).contains(&lifecycle_after_release));
+            assert!((1..=5).contains(&task_after_release));
+            assert!(hooks.task_event_mask().is_empty());
+            assert!(hooks.retain_lifecycle_hook("test").is_none());
+            assert!(hooks.retain_admitted_task_hook("test").is_none());
+            assert_eq!(
+                lifecycle_calls.load(Ordering::Relaxed),
+                lifecycle_after_release
+            );
+            assert_eq!(task_calls.load(Ordering::Relaxed), task_after_release);
+        });
     }
 }

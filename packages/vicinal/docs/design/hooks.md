@@ -25,9 +25,11 @@ a setter replace the previously configured callback (last setter wins).
 
 `PoolBuilder::on_lifecycle` registers a callback receiving `LifecycleEvent`:
 
-* `GroupAdded(GroupEvent)` — emitted after a worker group is registered and its route is
-  published in the pool, before workers for that group report `WorkerReady`. Reentrant
-  submissions from `GroupAdded` can therefore route to the newly added group without deadlock.
+* `GroupAdded(GroupEvent)` — emitted after a worker group is registered, before workers for
+  that group report `WorkerReady`. When a policy adds a group during selection, the callback
+  runs after selection returns. Other additions can invoke the callback before `add` returns,
+  so policies must not hold locks that prevent reentrant submission. The callback must not
+  wait for work submitted to the new group.
 * `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
   `PoolBuilder::thread_init` succeed and before the worker executes tasks. For workers
   reserved during `WorkerPolicy::bind`, `WorkerReady` completes before `PoolBuilder::build()`
@@ -44,6 +46,7 @@ a setter replace the previously configured callback (last setter wins).
 
 `PoolBuilder::thread_init` remains separate from `on_lifecycle`: `thread_init` is a worker
 setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.
+Callbacks running on a worker must not synchronously shut down their own pool.
 
 ## Flat per-task events (`on_task`)
 

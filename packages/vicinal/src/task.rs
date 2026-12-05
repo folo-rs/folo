@@ -34,9 +34,16 @@ pub(crate) trait VicinalTask: Send + 'static {
 
     /// Records that this task has been pushed into a worker group's queue.
     ///
-    /// Called under the queue lock without invoking user code. Observed tasks use this
+    /// Admission code calls this only for wrappers selected at compile time to require tracking.
+    /// The call occurs under the queue lock without invoking user code. Observed tasks use the
     /// transition to distinguish admitted-then-cancelled drops from rejected admissions.
     fn mark_admitted(self: Pin<&mut Self>) {}
+}
+
+/// Selects admission bookkeeping from the concrete wrapper before task type erasure.
+pub(crate) trait TaskAdmissionTracking {
+    /// Whether the admission path must publish the transition into the concrete wrapper.
+    const TRACK_ADMISSION: bool;
 }
 
 /// Owning handle to a type-erased task, as stored in a worker group's task queue.
@@ -124,6 +131,13 @@ where
     }
 }
 
+impl<F> TaskAdmissionTracking for TaskWrapper<F>
+where
+    F: FnOnce() + Send + 'static,
+{
+    const TRACK_ADMISSION: bool = false;
+}
+
 /// Preserves the original body until execution or cancellation transfers it to the caller.
 struct JoinedTask<F, R>
 where
@@ -179,7 +193,7 @@ pub(crate) fn wrap_task<R, F>(
     task: F,
     sender: PooledSender<TaskResult<R>>,
     spawn_time: Instant,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
@@ -194,7 +208,10 @@ where
 ///
 /// Panics are caught and logged instead of being forwarded through a channel.
 /// Metrics for scheduling delay and execution time are still recorded.
-pub(crate) fn wrap_task_and_forget<F>(task: F, spawn_time: Instant) -> impl VicinalTask
+pub(crate) fn wrap_task_and_forget<F>(
+    task: F,
+    spawn_time: Instant,
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
 {
@@ -388,6 +405,10 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
     }
 }
 
+impl<B: ObservedBody, O: TaskExecutionObserver> TaskAdmissionTracking for ObservedTask<B, O> {
+    const TRACK_ADMISSION: bool = true;
+}
+
 #[pinned_drop]
 impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O> {
     fn drop(self: Pin<&mut Self>) {
@@ -438,7 +459,7 @@ pub(crate) fn wrap_task_with_hooks<R, F>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     cancelled_hook: Option<TaskHook>,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
@@ -463,7 +484,7 @@ pub(crate) fn wrap_task_and_forget_with_hooks<F>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     cancelled_hook: Option<TaskHook>,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
 {
@@ -493,7 +514,7 @@ pub(crate) fn wrap_task_with_observer<R, F, O>(
     priority: TaskPriority,
     observer: O,
     cancelled_hook: Option<TaskHook>,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
@@ -520,7 +541,7 @@ pub(crate) fn wrap_task_and_forget_with_observer<F, O>(
     priority: TaskPriority,
     observer: O,
     cancelled_hook: Option<TaskHook>,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
     O: TaskObserver,

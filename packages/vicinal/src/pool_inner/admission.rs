@@ -152,7 +152,7 @@ impl PoolInner {
         task: ErasedTaskHandle,
         urgent: bool,
     ) {
-        match self.enqueue_result(state, task, urgent) {
+        match self.enqueue_result::<false>(state, task, urgent) {
             Ok(_) => {}
             Err(failure) => failure.resume(),
         }
@@ -163,7 +163,7 @@ impl PoolInner {
     /// Enqueues a prepared task into `state`, returning whether it was admitted or rejected by
     /// clean shutdown.
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn enqueue_result(
+    pub(crate) fn enqueue_result<const TRACK_ADMISSION: bool>(
         self: &Arc<Self>,
         state: &WorkerGroupState,
         task: ErasedTaskHandle,
@@ -189,9 +189,12 @@ impl PoolInner {
             let mut prepared = task
                 .take()
                 .expect("the queue branch is the only consumer of this prepared task");
-            // Mark admission under the queue lock without calling user code, so later drop
-            // distinguishes admitted-then-cancelled tasks from rejected admissions.
-            prepared.as_pin_mut().mark_admitted();
+            // The const branch removes the virtual no-op entirely from the ordinary task path.
+            // Observed tasks need this under the queue lock so their drop can distinguish an
+            // admitted-then-cancelled task from one rejected before admission.
+            if TRACK_ADMISSION {
+                prepared.as_pin_mut().mark_admitted();
+            }
             queue.push_back(prepared);
             // Keep the queue locked until the observation is published so a worker cannot
             // finish an admitted task before inspection can record the admission.
