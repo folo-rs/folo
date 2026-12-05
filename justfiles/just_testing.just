@@ -114,8 +114,22 @@ bench-cg TARGET="":
 
 
 [group('testing')]
+[script]
 miri FILTER="":
-    cargo +{{ env_var('RUST_NIGHTLY') }} miri nextest run {{ target_package }} --no-fail-fast --all-features {{ FILTER }} --locked --no-tests=pass
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = "Stop"
+    $PSNativeCommandUseErrorActionPreference = $true
+
+    # All Miri recipes share Cargo selection without changing their test or feature scope.
+    # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
+    Import-Module "{{ justfile_directory() }}/scripts/build/Miri.psm1" -Force
+    # Sysroot construction needs nightly Cargo's unstable flags even when workspace builds do not.
+    # A caller-supplied sysroot is already prepared and must not require Rust sources.
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    }
+    $env:CARGO = Get-MiriCargo
+    rustup run $env:RUST_NIGHTLY cargo-miri miri nextest run {{ target_package }} --no-fail-fast --all-features {{ FILTER }} --locked --no-tests=pass
 
 [group('testing')]
 [script]
@@ -132,7 +146,13 @@ miri-harder SHARD="" FILTER="":
     $seedRange = Get-MiriSeedRange -Spec "{{ SHARD }}"
     $env:MIRIFLAGS = "-Zmiri-many-seeds=$seedRange"
     Write-Host "Running miri-harder with seed range: $seedRange"
-    cargo +$env:RUST_NIGHTLY miri test {{ target_package }} --no-fail-fast --all-features --lib {{ FILTER }} --locked -- --quiet
+    # Prepare the selected target's sysroot with nightly before selecting workspace Cargo.
+    # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup {{ FILTER }}
+    }
+    $env:CARGO = Get-MiriCargo
+    rustup run $env:RUST_NIGHTLY cargo-miri miri test {{ target_package }} --no-fail-fast --all-features --lib {{ FILTER }} --locked -- --quiet
 
 [group('testing')]
 [script]
@@ -141,10 +161,17 @@ miri-example EXAMPLE:
     $ErrorActionPreference = "Stop"
     $PSNativeCommandUseErrorActionPreference = $true
 
+    Import-Module "{{ justfile_directory() }}/scripts/build/Miri.psm1" -Force
+    # Ref: docs/build-and-tooling.md#miri-cargo-compatibility.
+    if ($null -eq $env:MIRI_SYSROOT) {
+        cargo +$env:RUST_NIGHTLY miri setup
+    }
+    $env:CARGO = Get-MiriCargo
+
     if ("{{ package }}" -eq "") {
-        cargo +$env:RUST_NIGHTLY miri run --all-features --example {{ EXAMPLE }} --locked
+        rustup run $env:RUST_NIGHTLY cargo-miri miri run --all-features --example {{ EXAMPLE }} --locked
     } else {
-        cargo +$env:RUST_NIGHTLY miri run -p {{ package }} --all-features --example {{ EXAMPLE }} --locked
+        rustup run $env:RUST_NIGHTLY cargo-miri miri run -p {{ package }} --all-features --example {{ EXAMPLE }} --locked
     }
 
 [group('testing')]

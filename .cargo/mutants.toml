@@ -65,10 +65,31 @@ exclude_re = [
     'packages/vicinal/src/worker\.rs:\d+:\d+: replace BindingReservation::(initialize|complete) with \(\)$',
     'packages/vicinal/src/worker\.rs:\d+:\d+: replace <impl Drop for BindingReservation>::drop with \(\)$',
 
+    # Without binding reservations, build can return before sibling initializers enter.
+    # Early pool teardown then prevents a sibling from reaching the barrier or channel
+    # handshake already awaited by another initializer. A separate assertion cannot release it.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::begin_worker_binding with \(\)$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::reserve_binding_worker -> bool with false$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: delete ! in PoolRuntime::reserve_binding_worker$',
+
     # Without the exit accounting, teardown waits for participation that was never released.
     "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitGuard<'_>>::drop with \\(\\)$",
 
     # Fixtures wait for signals sent by the initializer; omitting it leaves them blocked
     # with the mutation watchdog disabled. Keep other replacements enabled.
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::thread_init -> Option<Arc<ThreadInit>> with None$',
+
+    # Failure publication and draining release queued captures that unblock participating
+    # workers. Omitting these boundaries strands those workers before cleanup can complete.
+    # As with the drain exclusions above, keep all non-no-op mutations enabled.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(fail_for_submission|complete_failure) -> Option<PanicFailures> with None$',
+
+    # An escaping secondary destructor panic interrupts the failure cleanup that releases
+    # blocked workers. A separate test catching that panic cannot unblock every other fixture.
+    'packages/vicinal/src/task_panic\.rs:\d+:\d+: replace discard_panic_safely with \(\)$',
+
+    # Intersection excludes the new processor, producing an empty affinity mask while holding
+    # its write lock. The resulting unwind poisons that lock; worker diagnostics then fail
+    # before reaching the synchronization signals awaited by locality fixtures.
+    'packages/vicinal/src/built_in_worker_policy\.rs:\d+:\d+: replace \|\| with && in BoundBuiltInPolicy::expand_if_needed$',
 ]

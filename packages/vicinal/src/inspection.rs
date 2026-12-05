@@ -428,6 +428,7 @@ mod tests {
                 .unwrap();
             let scheduler = pool.scheduler();
             let barrier = Arc::new(Barrier::new(PRODUCER_COUNT + 1));
+            let mut all_groups_observed = true;
 
             std::thread::scope(|scope| {
                 for producer in 0..PRODUCER_COUNT {
@@ -450,11 +451,14 @@ mod tests {
 
                 for _ in 0..TASKS_PER_PRODUCER {
                     barrier.wait();
-                    assert!(pool.inspect_groups().next().is_some());
+                    // Finish every rendezvous before asserting, so missing observations
+                    // cannot strand producers at a later barrier.
+                    all_groups_observed &= pool.inspect_groups().next().is_some();
                     barrier.wait();
                 }
             });
 
+            assert!(all_groups_observed);
             let sample = pool.inspect_groups().next().unwrap();
             assert_eq!(
                 sample.admitted_tasks(),

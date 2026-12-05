@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-release-plan"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "clap",
  "crp_diag",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "crp_diag"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "mutants",
  "static_assertions",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "crp_native"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "command-group",
  "criterion",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "crp_publication"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "crp-publication-test-helper",
  "crp_diag",
@@ -1230,6 +1230,7 @@ dependencies = [
  "crp_workspace",
  "dunce",
  "flate2",
+ "http",
  "mutants",
  "ohno",
  "reqwest",
@@ -1247,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "crp_versioning"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "criterion",
  "crp_diag",
@@ -1265,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "crp_workspace"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "criterion",
  "crp_diag",
@@ -2603,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "nm"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "nm_impl",
  "static_assertions",
@@ -2612,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "nm_impl"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "criterion",
  "fast_time",
@@ -2629,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "nm",
  "nm_otel_impl",
@@ -2642,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "nm_otel_impl"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "alloc_tracker",
  "criterion",
@@ -4414,7 +4415,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vicinal"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "all_the_time",
  "alloc_tracker",

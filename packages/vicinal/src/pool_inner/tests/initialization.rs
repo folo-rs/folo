@@ -154,12 +154,16 @@ fn initialization_is_concurrent_and_submission_does_not_wait() {
             .unwrap();
 
         let task = pool.scheduler().spawn(|| assert!(INITIALIZED.get()));
-        let sample = pool.inspect_groups().next().unwrap();
-        assert_eq!(sample.regular_queue_len(), 1);
-        assert_eq!(sample.admitted_tasks(), 1);
+        let sample = pool.inspect_groups().next();
 
+        // Samples retain their values. Release the initializers before checking the
+        // observation so a broken metric cannot strand them during pool destruction.
         release.wait();
         block_on(task).unwrap();
+
+        let sample = sample.unwrap();
+        assert_eq!(sample.regular_queue_len(), 1);
+        assert_eq!(sample.admitted_tasks(), 1);
     });
 }
 
@@ -200,19 +204,20 @@ fn admission_is_observable_after_worker_completion_before_submission_returns() {
 
         admission_pause.recv().unwrap();
         task_completion.recv().unwrap();
-        assert_eq!(
-            submission_completion.try_recv().unwrap_err(),
-            TryRecvError::Empty
-        );
+        let submission_state = submission_completion.try_recv();
+        let sample = pool.inspect_groups().next();
 
-        let sample = pool.inspect_groups().next().unwrap();
-        assert_eq!(sample.regular_queue_len(), 0);
-        assert_eq!(sample.urgent_queue_len(), 0);
-        assert_eq!(sample.admitted_tasks(), 1);
-
+        // Preserve the paused observations, but finish coordination before any assertion
+        // can unwind while the submitter still owns the admission callback.
         resume_admission.send(()).unwrap();
         submission_completion.recv().unwrap();
         submitter.join().unwrap();
+
+        assert_eq!(submission_state.unwrap_err(), TryRecvError::Empty);
+        let sample = sample.unwrap();
+        assert_eq!(sample.regular_queue_len(), 0);
+        assert_eq!(sample.urgent_queue_len(), 0);
+        assert_eq!(sample.admitted_tasks(), 1);
     });
 }
 

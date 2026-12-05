@@ -49,11 +49,11 @@ cpulist = { version = "1.1.14", path = "packages/cpulist", default-features = fa
 criterion = { version = "0.8.2", default-features = false, features = ["async"] }
 # Exact requirements declare the application's version group; update component versions/pins together.
 # Ref: docs/impl-crate-split.md, cargo-release-plan and its private components.
-crp_diag = { version = "=0.9.3", path = "packages/crp_diag", default-features = false }
-crp_native = { version = "=0.9.3", path = "packages/crp_native", default-features = false }
-crp_publication = { version = "=0.9.3", path = "packages/crp_publication", default-features = false }
-crp_versioning = { version = "=0.9.3", path = "packages/crp_versioning", default-features = false }
-crp_workspace = { version = "=0.9.3", path = "packages/crp_workspace", default-features = false }
+crp_diag = { version = "=0.9.4", path = "packages/crp_diag", default-features = false }
+crp_native = { version = "=0.9.4", path = "packages/crp_native", default-features = false }
+crp_publication = { version = "=0.9.4", path = "packages/crp_publication", default-features = false }
+crp_versioning = { version = "=0.9.4", path = "packages/crp_versioning", default-features = false }
+crp_workspace = { version = "=0.9.4", path = "packages/crp_workspace", default-features = false }
 ctor = { version = "1.0.8", default-features = false, features = ["std"] }
 ctrlc = { version = "3.5.0", default-features = false }
 deranged = { version = "0.5.2", default-features = false }
@@ -99,9 +99,9 @@ mimalloc = { version = "0.1.52", default-features = false }
 mockall = { version = "0.15.0", default-features = false }
 mutants = { version = "0.0.4", default-features = false }
 new_zealand = { version = "1.0.13", path = "packages/new_zealand", default-features = false }
-nm = { version = "0.1.57", path = "packages/nm", default-features = false }
-nm_impl = { version = "=0.1.57", path = "packages/nm_impl", default-features = false }
-nm_otel_impl = { version = "=0.8.3", path = "packages/nm_otel_impl", default-features = false }
+nm = { version = "0.1.58", path = "packages/nm", default-features = false }
+nm_impl = { version = "=0.1.58", path = "packages/nm_impl", default-features = false }
+nm_otel_impl = { version = "=0.8.4", path = "packages/nm_otel_impl", default-features = false }
 nonempty = { version = "0.12.0", default-features = false, features = ["std"] }
 num-integer = { version = "0.1.46", default-features = false, features = ["std"] }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
@@ -378,15 +378,20 @@ volatile_composites = "warn"
 while_float = "warn"
 with_capacity_zero = "warn"
 
+[profile.dev]
+# Line tables provide file and line information for stack traces and profiling
+# without the build-time and artifact-size overhead of full debug information.
+debug = "line-tables-only"
+
 [profile.release]
 # This ensures we have high quality data with proper stack traces when profiling.
 debug = "line-tables-only"
 
 [profile.test]
-# This is supposed to be the default (inherited from "dev") but in practice,
-# fails to be so when running llvm-cov to measure test coverage. Explicitly
-# specifying this here to ensure we always have proper errors and stack traces.
-debug = "full"
+# Explicitly set line-tables-only here (in addition to `dev`) because `cargo-llvm-cov`
+# can otherwise override inherited debug settings; line tables provide file/line info
+# for test stack traces and coverage without full debug overhead.
+debug = "line-tables-only"
 
 [profile.mutants]
 inherits = "test"

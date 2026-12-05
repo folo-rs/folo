@@ -878,13 +878,15 @@ pub(crate) type WorkerEntry = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::fmt::{Display, Formatter, Result as FmtResult};
+    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
 
+    use super::WorkerGroupDescription;
     use crate::Pool;
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, Worker, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -939,5 +941,58 @@ mod tests {
         let _urgent = scheduler.spawn_urgent(|| ());
 
         assert_eq!(group.queue_len(), 2);
+    }
+
+    #[test]
+    fn description_destruction_contains_its_panic() {
+        /// Models policy-owned description state that fails during terminal cleanup.
+        struct PanickingDescription;
+
+        impl Display for PanickingDescription {
+            fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+                f.write_str("test group")
+            }
+        }
+
+        impl Drop for PanickingDescription {
+            fn drop(&mut self) {
+                panic!("description cleanup");
+            }
+        }
+
+        drop(WorkerGroupDescription::new(PanickingDescription));
+    }
+
+    #[test]
+    fn update_destruction_poisons_pool_and_preserves_its_payload() {
+        /// Identifies the callback capture's failure after the submission claims it.
+        struct UpdateCleanupFailure;
+
+        /// Models an update callback whose captured state fails when the worker releases it.
+        struct PanickingCapture;
+
+        impl Drop for PanickingCapture {
+            fn drop(&mut self) {
+                panic_any(UpdateCleanupFailure);
+            }
+        }
+
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy)
+            .build()
+            .unwrap();
+        let group = pool.inner.groups.iter().next().unwrap();
+        let capture = PanickingCapture;
+        group.discard_update(Some(Box::new(move || {
+            _ = &capture;
+        })));
+
+        assert!(pool.is_poisoned());
+        let failure = catch_unwind(AssertUnwindSafe(|| pool.scheduler().spawn(|| ()))).unwrap_err();
+        assert!(failure.is::<UpdateCleanupFailure>());
     }
 }
