@@ -6,7 +6,7 @@ use events_once::{PooledReceiver, PooledSender};
 use tracing::trace;
 
 use crate::hooks::{
-    InlineTaskObserver, RetainedTaskHook, TaskEvents, TaskHook, TaskKind, TaskObserver,
+    InlineTaskObserver, RetainedTaskHook, TaskHookSnapshot, TaskKind, TaskObserver,
     TaskObserverEnd, TaskPriority,
 };
 use crate::metrics::CLOCK;
@@ -250,7 +250,7 @@ impl Scheduler {
         let priority = TaskPriority::from_urgent(urgent);
         let mut observation =
             PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
-        let cancelled_hook = observation.take_cancelled_hook();
+        let task_hook = observation.take_task_hook();
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -263,7 +263,7 @@ impl Scheduler {
             group,
             priority,
             observer,
-            cancelled_hook,
+            task_hook,
         );
         let submission = self.submit_joined_task(state, wrapped, receiver, urgent);
         let was_admitted = match &submission {
@@ -308,7 +308,7 @@ impl Scheduler {
             priority,
             TaskKind::FireAndForget,
         );
-        let cancelled_hook = observation.take_cancelled_hook();
+        let task_hook = observation.take_task_hook();
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -320,7 +320,7 @@ impl Scheduler {
             group,
             priority,
             observer,
-            cancelled_hook,
+            task_hook,
         );
         let submission = self.submit_fire_and_forget_task(state, wrapped, urgent);
         let was_admitted = match &submission {
@@ -368,7 +368,7 @@ impl Scheduler {
             PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
 
         let submission = if observation.needs_wrapper() {
-            let cancelled_hook = observation.take_cancelled_hook();
+            let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_with_hooks(
                 task.take()
                     .expect("submission keeps the task in this Option until first wrapping"),
@@ -377,7 +377,7 @@ impl Scheduler {
                 Arc::clone(&self.inner.runtime),
                 group,
                 priority,
-                cancelled_hook,
+                task_hook,
             );
             self.submit_joined_task(state, wrapped, receiver, urgent)
         } else {
@@ -438,7 +438,7 @@ impl Scheduler {
         );
 
         let submission = if observation.needs_wrapper() {
-            let cancelled_hook = observation.take_cancelled_hook();
+            let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_and_forget_with_hooks(
                 task.take().expect(
                     "fire-and-forget wrapping is the first operation that consumes this task",
@@ -447,7 +447,7 @@ impl Scheduler {
                 Arc::clone(&self.inner.runtime),
                 group,
                 priority,
-                cancelled_hook,
+                task_hook,
             );
             self.submit_fire_and_forget_task(state, wrapped, urgent)
         } else {
@@ -794,11 +794,8 @@ struct PreparedTaskHooks<'a> {
     // Retained `Admitted` callback so concurrent shutdown cannot detach it between enqueue and
     // emission on the submitting thread.
     admitted_hook: Option<RetainedTaskHook<'a>>,
-    // Retained `Cancelled` callback passed into `ObservedTask` so admitted-task cancellation still
-    // fires even if concurrent shutdown detaches the registry while an observer finishes.
-    cancelled_hook: Option<TaskHook>,
-    // True when worker-side or cancellation-side hooks require wrapping in `ObservedTask`.
-    needs_wrapper: bool,
+    // Callback and event mask passed into `ObservedTask` for worker-side and cancellation events.
+    task_hook: Option<TaskHookSnapshot>,
 }
 
 impl<'a> PreparedTaskHooks<'a> {
@@ -809,37 +806,28 @@ impl<'a> PreparedTaskHooks<'a> {
         priority: TaskPriority,
         kind: TaskKind,
     ) -> Self {
-        let task_events = runtime.task_event_mask();
         let admitted_hook = runtime.retain_admitted_task_hook();
         // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
         // wrapping the queued task in `ObservedTask`.
-        let needs_wrapper = task_events.contains(TaskEvents::STARTED)
-            || task_events.contains(TaskEvents::FINISHED)
-            || task_events.contains(TaskEvents::CANCELLED);
-        let cancelled_hook = if needs_wrapper {
-            runtime.retain_cancelled_task_hook()
-        } else {
-            None
-        };
+        let task_hook = runtime.retain_task_hook_snapshot();
 
         Self {
             group,
             priority,
             kind,
             admitted_hook,
-            cancelled_hook,
-            needs_wrapper,
+            task_hook,
         }
     }
 
     /// Returns whether the task must be wrapped in `ObservedTask`.
     fn needs_wrapper(&self) -> bool {
-        self.needs_wrapper
+        self.task_hook.is_some()
     }
 
-    /// Transfers the retained `Cancelled` callback into `ObservedTask`.
-    fn take_cancelled_hook(&mut self) -> Option<TaskHook> {
-        self.cancelled_hook.take()
+    /// Transfers the retained worker-side callback and event mask into `ObservedTask`.
+    fn take_task_hook(&mut self) -> Option<TaskHookSnapshot> {
+        self.task_hook.take()
     }
 
     /// Delivers `TaskEvent::Admitted` when the submission actually reached the queue.

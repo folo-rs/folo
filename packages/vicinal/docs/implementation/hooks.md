@@ -20,10 +20,13 @@ dropping a cloned callback.
 * A post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a caller-provided task
   observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
   stored inline with the body inside the same heterogeneous `infinity_pool` task slot, preserving
-  static dispatch. `ObservedTask` also retains the `CANCELLED` callback when enabled so cancellation
-  still delivers `TaskEvent::Cancelled` if concurrent shutdown detaches the registry while an
-  observer is finishing. The pool still allocates task storage when the applicable layout has no
-  reusable capacity.
+  static dispatch. During submission, `ObservedTask` captures one `Arc` callback and the mask of
+  selected post-admission events. `STARTED`, `FINISHED`, and `CANCELLED` reuse that retained
+  callback without acquiring the registry mutex or changing the callback reference count. This
+  also keeps delivery stable if concurrent shutdown detaches the registry while an observer is
+  finishing. The snapshot owns panic-contained release independently of transfer, so submission
+  preparation can unwind without exposing the callback destructor. The pool still allocates task
+  storage when the applicable layout has no reusable capacity.
 
 ## Admission tracking and deterministic happens-before
 
@@ -71,11 +74,13 @@ become `TaskObserverEnd::Panicked` inside the observed body before this boundary
 
 ## Panic containment and callback release
 
-`PoolHooks` clones the callback `Arc` under its short slot mutex, releases the mutex, and invokes
-the callback inside `contain_hook_panic`. Dropping the cloned `Arc` is contained in its own
-`contain_hook_panic` boundary after the call returns, so a panic in the callback body or its
-`Drop` is logged via `tracing::error!` and disposed of through `PanicFailures` without poisoning
-the pool.
+Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
+invoke them after releasing the mutex. `ObservedTask` instead captures one task-hook snapshot at
+submission and borrows its `Arc` for selected execution and cancellation events. Every callback
+invocation runs inside `contain_hook_panic`. Releasing a transient or task-retained `Arc` happens
+in a separate containment boundary outside registry and queue locks, so a panic in the callback
+body or its `Drop` is logged via `tracing::error!` and disposed of through `PanicFailures` without
+poisoning the pool.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
 their respective slot mutexes, dropping each taken callback outside the lock behind panic

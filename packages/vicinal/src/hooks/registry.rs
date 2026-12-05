@@ -16,6 +16,79 @@ use crate::pool_inner::POOL_LOG_TARGET;
 use crate::task_panic::{PanicFailures, extract_panic_message};
 use crate::worker_policy::WorkerGroupId;
 
+/// Per-task callback and event filter retained outside the shared hook registry.
+///
+/// A task acquires one snapshot during submission and reuses it for every selected worker-side
+/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. The
+/// destructor supplies panic containment if preparation unwinds before transfer to the task.
+pub(crate) struct TaskHookSnapshot {
+    events: TaskEvents,
+    hook: Option<TaskHook>,
+    pool_name: Arc<str>,
+}
+
+impl TaskHookSnapshot {
+    /// Emits `TaskEvent::Started` when the submission selected it.
+    pub(crate) fn notify_started(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if self.events.contains(TaskEvents::STARTED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Started {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                worker: WorkerEvent::new(&self.pool_name, group_id),
+            });
+        }
+    }
+
+    /// Emits `TaskEvent::Finished` when the submission selected it.
+    pub(crate) fn notify_finished(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+        outcome: TaskOutcome,
+    ) {
+        if self.events.contains(TaskEvents::FINISHED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Finished {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                worker: WorkerEvent::new(&self.pool_name, group_id),
+                outcome,
+            });
+        }
+    }
+
+    /// Emits `TaskEvent::Cancelled` when the submission selected it.
+    pub(crate) fn notify_cancelled(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if self.events.contains(TaskEvents::CANCELLED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Cancelled {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+            });
+        }
+    }
+}
+
+impl Drop for TaskHookSnapshot {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(&self.pool_name, "drop task hook", || drop(hook));
+        }
+    }
+}
+
 /// Paired per-task hook callback and non-empty event mask collected on [`PoolBuilder`](crate::PoolBuilder).
 pub(crate) struct TaskHookConfig {
     pub(crate) events: TaskEvents,
@@ -62,9 +135,10 @@ impl RetainedTaskHook<'_> {
         kind: TaskKind,
     ) {
         if let Some(hook) = self.hook.take() {
-            invoke_task_hook(hook, self.pool_name, || TaskEvent::Admitted {
+            invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
                 task: TaskInfo::new(self.pool_name, group_id, priority, kind),
             });
+            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
         }
     }
 }
@@ -181,13 +255,27 @@ impl PoolHooks {
             })
     }
 
-    /// Clones the subscribed task hook if `TaskEvents::CANCELLED` is currently enabled.
+    /// Captures the task hook and event mask for worker-side task transitions.
     ///
-    /// Stored on `ObservedTask` before queue admission so an admitted task that is later
-    /// cancelled during submission-failure cleanup still delivers `TaskEvent::Cancelled` even
-    /// if concurrent pool shutdown detaches the registry while a stateful observer is running.
-    pub(crate) fn retain_cancelled_task_hook(&self) -> Option<TaskHook> {
-        self.clone_task_hook(TaskEvents::CANCELLED)
+    /// `ObservedTask` retains one cloned `Arc` from this snapshot through execution or
+    /// cancellation, so worker dispatch does not revisit this registry or clone the callback.
+    pub(crate) fn retain_task_hook_snapshot(
+        &self,
+        pool_name: &Arc<str>,
+    ) -> Option<TaskHookSnapshot> {
+        let events = self
+            .task_event_mask()
+            .intersection(TaskEvents::STARTED | TaskEvents::FINISHED | TaskEvents::CANCELLED);
+        if events.is_empty() {
+            return None;
+        }
+
+        let guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|hook| TaskHookSnapshot {
+            events,
+            hook: Some(AssertUnwindSafe(Arc::clone(&hook.0))),
+            pool_name: Arc::clone(pool_name),
+        })
     }
 
     /// Clones the lifecycle hook if one is currently installed.
@@ -209,49 +297,6 @@ impl PoolHooks {
             hook: Some(AssertUnwindSafe(Arc::clone(&hook.0))),
             pool_name,
         })
-    }
-
-    /// Emits `TaskEvent::Started` if subscribed.
-    pub(crate) fn notify_task_started(
-        &self,
-        pool_name: &str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        self.notify_task(TaskEvents::STARTED, pool_name, || TaskEvent::Started {
-            task: TaskInfo::new(pool_name, group_id, priority, kind),
-            worker: WorkerEvent::new(pool_name, group_id),
-        });
-    }
-
-    /// Emits `TaskEvent::Finished` if subscribed.
-    pub(crate) fn notify_task_finished(
-        &self,
-        pool_name: &str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-        outcome: TaskOutcome,
-    ) {
-        self.notify_task(TaskEvents::FINISHED, pool_name, || TaskEvent::Finished {
-            task: TaskInfo::new(pool_name, group_id, priority, kind),
-            worker: WorkerEvent::new(pool_name, group_id),
-            outcome,
-        });
-    }
-
-    /// Emits `TaskEvent::Cancelled` if subscribed.
-    pub(crate) fn notify_task_cancelled(
-        &self,
-        pool_name: &str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        self.notify_task(TaskEvents::CANCELLED, pool_name, || TaskEvent::Cancelled {
-            task: TaskInfo::new(pool_name, group_id, priority, kind),
-        });
     }
 
     /// Emits `LifecycleEvent::GroupAdded` if a lifecycle hook is installed.
@@ -312,22 +357,6 @@ impl PoolHooks {
             .map(|hook| AssertUnwindSafe(Arc::clone(&hook.0)))
     }
 
-    /// Shared dispatcher for per-task hooks.
-    ///
-    /// Filters by the subscribed `TaskEvents` mask, clones the callback while holding only its
-    /// slot lock, drops the guard before constructing the event lazily, and invokes the callback
-    /// unlocked inside a panic boundary while releasing its `Arc` in a separate boundary.
-    fn notify_task<'a>(
-        &self,
-        flag: TaskEvents,
-        pool_name: &'a str,
-        build_event: impl FnOnce() -> TaskEvent<'a>,
-    ) {
-        if let Some(hook) = self.clone_task_hook(flag) {
-            invoke_task_hook(hook, pool_name, build_event);
-        }
-    }
-
     /// Shared dispatcher for pool and worker lifecycle hooks.
     ///
     /// Filters by lifecycle callback presence, clones the callback while holding only its slot
@@ -373,30 +402,14 @@ fn release_slot<T>(slot: &Mutex<Option<T>>, pool_name: &str, hook_kind: &str) {
     }
 }
 
-/// Invokes a retained task hook for `TaskEvent::Cancelled` and drops it in a separate boundary.
-pub(crate) fn invoke_retained_task_cancelled(
-    hook: TaskHook,
-    pool_name: &str,
-    group_id: WorkerGroupId,
-    priority: TaskPriority,
-    kind: TaskKind,
-) {
-    invoke_task_hook(hook, pool_name, || TaskEvent::Cancelled {
-        task: TaskInfo::new(pool_name, group_id, priority, kind),
-    });
-}
-
-/// Invokes a cloned task hook and releases its `Arc` in separate panic boundaries.
+/// Invokes a retained task hook without cloning or releasing its `Arc`.
 fn invoke_task_hook<'a>(
-    hook: TaskHook,
+    hook: &TaskHook,
     pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
     contain_hook_panic(pool_name, "on_task", || {
         (hook.0)(build_event());
-    });
-    contain_hook_panic(pool_name, "drop task hook", || {
-        drop(hook);
     });
 }
 

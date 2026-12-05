@@ -13,8 +13,8 @@ use plurality::{Box as PoolBox, coerce};
 use tracing::error;
 
 use crate::hooks::{
-    InlineTaskObserver, NoTaskObserver, TaskExecutionObserver, TaskHook, TaskKind, TaskObserver,
-    TaskObserverEnd, TaskOutcome, TaskPriority, contain_hook_panic,
+    InlineTaskObserver, NoTaskObserver, TaskExecutionObserver, TaskHookSnapshot, TaskKind,
+    TaskObserver, TaskObserverEnd, TaskOutcome, TaskPriority,
 };
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
 use crate::worker_policy::WorkerGroupId;
@@ -327,10 +327,9 @@ struct ObservedTask<B: ObservedBody, O: TaskExecutionObserver> {
     priority: TaskPriority,
     // Concrete observation state remains inline in the pool's task storage.
     observer: Option<O>,
-    // Retained flat `Cancelled` callback so submission-failure cleanup still delivers
-    // `TaskEvent::Cancelled` even if concurrent shutdown detaches the registry while a stateful
-    // observer is running.
-    cancelled_hook: Option<TaskHook>,
+    // Flat task callback and event mask captured before admission so worker-side dispatch never
+    // revisits the shared hook registry.
+    task_hook: Option<TaskHookSnapshot>,
     // Set under the queue lock by `mark_admitted`; false if rejected before admission.
     admitted: bool,
 }
@@ -353,8 +352,9 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
 
         // Bracketing order: flat `on_task(Started)` outer, per-task `observer.started()` inner,
         // holding the observer's worker-local guard on the stack across body execution.
-        this.runtime
-            .notify_task_started(*this.group_id, *this.priority, B::KIND);
+        if let Some(hook) = this.task_hook.as_ref() {
+            hook.notify_started(*this.group_id, *this.priority, B::KIND);
+        }
 
         let mut result_slot = None;
         let mut metric_result = Ok(());
@@ -390,8 +390,9 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
             this.runtime
                 .run_observation_finished(observer, TaskObserverEnd::from(outcome));
         }
-        this.runtime
-            .notify_task_finished(*this.group_id, *this.priority, B::KIND, outcome);
+        if let Some(hook) = this.task_hook.as_ref() {
+            hook.notify_finished(*this.group_id, *this.priority, B::KIND, outcome);
+        }
 
         B::finish(completion);
 
@@ -419,33 +420,24 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                     this.runtime
                         .run_observation_finished(observer, TaskObserverEnd::Cancelled);
                 }
-                if let Some(hook) = this.cancelled_hook.take() {
-                    this.runtime.invoke_retained_task_cancelled(
-                        hook,
-                        *this.group_id,
-                        *this.priority,
-                        B::KIND,
-                    );
-                } else {
-                    this.runtime
-                        .notify_task_cancelled(*this.group_id, *this.priority, B::KIND);
+                if let Some(hook) = this.task_hook.take() {
+                    hook.notify_cancelled(*this.group_id, *this.priority, B::KIND);
                 }
             } else {
                 if let Some(observer) = this.observer.take() {
                     this.runtime
                         .run_observation_finished(observer, TaskObserverEnd::NotAdmitted);
                 }
-                // Release the unused `Cancelled` hook behind containment before `body.cancel()`
-                // so a panic in a fire-and-forget capture's destructor cannot unwind into an
-                // uncontained hook drop.
-                if let Some(hook) = this.cancelled_hook.take() {
-                    contain_hook_panic(this.runtime.pool_name(), "drop task hook", || drop(hook));
+                // Release the unused callback before `body.cancel()` so a capture destructor cannot
+                // unwind into an uncontained hook drop.
+                if let Some(hook) = this.task_hook.take() {
+                    drop(hook);
                 }
             }
             body.cancel();
         }
-        if let Some(hook) = this.cancelled_hook.take() {
-            contain_hook_panic(this.runtime.pool_name(), "drop task hook", || drop(hook));
+        if let Some(hook) = this.task_hook.take() {
+            drop(hook);
         }
     }
 }
@@ -458,7 +450,7 @@ pub(crate) fn wrap_task_with_hooks<R, F>(
     runtime: Arc<PoolRuntime>,
     group_id: WorkerGroupId,
     priority: TaskPriority,
-    cancelled_hook: Option<TaskHook>,
+    task_hook: Option<TaskHookSnapshot>,
 ) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
@@ -471,7 +463,7 @@ where
         group_id,
         priority,
         observer: Some(NoTaskObserver),
-        cancelled_hook,
+        task_hook,
         admitted: false,
     }
 }
@@ -483,7 +475,7 @@ pub(crate) fn wrap_task_and_forget_with_hooks<F>(
     runtime: Arc<PoolRuntime>,
     group_id: WorkerGroupId,
     priority: TaskPriority,
-    cancelled_hook: Option<TaskHook>,
+    task_hook: Option<TaskHookSnapshot>,
 ) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
@@ -495,7 +487,7 @@ where
         group_id,
         priority,
         observer: Some(NoTaskObserver),
-        cancelled_hook,
+        task_hook,
         admitted: false,
     }
 }
@@ -513,7 +505,7 @@ pub(crate) fn wrap_task_with_observer<R, F, O>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     observer: O,
-    cancelled_hook: Option<TaskHook>,
+    task_hook: Option<TaskHookSnapshot>,
 ) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
@@ -527,7 +519,7 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
-        cancelled_hook,
+        task_hook,
         admitted: false,
     }
 }
@@ -540,7 +532,7 @@ pub(crate) fn wrap_task_and_forget_with_observer<F, O>(
     group_id: WorkerGroupId,
     priority: TaskPriority,
     observer: O,
-    cancelled_hook: Option<TaskHook>,
+    task_hook: Option<TaskHookSnapshot>,
 ) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
@@ -553,7 +545,7 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
-        cancelled_hook,
+        task_hook,
         admitted: false,
     }
 }

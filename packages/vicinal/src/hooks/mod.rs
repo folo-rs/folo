@@ -16,7 +16,7 @@ pub(crate) use observer::{InlineTaskObserver, NoTaskObserver, TaskExecutionObser
 pub use observer::{TaskObserver, TaskObserverEnd};
 pub(crate) use registry::{
     PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskHookConfig,
-    contain_hook_panic, invoke_retained_task_cancelled,
+    TaskHookSnapshot, contain_hook_panic,
 };
 pub(crate) use task::TaskHook;
 pub use task::{TaskEvent, TaskEvents, TaskInfo, TaskKind, TaskOutcome, TaskPriority};

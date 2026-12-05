@@ -1,15 +1,16 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
 use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread;
+use std::thread::{self, Builder};
 use std::time::Instant;
 
 use all_the_time::Session as TimeSession;
 use alloc_tracker::{Allocator, Session as AllocSession};
 use criterion::measurement::WallTime;
 use criterion::{
-    BatchSize, BenchmarkGroup, Criterion, SamplingMode, criterion_group, criterion_main,
+    BatchSize, BenchmarkGroup, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
 use events_once::EventPool;
 use futures::executor::block_on;
@@ -18,7 +19,11 @@ use new_zealand::nz;
 use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::Pool;
+use vicinal::hooks::TaskEvents;
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
+use vicinal::worker_policy::{
+    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+};
 
 #[global_allocator]
 static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator);
@@ -35,12 +40,107 @@ const THREADPOOL_PIN_TASK_COUNT: usize = 30;
 /// Provides enough arithmetic to keep the task body observable without masking dispatch costs.
 const WORK_STEP_COUNT: usize = 32;
 
+/// Gives every worker enough short tasks for dispatch cost to dominate setup and timing noise.
+const HOOK_TASKS_PER_WORKER: usize = 1000;
+
 /// A deterministic input prevents the optimizer from replacing the task body with a constant.
 const WORK_SEED: u32 = 42;
 
 /// Standard LCG parameters provide inexpensive deterministic arithmetic.
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
+
+/// Selects the worker topology used by the task-hook scaling scenarios.
+#[derive(Clone, Copy, Debug)]
+enum HookWorkerScale {
+    One,
+    EveryProcessor,
+}
+
+/// Creates one pinned worker group per selected processor during pool construction.
+///
+/// Workers remain policy-owned so the benchmark can choose deterministic processor
+/// membership without relying on affinity expansion from submission threads.
+#[derive(Debug)]
+struct HookScalingPolicy {
+    scale: HookWorkerScale,
+}
+
+impl WorkerPolicy for HookScalingPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let available = context.hardware().processors();
+        let (workers, first_processor_index) = match self.scale {
+            // The benchmark producer is pinned to the first available processor. Move the
+            // single-worker control off that processor when possible; a one-processor host
+            // has no alternative and therefore intentionally shares it.
+            HookWorkerScale::One => (1, if available.len() > 1 { 1 } else { 0 }),
+            HookWorkerScale::EveryProcessor => (available.len(), 0),
+        };
+        let mut groups = Vec::with_capacity(workers);
+
+        for (index, processor) in available
+            .iter()
+            .skip(first_processor_index)
+            .take(workers)
+            .enumerate()
+        {
+            let group = context
+                .groups()
+                .add(format!("processor-{}", processor.id()));
+            let affinity = available
+                .to_builder()
+                .filter(|candidate| candidate.id() == processor.id())
+                .take_all()
+                .expect("the selected processor belongs to the available processor set");
+            let worker = group
+                .add_worker()
+                .on_update(move || affinity.pin_current_thread_to());
+
+            Builder::new()
+                .name(format!("{}-hook-scaling-{index}", context.pool_name()))
+                .spawn(move || worker.run())
+                .map_err(BindError::new)?;
+            groups.push(group.id());
+        }
+
+        Ok(BoundHookScalingPolicy {
+            groups,
+            next: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// Routes consecutive submissions across policy-created groups in stable round-robin order.
+///
+/// With one worker per group and each measured round containing the same number of tasks
+/// per group, every intended processor receives its own bounded batch.
+#[derive(Debug)]
+struct BoundHookScalingPolicy {
+    groups: Vec<WorkerGroupId>,
+    // Relaxed access is sufficient because the counter only distributes admissions; no
+    // other state becomes visible through it.
+    next: AtomicUsize,
+}
+
+impl BoundPolicy for BoundHookScalingPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        let last = self.groups.len().saturating_sub(1);
+        let index = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(if current == last {
+                    0
+                } else {
+                    current.wrapping_add(1)
+                })
+            })
+            .expect("round-robin update always supplies its next value");
+        *self
+            .groups
+            .get(index)
+            .expect("round-robin counter stays within the nonempty group list")
+    }
+}
 
 /// A small, deterministic, CPU-only stand-in for a real task body.
 ///
@@ -61,12 +161,12 @@ fn simulate_work() -> u32 {
 
 /// Shares affinity and measurement sessions across initialization and dispatch comparisons.
 fn entrypoint(criterion: &mut Criterion) {
+    // Retain the unpinned topology before the main thread narrows its own affinity for
+    // the single-threaded controls.
+    let hardware = SystemHardware::current();
+
     // Pin the main thread to a single processor to eliminate OS migration impact.
-    let one_processor = SystemHardware::current()
-        .processors()
-        .to_builder()
-        .take(nz!(1))
-        .unwrap();
+    let one_processor = hardware.processors().to_builder().take(nz!(1)).unwrap();
     one_processor.pin_current_thread_to();
 
     let allocs = AllocSession::new();
@@ -76,6 +176,7 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
+    task_hook_scaling(criterion, hardware);
 
     // The sessions emit their summaries and JSON after every group has completed.
 }
@@ -691,6 +792,72 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
 
                     started.elapsed()
                 })
+            });
+        });
+    }
+
+    group.finish();
+}
+
+/// Compares hooked task execution with one worker and with every available processor.
+///
+/// Pool construction, worker startup, affinity setup and shutdown remain outside the
+/// measurement. Criterion throughput deliberately uses one worker's task count in both
+/// cases, reporting the elapsed-time equivalent of average work per worker: equal values
+/// therefore indicate ideal scaling rather than allowing aggregate throughput to conceal
+/// a per-worker slowdown.
+fn task_hook_scaling(criterion: &mut Criterion, hardware: &SystemHardware) {
+    let available_processors = hardware.processors().len();
+    let mut group = criterion.benchmark_group("vicinal/spawn");
+
+    for (name, scale, worker_count) in [
+        ("task_hooks/one_worker", HookWorkerScale::One, 1),
+        (
+            "task_hooks/every_processor",
+            HookWorkerScale::EveryProcessor,
+            available_processors,
+        ),
+    ] {
+        let task_count = HOOK_TASKS_PER_WORKER
+            .checked_mul(worker_count)
+            .expect("bounded benchmark workloads fit in usize");
+        group.throughput(Throughput::Elements(HOOK_TASKS_PER_WORKER as u64));
+        group.bench_function(name, |b| {
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .worker_policy(HookScalingPolicy { scale })
+                .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, |event| {
+                    black_box(event);
+                })
+                .build()
+                .unwrap();
+            let mut groups = pool.inspect_groups();
+            assert_eq!(groups.len(), worker_count);
+            assert!(
+                groups.all(|sample| sample.worker_count() == 1),
+                "the scaling policy starts exactly one worker in every selected group"
+            );
+            let scheduler = pool.scheduler();
+            let mut handles = Vec::with_capacity(task_count);
+
+            b.iter_custom(|iterations| {
+                let start = Instant::now();
+
+                for _ in 0..iterations {
+                    for _ in 0..task_count {
+                        handles.push(scheduler.spawn(|| black_box(WORK_SEED)));
+                    }
+
+                    #[expect(
+                        clippy::iter_with_drain,
+                        reason = "the benchmark reuses one handle allocation across batches"
+                    )]
+                    for handle in handles.drain(..) {
+                        black_box(block_on(handle).unwrap());
+                    }
+                }
+
+                start.elapsed()
             });
         });
     }

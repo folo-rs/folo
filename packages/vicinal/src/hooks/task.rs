@@ -98,6 +98,12 @@ impl TaskEvents {
         (self.0 & other.0) == other.0
     }
 
+    /// Keeps only event bits present in both masks.
+    #[inline]
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     /// Returns whether no events are selected.
     #[must_use]
     #[inline]

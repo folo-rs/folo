@@ -21,9 +21,8 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskEvents,
-    TaskExecutionObserver, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority,
-    WorkerEvent, invoke_retained_task_cancelled,
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskExecutionObserver,
+    TaskHookSnapshot, TaskObserverEnd, WorkerEvent,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -128,61 +127,16 @@ impl PoolRuntime {
         self.hooks.release(&self.pool_name);
     }
 
-    pub(crate) fn task_event_mask(&self) -> TaskEvents {
-        self.hooks.task_event_mask()
-    }
-
     pub(crate) fn retain_admitted_task_hook(&self) -> Option<RetainedTaskHook<'_>> {
         self.hooks.retain_admitted_task_hook(&self.pool_name)
-    }
-
-    pub(crate) fn notify_task_started(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        self.hooks
-            .notify_task_started(&self.pool_name, group_id, priority, kind);
-    }
-
-    pub(crate) fn notify_task_finished(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-        outcome: TaskOutcome,
-    ) {
-        self.hooks
-            .notify_task_finished(&self.pool_name, group_id, priority, kind, outcome);
     }
 
     pub(crate) fn has_lifecycle_hook(&self) -> bool {
         self.hooks.has_lifecycle()
     }
 
-    pub(crate) fn retain_cancelled_task_hook(&self) -> Option<TaskHook> {
-        self.hooks.retain_cancelled_task_hook()
-    }
-
-    pub(crate) fn invoke_retained_task_cancelled(
-        &self,
-        hook: TaskHook,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        invoke_retained_task_cancelled(hook, &self.pool_name, group_id, priority, kind);
-    }
-
-    pub(crate) fn notify_task_cancelled(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        self.hooks
-            .notify_task_cancelled(&self.pool_name, group_id, priority, kind);
+    pub(crate) fn retain_task_hook_snapshot(&self) -> Option<TaskHookSnapshot> {
+        self.hooks.retain_task_hook_snapshot(&self.pool_name)
     }
 
     /// Invokes `TaskObserver::started` behind panic containment, runs `body` while holding the
