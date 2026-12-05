@@ -18,4 +18,4 @@ the set of processors on which a worker is permitted to run.
   result recovery, shutdown, and infrastructure failures.
 * [Pool inspection](design/inspection.md) — observational pool and group inspection APIs.
 * [Lifecycle hooks](design/hooks.md) — pool/worker lifecycle events (`on_lifecycle`), flat
-  per-task events (`on_task`), and stateful per-task observers (`observe_tasks`).
+  per-task events (`on_task`), and caller-provided per-task observers.

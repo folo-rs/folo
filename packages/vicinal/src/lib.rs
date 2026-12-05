@@ -128,12 +128,12 @@
 //! - [`PoolBuilder::on_lifecycle`] observes worker-group registration, worker readiness and exit,
 //!   pool poisoning, and pool stop.
 //! - [`PoolBuilder::on_task`] observes flat per-task events filtered by [`hooks::TaskEvents`].
-//! - [`PoolBuilder::observe_tasks`] attaches a stateful [`hooks::TaskObserver`] to selected
-//!   tasks to propagate context or measure per-task queue and execution timing.
+//! - [`Scheduler::task`] and [`TaskBuilder::observe`] attach a caller-provided
+//!   [`hooks::TaskObserver`] to one task so its metadata can be shared directly with the body.
 //!
 //! Hooks are strictly observational: hook panics are caught, logged, and discarded without
-//! poisoning the pool. Pools without execution-side task hooks or per-task observers incur no
-//! extra per-task allocation or wrapping cost.
+//! poisoning the pool. Ordinary submissions without execution-side task hooks or per-task
+//! observers incur no extra per-task allocation or wrapping cost.
 //!
 //! # Choosing a processor set
 //!

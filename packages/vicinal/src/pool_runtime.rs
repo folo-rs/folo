@@ -21,9 +21,9 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    ErasedTaskObserver, PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook,
-    TaskEvents, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority, WorkerEvent,
-    contain_hook_panic, invoke_retained_task_cancelled,
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskEvents,
+    TaskExecutionObserver, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority,
+    WorkerEvent, invoke_retained_task_cancelled,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -185,21 +185,11 @@ impl PoolRuntime {
             .notify_task_cancelled(&self.pool_name, group_id, priority, kind);
     }
 
-    pub(crate) fn create_task_observer(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) -> Option<Box<dyn ErasedTaskObserver>> {
-        self.hooks
-            .create_task_observer(&self.pool_name, group_id, priority, kind)
-    }
-
     /// Invokes `TaskObserver::started` behind panic containment, runs `body` while holding the
     /// returned worker-local guard on the stack, and drops the guard behind panic containment.
-    pub(crate) fn run_observer_started(
+    pub(crate) fn run_observation_started<O: TaskExecutionObserver>(
         &self,
-        observer: &mut dyn ErasedTaskObserver,
+        observer: &mut O,
         group_id: WorkerGroupId,
         body: &mut dyn FnMut(),
     ) {
@@ -210,16 +200,13 @@ impl PoolRuntime {
         );
     }
 
-    /// Invokes `TaskObserver::finished` behind panic containment, transferring the owned box to
-    /// the terminal callback.
-    pub(crate) fn run_observer_finished(
+    /// Invokes the concrete observer's terminal callback behind panic containment.
+    pub(crate) fn run_observation_finished<O: TaskExecutionObserver>(
         &self,
-        observer: Box<dyn ErasedTaskObserver>,
+        observer: O,
         outcome: TaskObserverEnd,
     ) {
-        contain_hook_panic(&self.pool_name, "TaskObserver::finished", || {
-            observer.finished(outcome);
-        });
+        observer.finished(&self.pool_name, outcome);
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.

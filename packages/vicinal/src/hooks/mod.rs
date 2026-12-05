@@ -12,8 +12,8 @@ mod task;
 
 pub(crate) use lifecycle::LifecycleHook;
 pub use lifecycle::{GroupEvent, LifecycleEvent, PoolEvent, WorkerEvent};
-pub(crate) use observer::{ErasedTaskObserver, TaskObserverFactory};
-pub use observer::{TaskObserver, TaskObserverEnd, TaskSubmission};
+pub(crate) use observer::{InlineTaskObserver, NoTaskObserver, TaskExecutionObserver};
+pub use observer::{TaskObserver, TaskObserverEnd};
 pub(crate) use registry::{
     PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskHookConfig,
     contain_hook_panic, invoke_retained_task_cancelled,

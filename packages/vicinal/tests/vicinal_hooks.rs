@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::panic::panic_any;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
@@ -572,7 +572,7 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
     }
 
     struct ContextObserver {
-        correlation: u64,
+        correlation: Arc<u64>,
         trace: Arc<Mutex<Vec<&'static str>>>,
     }
 
@@ -581,7 +581,7 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {
             self.trace.lock().unwrap().push("observer_started");
-            ACTIVE_CORRELATION.set(self.correlation);
+            ACTIVE_CORRELATION.set(*self.correlation);
         }
 
         fn finished(self, outcome: TaskObserverEnd) {
@@ -615,23 +615,12 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
                 _ => {}
             },
         )
-        .observe_tasks(move |_submission| {
-            let current = ACTIVE_CORRELATION.get();
-            // Opt out when correlation == 0 to verify selective sampling.
-            if current == 0 {
-                return None;
-            }
-            Some(ContextObserver {
-                correlation: current,
-                trace: Arc::clone(&trace_for_observer),
-            })
-        })
         .build()
         .unwrap();
 
     let scheduler = pool.scheduler();
 
-    // Unsampled task (correlation == 0): observer factory returns None.
+    // Ordinary submission with no caller-provided observer.
     ACTIVE_CORRELATION.set(0);
     let observed_unsampled = block_on(scheduler.spawn(|| ACTIVE_CORRELATION.get())).unwrap();
     assert_eq!(observed_unsampled, 0);
@@ -641,10 +630,20 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
     // Sampled task: context propagates to worker and bracketing is LIFO.
     ACTIVE_CORRELATION.set(77);
     let trace_for_body = Arc::clone(&trace);
-    let observed_sampled = block_on(scheduler.spawn(move || {
-        trace_for_body.lock().unwrap().push("body");
-        ACTIVE_CORRELATION.get()
-    }))
+    let correlation = Arc::new(77);
+    let observed_sampled = block_on(
+        scheduler
+            .task()
+            .observe(ContextObserver {
+                correlation: Arc::clone(&correlation),
+                trace: Arc::clone(&trace_for_observer),
+            })
+            .spawn(move || {
+                trace_for_body.lock().unwrap().push("body");
+                assert_eq!(*correlation, ACTIVE_CORRELATION.get());
+                *correlation
+            }),
+    )
     .unwrap();
     ACTIVE_CORRELATION.set(0);
 
@@ -682,20 +681,19 @@ fn task_observer_reports_panicked_outcome() {
     let pool = Pool::builder()
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
         .eager(processors)
-        .observe_tasks({
-            let outcomes = Arc::clone(&outcomes);
-            move |_| {
-                Some(OutcomeObserver {
-                    outcomes: Arc::clone(&outcomes),
-                })
-            }
-        })
         .build()
         .unwrap();
     assert!(
-        block_on(pool.scheduler().spawn(|| -> () { panic!("body panic") }))
-            .unwrap_err()
-            .is_panic()
+        block_on(
+            pool.scheduler()
+                .task()
+                .observe(OutcomeObserver {
+                    outcomes: Arc::clone(&outcomes),
+                })
+                .spawn(|| -> () { panic!("body panic") })
+        )
+        .unwrap_err()
+        .is_panic()
     );
     assert_eq!(*outcomes.lock().unwrap(), vec![TaskObserverEnd::Panicked]);
     drop(pool);
@@ -706,64 +704,388 @@ fn task_observer_reports_cancelled_outcome() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let pool = Pool::builder()
         .worker_policy(NoWorkerPolicy)
-        .observe_tasks({
-            let outcomes = Arc::clone(&outcomes);
-            move |_| {
-                Some(OutcomeObserver {
-                    outcomes: Arc::clone(&outcomes),
-                })
-            }
-        })
         .build()
         .unwrap();
-    let handle = pool.scheduler().spawn(|| 1);
+    let handle = pool
+        .scheduler()
+        .task()
+        .observe(OutcomeObserver {
+            outcomes: Arc::clone(&outcomes),
+        })
+        .spawn(|| 1);
     drop(pool);
-    assert!(block_on(handle).unwrap_err().is_cancel());
+    let error = block_on(handle).unwrap_err();
+    assert!(error.is_cancel());
+    assert_eq!(error.into_body().unwrap()(), 1);
     assert_eq!(*outcomes.lock().unwrap(), vec![TaskObserverEnd::Cancelled]);
 }
 
 #[test]
 fn task_observer_reports_not_admitted_outcome() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
-    let (trigger_tx, trigger_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let trigger_tx = Mutex::new(Some(trigger_tx));
-    let done_rx = Mutex::new(Some(done_rx));
-
     let pool = Pool::builder()
         .worker_policy(NoWorkerPolicy)
-        .observe_tasks({
-            let outcomes = Arc::clone(&outcomes);
-            move |_| {
-                if let Some(tx) = trigger_tx.lock().unwrap().take() {
-                    tx.send(()).unwrap();
-                }
-                if let Some(rx) = done_rx.lock().unwrap().take() {
-                    rx.recv().unwrap();
-                }
-                Some(OutcomeObserver {
-                    outcomes: Arc::clone(&outcomes),
-                })
-            }
-        })
         .build()
         .unwrap();
 
     let scheduler = pool.scheduler();
-    let dropper = thread::spawn(move || {
-        trigger_rx.recv().unwrap();
-        drop(pool);
-        done_tx.send(()).unwrap();
-    });
-
-    let handle = scheduler.spawn(|| 5);
-    dropper.join().unwrap();
+    drop(pool);
+    let handle = scheduler
+        .task()
+        .observe(OutcomeObserver {
+            outcomes: Arc::clone(&outcomes),
+        })
+        .spawn(|| 5);
 
     assert!(block_on(handle).unwrap_err().is_cancel());
     assert_eq!(
         *outcomes.lock().unwrap(),
         vec![TaskObserverEnd::NotAdmitted]
     );
+}
+
+#[test]
+fn abandoned_task_builder_reports_not_admitted_once() {
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .build()
+        .unwrap();
+
+    drop(pool.scheduler().task().observe(OutcomeObserver {
+        outcomes: Arc::clone(&outcomes),
+    }));
+
+    assert_eq!(
+        *outcomes.lock().unwrap(),
+        vec![TaskObserverEnd::NotAdmitted]
+    );
+    assert!(!pool.is_poisoned());
+}
+
+#[test]
+fn abandoned_task_builder_contains_observer_callback_and_destructor_panics() {
+    struct FinishedPanicObserver {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl TaskObserver for FinishedPanicObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            panic!("observer callback panic");
+        }
+    }
+
+    struct DestructorPanicObserver {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl TaskObserver for DestructorPanicObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for DestructorPanicObserver {
+        fn drop(&mut self) {
+            panic!("observer destructor panic");
+        }
+    }
+
+    let callback_calls = Arc::new(AtomicUsize::new(0));
+    let destructor_calls = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .build()
+        .unwrap();
+
+    drop(pool.scheduler().task().observe(FinishedPanicObserver {
+        calls: Arc::clone(&callback_calls),
+    }));
+    drop(pool.scheduler().task().observe(DestructorPanicObserver {
+        calls: Arc::clone(&destructor_calls),
+    }));
+
+    assert_eq!(callback_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(destructor_calls.load(Ordering::Relaxed), 1);
+    assert!(!pool.is_poisoned());
+}
+
+#[test]
+fn shutdown_between_routing_and_admission_reports_only_not_admitted() {
+    struct RoutingGatePolicy {
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl Debug for RoutingGatePolicy {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            f.debug_struct("RoutingGatePolicy").finish_non_exhaustive()
+        }
+    }
+
+    impl WorkerPolicy for RoutingGatePolicy {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(RoutingGate {
+                group: context.groups().add("routing-gate").id(),
+                entered: self.entered,
+                release: self.release,
+            })
+        }
+    }
+
+    struct RoutingGate {
+        group: WorkerGroupId,
+        entered: mpsc::Sender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl Debug for RoutingGate {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            f.debug_struct("RoutingGate").finish_non_exhaustive()
+        }
+    }
+
+    impl BoundPolicy for RoutingGate {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            self.group
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let (routing_entered_tx, routing_entered_rx) = mpsc::channel();
+        let (routing_release_tx, routing_release_rx) = mpsc::channel();
+        let (stopped_entered_tx, stopped_entered_rx) = mpsc::channel();
+        let (stopped_release_tx, stopped_release_rx) = mpsc::channel();
+        let stopped_release_rx = Mutex::new(Some(stopped_release_rx));
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let task_events = Arc::new(Mutex::new(Vec::new()));
+        let pool = Pool::builder()
+            .worker_policy(RoutingGatePolicy {
+                entered: routing_entered_tx,
+                release: Arc::new(Mutex::new(routing_release_rx)),
+            })
+            .on_lifecycle(move |event| {
+                if matches!(event, LifecycleEvent::PoolStopped(_)) {
+                    stopped_entered_tx.send(()).unwrap();
+                    stopped_release_rx
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .recv()
+                        .unwrap();
+                }
+            })
+            .on_task(TaskEvents::CANCELLED, {
+                let task_events = Arc::clone(&task_events);
+                move |event| record_task(&task_events, event)
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let observer_outcomes = Arc::clone(&outcomes);
+        let submitter = thread::spawn(move || {
+            scheduler
+                .task()
+                .observe(OutcomeObserver {
+                    outcomes: observer_outcomes,
+                })
+                .spawn(|| String::from("recoverable body"))
+        });
+
+        routing_entered_rx.recv().unwrap();
+        let shutdown = thread::spawn(move || drop(pool));
+        stopped_entered_rx.recv().unwrap();
+
+        // PoolStopped holds hook release open while routing resumes and admission rejects.
+        routing_release_tx.send(()).unwrap();
+        let submission = submitter.join();
+        stopped_release_tx.send(()).unwrap();
+        let shutdown_result = shutdown.join();
+
+        let handle = submission.unwrap();
+        shutdown_result.unwrap();
+        let error = block_on(handle).unwrap_err();
+        assert!(error.is_cancel());
+        assert_eq!(error.into_body().unwrap()(), "recoverable body");
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec![TaskObserverEnd::NotAdmitted]
+        );
+        assert!(task_events.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn task_builder_covers_unobserved_and_all_observed_submission_variants() {
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let processors = SystemHardware::current().processors();
+    let pool = Pool::builder()
+        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+        .eager(processors)
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    assert_eq!(block_on(scheduler.task().spawn(|| 1)).unwrap(), 1);
+    assert_eq!(block_on(scheduler.task().spawn_urgent(|| 2)).unwrap(), 2);
+    let (regular_tx, regular_rx) = mpsc::channel();
+    scheduler.task().spawn_and_forget(move || {
+        regular_tx.send(()).unwrap();
+    });
+    let (urgent_tx, urgent_rx) = mpsc::channel();
+    scheduler.task().spawn_urgent_and_forget(move || {
+        urgent_tx.send(()).unwrap();
+    });
+    regular_rx.recv().unwrap();
+    urgent_rx.recv().unwrap();
+
+    assert_eq!(
+        block_on(
+            scheduler
+                .task()
+                .observe(OutcomeObserver {
+                    outcomes: Arc::clone(&outcomes),
+                })
+                .spawn(|| 3)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        block_on(
+            scheduler
+                .task()
+                .observe(OutcomeObserver {
+                    outcomes: Arc::clone(&outcomes),
+                })
+                .spawn_urgent(|| 4)
+        )
+        .unwrap(),
+        4
+    );
+
+    let (regular_tx, regular_rx) = mpsc::channel();
+    scheduler
+        .task()
+        .observe(OutcomeObserver {
+            outcomes: Arc::clone(&outcomes),
+        })
+        .spawn_and_forget(move || {
+            regular_tx.send(()).unwrap();
+        });
+    let (urgent_tx, urgent_rx) = mpsc::channel();
+    scheduler
+        .task()
+        .observe(OutcomeObserver {
+            outcomes: Arc::clone(&outcomes),
+        })
+        .spawn_urgent_and_forget(move || {
+            urgent_tx.send(()).unwrap();
+        });
+    regular_rx.recv().unwrap();
+    urgent_rx.recv().unwrap();
+    drop(pool);
+
+    assert_eq!(
+        *outcomes.lock().unwrap(),
+        vec![TaskObserverEnd::Returned; 4]
+    );
+}
+
+#[test]
+fn routing_failure_notifies_observer_after_claiming_primary_poison() {
+    struct PrimaryFailure;
+
+    #[derive(Debug)]
+    struct FailingRoute;
+
+    impl WorkerPolicy for FailingRoute {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for FailingRoute {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            panic_any(PrimaryFailure);
+        }
+    }
+
+    struct ReentrantObserver {
+        scheduler: Arc<OnceLock<vicinal::Scheduler>>,
+        outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    impl TaskObserver for ReentrantObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            self.outcomes.lock().unwrap().push(outcome);
+            let scheduler = self.scheduler.get().unwrap();
+            let rejected = catch_unwind(AssertUnwindSafe(|| {
+                _ = scheduler.spawn(|| ());
+            }));
+            assert!(rejected.is_err());
+            self.reentered.store(true, Ordering::Release);
+        }
+    }
+
+    let pool = Pool::builder().worker_policy(FailingRoute).build().unwrap();
+    let scheduler = Arc::new(OnceLock::new());
+    scheduler.set(pool.scheduler()).unwrap();
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let reentered = Arc::new(AtomicBool::new(false));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        _ = scheduler
+            .get()
+            .unwrap()
+            .task()
+            .observe(ReentrantObserver {
+                scheduler: Arc::clone(&scheduler),
+                outcomes: Arc::clone(&outcomes),
+                reentered: Arc::clone(&reentered),
+            })
+            .spawn(|| ());
+    }))
+    .unwrap_err();
+
+    assert!(payload.is::<PrimaryFailure>());
+    assert!(reentered.load(Ordering::Acquire));
+
+    let rejected = catch_unwind(AssertUnwindSafe(|| {
+        _ = scheduler
+            .get()
+            .unwrap()
+            .task()
+            .observe(OutcomeObserver {
+                outcomes: Arc::clone(&outcomes),
+            })
+            .spawn(|| ());
+    }));
+    assert!(rejected.is_err());
+    assert_eq!(
+        *outcomes.lock().unwrap(),
+        vec![TaskObserverEnd::NotAdmitted, TaskObserverEnd::NotAdmitted]
+    );
+    drop(pool);
 }
 
 #[test]
@@ -916,22 +1238,19 @@ fn fire_and_forget_panicking_payload_drop_still_runs_terminal_hooks() {
             let task_events = Arc::clone(&task_events);
             move |event| record_task(&task_events, event)
         })
-        .observe_tasks({
-            let observer_outcomes = Arc::clone(&observer_outcomes);
-            move |_| {
-                Some(OutcomeObserver {
-                    outcomes: Arc::clone(&observer_outcomes),
-                })
-            }
-        })
         .build()
         .unwrap();
 
     let (started_tx, started_rx) = mpsc::channel();
-    pool.scheduler().spawn_and_forget(move || {
-        started_tx.send(()).unwrap();
-        panic_any(PanickingPayloadDrop);
-    });
+    pool.scheduler()
+        .task()
+        .observe(OutcomeObserver {
+            outcomes: Arc::clone(&observer_outcomes),
+        })
+        .spawn_and_forget(move || {
+            started_tx.send(()).unwrap();
+            panic_any(PanickingPayloadDrop);
+        });
     // Wait until the worker pops and starts the task so `drop(pool)` cannot
     // drain it as `Cancelled` before it runs.
     started_rx.recv().unwrap();
@@ -997,22 +1316,56 @@ fn task_observer_panics_are_contained_without_poisoning() {
     let pool = Pool::builder()
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
         .eager(processors)
-        .observe_tasks(|_| Some(PanickingObserver))
         .build()
         .unwrap();
 
-    assert_eq!(block_on(pool.scheduler().spawn(|| 88)).unwrap(), 88);
+    assert_eq!(
+        block_on(
+            pool.scheduler()
+                .task()
+                .observe(PanickingObserver)
+                .spawn(|| 88)
+        )
+        .unwrap(),
+        88
+    );
     drop(pool);
+}
 
-    // Panicking factory also falls back cleanly to unobserved execution.
-    let pool2 = Pool::builder()
+#[test]
+fn task_observer_drop_panic_is_contained_without_poisoning() {
+    struct PanickingDropObserver;
+
+    impl TaskObserver for PanickingDropObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, _outcome: TaskObserverEnd) {}
+    }
+
+    impl Drop for PanickingDropObserver {
+        fn drop(&mut self) {
+            panic!("observer destructor panic");
+        }
+    }
+
+    let pool = Pool::builder()
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-        .observe_tasks::<PanickingObserver>(|_| panic!("factory panic"))
         .build()
         .unwrap();
-
-    assert_eq!(block_on(pool2.scheduler().spawn(|| 99)).unwrap(), 99);
-    drop(pool2);
+    assert_eq!(
+        block_on(
+            pool.scheduler()
+                .task()
+                .observe(PanickingDropObserver)
+                .spawn(|| 91)
+        )
+        .unwrap(),
+        91
+    );
+    assert!(!pool.is_poisoned());
+    drop(pool);
 }
 
 #[test]
@@ -1065,19 +1418,14 @@ fn task_observer_holds_non_send_borrowing_guard_across_execution() {
         .name("non-send-guard")
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
         .eager(processors)
-        .observe_tasks({
-            let trace = Arc::clone(&trace);
-            move |_| {
-                Some(BorrowingSpanObserver {
-                    trace: Arc::clone(&trace),
-                    span: tracing::info_span!("observed_task"),
-                })
-            }
-        })
         .build()
         .unwrap();
 
-    let result = block_on(pool.scheduler().spawn({
+    let observer = BorrowingSpanObserver {
+        trace: Arc::clone(&trace),
+        span: tracing::info_span!("observed_task"),
+    };
+    let result = block_on(pool.scheduler().task().observe(observer).spawn({
         let trace = Arc::clone(&trace);
         move || {
             trace.lock().unwrap().push("body");
@@ -1129,19 +1477,23 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
         .name("panicking-guard-drop")
         .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
         .eager(processors)
-        .observe_tasks({
-            let outcomes = Arc::clone(&outcomes);
-            move |_| {
-                Some(PanickingGuardObserver {
-                    outcomes: Arc::clone(&outcomes),
-                })
-            }
-        })
         .build()
         .unwrap();
 
-    assert_eq!(block_on(pool.scheduler().spawn(|| 7)).unwrap(), 7);
-    assert_eq!(block_on(pool.scheduler().spawn(|| 8)).unwrap(), 8);
+    for value in [7, 8] {
+        assert_eq!(
+            block_on(
+                pool.scheduler()
+                    .task()
+                    .observe(PanickingGuardObserver {
+                        outcomes: Arc::clone(&outcomes),
+                    })
+                    .spawn(move || value)
+            )
+            .unwrap(),
+            value
+        );
+    }
     drop(pool);
 
     assert_eq!(
@@ -1273,7 +1625,7 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
         .build()
         .unwrap();
 
-    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let panic_result = catch_unwind(AssertUnwindSafe(|| {
         drop(pool.scheduler().spawn(|| 1));
     }));
     assert!(panic_result.is_err());
@@ -1387,7 +1739,7 @@ fn post_admission_trace_panic_delivers_admitted_and_cancelled_without_workers() 
         .unwrap();
 
     let panic_result = tracing::subscriber::with_default(FormattingSubscriber, || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             drop(pool.scheduler().spawn(|| 42));
         }))
     });

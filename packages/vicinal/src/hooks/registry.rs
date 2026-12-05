@@ -9,9 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tracing::error;
 
 use crate::hooks::{
-    ErasedTaskObserver, GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskEvent,
-    TaskEvents, TaskHook, TaskInfo, TaskKind, TaskObserverFactory, TaskOutcome, TaskPriority,
-    TaskSubmission, WorkerEvent,
+    GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskEvent, TaskEvents, TaskHook,
+    TaskInfo, TaskKind, TaskOutcome, TaskPriority, WorkerEvent,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::task_panic::{PanicFailures, extract_panic_message};
@@ -42,7 +41,6 @@ impl TaskHookConfig {
 pub(crate) struct PoolHooksConfig {
     pub(crate) lifecycle: Option<LifecycleHook>,
     pub(crate) task: Option<TaskHookConfig>,
-    pub(crate) observer_factory: Option<TaskObserverFactory>,
 }
 
 /// Retained task hook handle whose destructor contains panics on every exit path.
@@ -133,12 +131,6 @@ pub(crate) struct PoolHooks {
     // Guards the `TaskHook` slot only long enough to clone or take it during shutdown.
     task: Mutex<Option<TaskHook>>,
 
-    // Fast-path flag indicating whether `observer_factory` is currently populated.
-    has_observer_factory: AtomicBool,
-
-    // Guards the `TaskObserverFactory` slot only long enough to clone or take it on stop.
-    observer_factory: Mutex<Option<TaskObserverFactory>>,
-
     // Ensures `PoolStopped` is emitted at most once even if `Pool::drop` retries shutdown
     // cleanup after a panic.
     stopped_notified: AtomicBool,
@@ -151,14 +143,11 @@ impl PoolHooks {
             Some(task_config) => (task_config.events.bits(), Some(task_config.callback)),
             None => (0, None),
         };
-        let has_observer_factory = config.observer_factory.is_some();
         Self {
             has_lifecycle: AtomicBool::new(has_lifecycle),
             lifecycle: Mutex::new(config.lifecycle),
             task_event_mask: AtomicU8::new(task_mask),
             task: Mutex::new(task),
-            has_observer_factory: AtomicBool::new(has_observer_factory),
-            observer_factory: Mutex::new(config.observer_factory),
             stopped_notified: AtomicBool::new(false),
         }
     }
@@ -167,45 +156,6 @@ impl PoolHooks {
     pub(crate) fn has_lifecycle(&self) -> bool {
         // Relaxed suffices: hooks are fixed at construction and cleared on shutdown release.
         self.has_lifecycle.load(Ordering::Relaxed)
-    }
-
-    /// Invokes the configured task observer factory.
-    ///
-    /// Returns `None` if no factory is installed, if the factory opts out for this submission,
-    /// or if the factory panics.
-    pub(crate) fn create_task_observer(
-        &self,
-        pool_name: &str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) -> Option<Box<dyn ErasedTaskObserver>> {
-        // Fast path: skip locking when no observer factory is configured or after shutdown.
-        // Relaxed is sufficient because the factory is installed before the registry is shared,
-        // this flag is only a hint for the negative fast path, and the mutex-protected
-        // `observer_factory` slot is always checked before cloning the callback.
-        if !self.has_observer_factory.load(Ordering::Relaxed) {
-            return None;
-        }
-        let factory = {
-            let guard = self
-                .observer_factory
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard
-                .as_ref()
-                .map(|factory| AssertUnwindSafe(Arc::clone(&factory.0)))
-        }?;
-        // Keep the Arc outside the invocation boundary so a panicking capture destructor on
-        // the last reference cannot double-panic during unwind or discard a returned observer.
-        let observer = contain_hook_panic(pool_name, "observe_tasks", || {
-            (factory.0)(TaskSubmission::new(pool_name, group_id, priority, kind))
-        })
-        .flatten();
-        contain_hook_panic(pool_name, "drop task observer factory", || {
-            drop(factory);
-        });
-        observer
     }
 
     /// Returns the currently active [`TaskEvents`] mask.
@@ -346,15 +296,9 @@ impl PoolHooks {
         // non-empty flag before this store.
         self.has_lifecycle.store(false, Ordering::Relaxed);
         self.task_event_mask.store(0, Ordering::Relaxed);
-        self.has_observer_factory.store(false, Ordering::Relaxed);
 
         release_slot(&self.lifecycle, pool_name, "drop lifecycle hook");
         release_slot(&self.task, pool_name, "drop task hook");
-        release_slot(
-            &self.observer_factory,
-            pool_name,
-            "drop task observer factory",
-        );
     }
 
     /// Clones the task hook if `flag` is currently enabled in the subscription mask.
@@ -523,7 +467,6 @@ mod tests {
                     }
                 })),
             ),
-            observer_factory: None,
         };
         let hooks = Arc::new(PoolHooks::new(config));
 

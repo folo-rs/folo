@@ -11,10 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
-use crate::hooks::{
-    ErasedTaskObserver, LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskObserver,
-    TaskSubmission,
-};
+use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
 use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
@@ -348,39 +345,6 @@ impl PoolBuilder {
         self
     }
 
-    /// Registers a per-task observer factory invoked on the submitting thread once routing
-    /// selects a worker group for a submission.
-    ///
-    /// Submissions rejected before group selection (such as clean-shutdown fast rejection or a
-    /// panicking policy selection) do not invoke the factory. When the factory returns
-    /// `Some(observer)`, Vicinal moves that observer with the task to the executing worker, calls
-    /// [`TaskObserver::started`] before running the task closure (keeping the returned
-    /// worker-local [`TaskObserver::Guard`] alive across execution), and calls
-    /// [`TaskObserver::finished`] once with the task's terminal disposition (including
-    /// [`TaskObserverEnd::NotAdmitted`](crate::hooks::TaskObserverEnd::NotAdmitted) and
-    /// [`TaskObserverEnd::Cancelled`](crate::hooks::TaskObserverEnd::Cancelled)). Returning
-    /// `None` opts the task out of stateful observation; independent [`Self::on_task`]
-    /// subscriptions remain unaffected.
-    ///
-    /// Hooks are purely observational: any panic raised by the factory, by [`TaskObserver`]
-    /// methods, by dropping [`TaskObserver::Guard`], or by dropping an observer is caught, logged
-    /// via [`tracing`], and discarded without poisoning the pool or altering task outcomes. The
-    /// factory registration is detached after [`LifecycleEvent::PoolStopped`] is delivered, or
-    /// when [`Self::build`] fails.
-    ///
-    /// By default, no observer factory is configured. Repeated calls replace the factory.
-    #[must_use]
-    pub fn observe_tasks<O: TaskObserver>(
-        mut self,
-        factory: impl Fn(TaskSubmission<'_>) -> Option<O> + Send + Sync + 'static,
-    ) -> Self {
-        self.hooks.observer_factory = Some(AssertUnwindSafe(Arc::new(move |submission| {
-            factory(submission)
-                .map(|observer| -> Box<dyn ErasedTaskObserver> { Box::new(observer) })
-        })));
-        self
-    }
-
     /// Sets the hardware instance used for topology and locality.
     ///
     /// Defaults to
@@ -476,7 +440,6 @@ impl fmt::Debug for PoolBuilder {
                     .map_or(TaskEvents::NONE, |config| config.events),
             )
             .field("has_task_hook", &self.hooks.task.is_some())
-            .field("has_task_observer", &self.hooks.observer_factory.is_some())
             .field("eager", &self.eager)
             .finish_non_exhaustive()
     }

@@ -1,9 +1,10 @@
 # Lifecycle hooks
 
-`vicinal::hooks` lets pool owners observe pool, worker, and per-task lifecycle transitions
-through callbacks configured on `PoolBuilder`. Hooks are registered once at build time and
-cannot be added or removed after `PoolBuilder::build()` succeeds. Repeated calls to a setter
-replace the previously configured callback (last setter wins).
+`vicinal::hooks` lets callers observe pool, worker, and per-task lifecycle transitions.
+Pool-wide callbacks are configured on `PoolBuilder`; stateful task observers belong to one
+submission and are supplied through `Scheduler::task()`. Pool-wide hooks are registered once at
+build time and cannot be added or removed after `PoolBuilder::build()` succeeds. Repeated calls to
+a setter replace the previously configured callback (last setter wins).
 
 ## Design tenets
 
@@ -62,23 +63,27 @@ configured task hook.
   (for example, drained during shutdown or poisoning) and before a `JoinHandle` receives its
   cancellation error.
 
-## Stateful per-task observers (`observe_tasks`)
+## Stateful per-task observers
 
-`PoolBuilder::observe_tasks` registers a factory invoked on the submitting thread with
-`TaskSubmission` metadata. Returning `None` opts the task out of observation with no per-task
-observer overhead. Returning `Some(observer)` attaches a `TaskObserver` (`Send + 'static`) to
-that individual task:
+The one-shot builder returned by `Scheduler::task()` accepts a caller-created `TaskObserver`
+with `TaskBuilder::observe(observer)`. The caller can give the observer and task body references
+to the same metadata, so task correlation does not depend on ambient context or an internal map.
+The concrete observer type remains local to that submission; `Scheduler`, `Pool`, and
+`JoinHandle` remain nongeneric. Ordinary `Scheduler::spawn*` calls continue to work without an
+observer. Applications that need observation on every submission can wrap `Scheduler` and add
+the observer in that wrapper.
 
 * `TaskObserver::started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>` runs on the
   worker thread immediately before the task closure executes. The returned worker-local
   `Guard<'_>` does not need to be `Send` (so observers can return `tracing::span::Entered<'_>`
   or `tracing::span::EnteredSpan`), stays alive on the worker stack while the task closure
   executes, and drops on that same thread before `finished` runs.
-* `TaskObserver::finished(self, outcome: TaskObserverEnd)` is guaranteed to run exactly once
-  for every created observer with `Returned`, `Panicked`, `Cancelled`, or `NotAdmitted`
-  (when the task was rejected after factory creation, such as during a concurrent shutdown).
+* `TaskObserver::finished(self, outcome: TaskObserverEnd)` is guaranteed to run exactly once for
+  every supplied observer with `Returned`, `Panicked`, `Cancelled`, or `NotAdmitted`, including
+  tasks rejected during shutdown, poisoning, routing, or setup. Dropping the observed task
+  builder before spawning also counts as `NotAdmitted`.
 
-When both `on_task` and `observe_tasks` are configured, execution is bracketed in LIFO order:
-`on_task(Started)` runs before `observer.started()`, and after the worker-local guard drops,
+When both `on_task` and a task-specific observer are active, execution is bracketed in LIFO
+order: `on_task(Started)` runs before `observer.started()`, and after the worker-local guard drops,
 `observer.finished()` runs before `on_task(Finished)` (and before `on_task(Cancelled)` on
 cancellation).

@@ -7,12 +7,11 @@ use std::time::Instant;
 
 use ohno::AppError;
 use vicinal::hooks::{
-    LifecycleEvent, TaskEvent, TaskEvents, TaskObserver, TaskObserverEnd, TaskOutcome,
-    TaskSubmission, WorkerEvent,
+    LifecycleEvent, TaskEvent, TaskEvents, TaskObserver, TaskObserverEnd, TaskOutcome, WorkerEvent,
 };
 use vicinal::{Pool, TaskError};
 
-/// Per-task observer that records factory-to-start wait and approximate execution duration.
+/// Per-task observer that records caller-construction-to-start wait and execution duration.
 struct TimingObserver {
     created_at: Instant,
     started_at: Option<Instant>,
@@ -84,24 +83,24 @@ async fn main() -> Result<(), AppError> {
                 }
             }
         })
-        .observe_tasks(|submission: TaskSubmission<'_>| {
-            println!(
-                "[factory] observing {:?} {:?} task on group {}",
-                submission.priority(),
-                submission.kind(),
-                submission.group_id()
-            );
-            Some(TimingObserver {
-                created_at: Instant::now(),
-                started_at: None,
-            })
-        })
         .build()?;
 
     let scheduler = pool.scheduler();
 
-    let h1 = scheduler.spawn(|| 21 * 2);
-    let h2 = scheduler.spawn_urgent(|| 100 + 23);
+    let h1 = scheduler
+        .task()
+        .observe(TimingObserver {
+            created_at: Instant::now(),
+            started_at: None,
+        })
+        .spawn(|| 21 * 2);
+    let h2 = scheduler
+        .task()
+        .observe(TimingObserver {
+            created_at: Instant::now(),
+            started_at: None,
+        })
+        .spawn_urgent(|| 100 + 23);
 
     println!(
         "task 1 result: {}",
