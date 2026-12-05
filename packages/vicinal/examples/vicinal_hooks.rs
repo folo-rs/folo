@@ -115,7 +115,8 @@ async fn main() -> Result<(), AppError> {
 
     println!(
         "total returned tasks counted by on_task: {}",
-        // Relaxed ordering suffices because `drop(pool)` joined all workers that wrote to it.
+        // Relaxed ordering suffices because `drop(pool)` waited for every pool-tracked worker
+        // that could write to it to leave `Worker::run`.
         completed.load(Ordering::Relaxed)
     );
     Ok(())

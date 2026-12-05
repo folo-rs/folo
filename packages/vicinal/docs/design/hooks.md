@@ -39,10 +39,10 @@ a setter replace the previously configured callback (last setter wins).
   initialization before `WorkerReady` do not emit `WorkerLeaving`.
 * `PoolPoisoned(PoolEvent)` — emitted at most once when the pool transitions from healthy to
   poisoned after an infrastructure failure.
-* `PoolStopped(PoolEvent)` — emitted at most once during `Pool::drop` after all participating
-  workers have exited and been joined and builder-owned `thread_init` state has been released
-  (including when the pool was previously poisoned). Not emitted when `PoolBuilder::build()`
-  fails.
+* `PoolStopped(PoolEvent)` — emitted at most once during `Pool::drop` after all pool-tracked
+  worker participation has ended and builder-owned `thread_init` state has been released
+  (including when the pool was previously poisoned). This does not wait for policy-owned
+  operating-system threads to exit. Not emitted when `PoolBuilder::build()` fails.
 
 `PoolBuilder::thread_init` remains separate from `on_lifecycle`: `thread_init` is a worker
 setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.

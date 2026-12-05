@@ -640,6 +640,10 @@ mod tests {
     fn nested_same_registry_group_addition_waits_for_outermost_selection() {
         let group_added_count = Arc::new(AtomicU64::new(0));
         let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
             .on_lifecycle({
                 let group_added_count = Arc::clone(&group_added_count);
                 move |event| {
@@ -667,6 +671,10 @@ mod tests {
     fn nested_selection_notifies_an_independent_pool_without_releasing_outer_pool() {
         let outer_count = Arc::new(AtomicU64::new(0));
         let outer_pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
             .on_lifecycle({
                 let outer_count = Arc::clone(&outer_count);
                 move |event| {
@@ -682,6 +690,10 @@ mod tests {
 
         let inner_count = Arc::new(AtomicU64::new(0));
         let inner_pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
             .on_lifecycle({
                 let inner_count = Arc::clone(&inner_count);
                 move |event| {
@@ -712,6 +724,10 @@ mod tests {
     fn nested_selection_unwind_aborts_only_its_notifications() {
         let group_added_count = Arc::new(AtomicU64::new(0));
         let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
             .on_lifecycle({
                 let group_added_count = Arc::clone(&group_added_count);
                 move |event| {
@@ -768,6 +784,10 @@ mod tests {
             let scheduler = Arc::new(OnceLock::<Scheduler>::new());
 
             let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
                 .worker_policy(TeardownPolicy {
                     route: Arc::clone(&route),
                     selection_count: Arc::clone(&selection_count),
