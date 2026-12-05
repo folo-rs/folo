@@ -243,6 +243,9 @@ Contain cleanup failures so shutdown still drains other work, waits for particip
 and does not unwind out of `Pool::drop()`, including during an outer unwind. Dispose of an
 unclaimed payload outside locks when the last owner goes away; guard against its destructor
 panicking without recursively invoking a failing diagnostic subscriber or destructor.
+Exceptional payload disposal has a finite attempt budget. A destructor can always produce
+another panicking payload, so cleanup deliberately forgets any terminal remainder rather than
+running an unbounded chain. Ordinary terminating chains still release their captures.
 Clean shutdown permits retained schedulers to cancel submissions normally. Poisoning
 takes precedence over shutdown, permanently rejecting every submission with a panic.
 
@@ -254,6 +257,9 @@ expanded shared masks. Self-submission tests transfer their only reporting sende
 submitted task so missing submission disconnects the receiver.
 Panic fixtures raise a safely droppable terminal replacement when their destructor fails:
 missing containment must not cause unbounded recursive payload destruction.
+The dedicated bounded-disposal fixture instead replaces a zero-sized payload indefinitely.
+It owns no heap allocation in the forgotten remainder, allowing Miri to check this path without
+disabling leak detection. A separate terminating chain verifies release of heap-owned captures.
 
 Worker entry, readiness publication and terminal coordination retain narrow mutation
 exclusions where omitting an operation leaves a blocking waiter with no way to proceed.
@@ -261,6 +267,20 @@ These include waits for an initializer signal, binding reservation completion, o
 exit accounting. Detecting the missing transition in these cases would require a timeout.
 Ordinary tests continue to exercise startup, participation, poisoning, queue draining and
 shutdown.
+
+Binding cancellation fixtures assert that their received worker owns a readiness target before
+waiting for the builder's barrier. Missing reservations therefore fail without blocking.
+Secondary-payload destruction tests use a nonblocking lock probe to verify that cleanup can
+re-enter failure ownership.
+
+Narrow expression exclusions also cover omitted failure publication or payload containment,
+and an affinity intersection that poisons the mask lock
+before worker signaling. These mutations violate lifecycle requirements, but another test
+detecting the violation cannot release a waiter already stranded in a concurrent fixture.
+Submission cleanup can release secondary payloads immediately when it holds no shared lock;
+its release timing is not a public promise. Diagnostic-only mutations use the same
+integration-only exclusion as other tracing
+events. Description and worker-update destruction have direct, nonblocking containment tests.
 
 The native admission forwarder and task execution wrapper share their underlying coordination
 exclusions. Removing either can omit an initializer or task-provided handshake. Cancellation

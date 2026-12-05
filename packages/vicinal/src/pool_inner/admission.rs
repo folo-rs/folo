@@ -34,6 +34,9 @@ impl SubmissionFailure {
     }
 
     /// Retains cleanup failures behind an already-claimed primary panic.
+    // Immediate disposal still contains cleanup panics and preserves the claimed primary.
+    // The public contract does not promise the relative release order of secondary payloads.
+    #[cfg_attr(test, mutants::skip)]
     fn append(&mut self, cleanup: Option<PanicFailures>) {
         if let Some(cleanup) = cleanup {
             if let Some(failures) = &mut self.failures {

@@ -654,6 +654,9 @@ fn dropping_a_binding_worker_cancels_its_readiness_target() {
         });
 
         let worker = reservation.recv().unwrap();
+        // A binding-time reservation must hold construction open before we can wait for
+        // the builder's readiness barrier. A missing reservation fails without blocking.
+        assert!(worker.is_binding_pending());
         wait.recv().unwrap();
         drop(worker);
         drop(builder.join().unwrap().unwrap());

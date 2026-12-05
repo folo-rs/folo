@@ -71,4 +71,18 @@ exclude_re = [
     # Fixtures wait for signals sent by the initializer; omitting it leaves them blocked
     # with the mutation watchdog disabled. Keep other replacements enabled.
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::thread_init -> Option<Arc<ThreadInit>> with None$',
+
+    # Failure publication and draining release queued captures that unblock participating
+    # workers. Omitting these boundaries strands those workers before cleanup can complete.
+    # As with the drain exclusions above, keep all non-no-op mutations enabled.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(fail_for_submission|complete_failure) -> Option<PanicFailures> with None$',
+
+    # An escaping secondary destructor panic interrupts the failure cleanup that releases
+    # blocked workers. A separate test catching that panic cannot unblock every other fixture.
+    'packages/vicinal/src/task_panic\.rs:\d+:\d+: replace discard_panic_safely with \(\)$',
+
+    # Intersection excludes the new processor, producing an empty affinity mask while holding
+    # its write lock. The resulting unwind poisons that lock; worker diagnostics then fail
+    # before reaching the synchronization signals awaited by locality fixtures.
+    'packages/vicinal/src/built_in_worker_policy\.rs:\d+:\d+: replace \|\| with && in BoundBuiltInPolicy::expand_if_needed$',
 ]
