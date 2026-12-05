@@ -16,180 +16,6 @@ use crate::pool_inner::POOL_LOG_TARGET;
 use crate::task_panic::{PanicFailures, extract_panic_message};
 use crate::worker_policy::WorkerGroupId;
 
-/// Per-task callback and event filter retained outside the shared hook registry.
-///
-/// A task acquires one snapshot during submission and reuses it for every selected worker-side
-/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. The
-/// destructor supplies panic containment if preparation unwinds before transfer to the task.
-pub(crate) struct TaskHookSnapshot {
-    events: TaskEvents,
-    hook: Option<TaskHook>,
-    pool_name: Arc<str>,
-}
-
-impl TaskHookSnapshot {
-    /// Emits `TaskEvent::Started` when the submission selected it.
-    pub(crate) fn notify_started(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        if self.events.contains(TaskEvents::STARTED)
-            && let Some(hook) = self.hook.as_ref()
-        {
-            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Started {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
-                worker: WorkerEvent::new(&self.pool_name, group_id),
-            });
-        }
-    }
-
-    /// Emits `TaskEvent::Finished` when the submission selected it.
-    pub(crate) fn notify_finished(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-        outcome: TaskOutcome,
-    ) {
-        if self.events.contains(TaskEvents::FINISHED)
-            && let Some(hook) = self.hook.as_ref()
-        {
-            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Finished {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
-                worker: WorkerEvent::new(&self.pool_name, group_id),
-                outcome,
-            });
-        }
-    }
-
-    /// Emits `TaskEvent::Cancelled` when the submission selected it.
-    pub(crate) fn notify_cancelled(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        if self.events.contains(TaskEvents::CANCELLED)
-            && let Some(hook) = self.hook.as_ref()
-        {
-            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Cancelled {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
-            });
-        }
-    }
-}
-
-impl Drop for TaskHookSnapshot {
-    fn drop(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            contain_hook_panic(&self.pool_name, "drop task hook", || drop(hook));
-        }
-    }
-}
-
-/// Paired per-task hook callback and non-empty event mask collected on [`PoolBuilder`](crate::PoolBuilder).
-pub(crate) struct TaskHookConfig {
-    pub(crate) events: TaskEvents,
-    callback: TaskHook,
-}
-
-impl TaskHookConfig {
-    /// Returns `None` when `events` is empty so builder configuration cannot represent
-    /// partial task-hook state.
-    pub(crate) fn new(events: TaskEvents, callback: TaskHook) -> Option<Self> {
-        if events.is_empty() {
-            None
-        } else {
-            Some(Self { events, callback })
-        }
-    }
-}
-
-/// Unbuilt hook configuration collected on [`PoolBuilder`](crate::PoolBuilder).
-///
-/// Transferred into [`PoolHooks`] when constructing [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
-#[derive(Default)]
-pub(crate) struct PoolHooksConfig {
-    pub(crate) lifecycle: Option<LifecycleHook>,
-    pub(crate) task: Option<TaskHookConfig>,
-}
-
-/// Retained task hook handle whose destructor contains panics on every exit path.
-///
-/// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
-/// this handle, dropping the last callback reference on rejection or early error return cannot
-/// escape containment and poison the pool.
-pub(crate) struct RetainedTaskHook<'a> {
-    // Notification takes the callback; Drop releases it if delivery never happens.
-    hook: Option<TaskHook>,
-    pool_name: &'a str,
-}
-
-impl RetainedTaskHook<'_> {
-    /// Emits `TaskEvent::Admitted` using this retained handle and drops it behind containment.
-    pub(crate) fn notify_admitted(
-        mut self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
-        if let Some(hook) = self.hook.take() {
-            invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
-                task: TaskInfo::new(self.pool_name, group_id, priority, kind),
-            });
-            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
-        }
-    }
-}
-
-impl Drop for RetainedTaskHook<'_> {
-    fn drop(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
-        }
-    }
-}
-
-/// Retained lifecycle hook handle whose destructor contains panics on every exit path.
-///
-/// Allows `PoolRuntime::fail` and `PoolRuntime::fail_for_submission` to reserve delivery of
-/// `LifecycleEvent::PoolPoisoned` before publishing poison and running cleanup that may race
-/// with or reentrantly trigger pool shutdown and hook detachment.
-pub(crate) struct RetainedLifecycleHook<'a> {
-    // Notification takes the callback; Drop releases it if delivery never happens.
-    hook: Option<LifecycleHook>,
-    pool_name: &'a str,
-}
-
-impl RetainedLifecycleHook<'_> {
-    /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle and drops it behind
-    /// containment.
-    pub(crate) fn notify_pool_poisoned(self) {
-        let pool_name = self.pool_name;
-        self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
-    }
-
-    /// Builds and delivers an event outside the registry lock and contains callback failures.
-    fn notify<'a>(mut self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
-        if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "on_lifecycle", || {
-                (hook.0)(build_event());
-            });
-            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
-        }
-    }
-}
-
-impl Drop for RetainedLifecycleHook<'_> {
-    fn drop(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
-        }
-    }
-}
-
 /// Shared runtime hook registry owned by [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
 ///
 /// Stores `Arc`-backed callback slots behind short-lived mutexes alongside lock-free
@@ -383,6 +209,189 @@ impl PoolHooks {
     }
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl Debug for PoolHooks {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct(type_name::<Self>())
+            .field("has_lifecycle", &self.has_lifecycle.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per-task callback and event filter retained outside the shared hook registry.
+///
+/// A task acquires one snapshot during submission and reuses it for every selected worker-side
+/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. The
+/// destructor supplies panic containment if preparation unwinds before transfer to the task.
+pub(crate) struct TaskHookSnapshot {
+    events: TaskEvents,
+    hook: Option<TaskHook>,
+    pool_name: Arc<str>,
+}
+
+impl TaskHookSnapshot {
+    /// Emits `TaskEvent::Started` when the submission selected it.
+    pub(crate) fn notify_started(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if self.events.contains(TaskEvents::STARTED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Started {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                worker: WorkerEvent::new(&self.pool_name, group_id),
+            });
+        }
+    }
+
+    /// Emits `TaskEvent::Finished` when the submission selected it.
+    pub(crate) fn notify_finished(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+        outcome: TaskOutcome,
+    ) {
+        if self.events.contains(TaskEvents::FINISHED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Finished {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                worker: WorkerEvent::new(&self.pool_name, group_id),
+                outcome,
+            });
+        }
+    }
+
+    /// Emits `TaskEvent::Cancelled` when the submission selected it.
+    pub(crate) fn notify_cancelled(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if self.events.contains(TaskEvents::CANCELLED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Cancelled {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+            });
+        }
+    }
+}
+
+impl Drop for TaskHookSnapshot {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(&self.pool_name, "drop task hook", || drop(hook));
+        }
+    }
+}
+
+/// Paired per-task hook callback and non-empty event mask collected on [`PoolBuilder`](crate::PoolBuilder).
+pub(crate) struct TaskHookConfig {
+    pub(crate) events: TaskEvents,
+    callback: TaskHook,
+}
+
+impl TaskHookConfig {
+    /// Returns `None` when `events` is empty so builder configuration cannot represent
+    /// partial task-hook state.
+    pub(crate) fn new(events: TaskEvents, callback: TaskHook) -> Option<Self> {
+        if events.is_empty() {
+            None
+        } else {
+            Some(Self { events, callback })
+        }
+    }
+}
+
+/// Unbuilt hook configuration collected on [`PoolBuilder`](crate::PoolBuilder).
+///
+/// Transferred into [`PoolHooks`] when constructing [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
+#[derive(Default)]
+pub(crate) struct PoolHooksConfig {
+    pub(crate) lifecycle: Option<LifecycleHook>,
+    pub(crate) task: Option<TaskHookConfig>,
+}
+
+/// Retained task hook handle whose destructor contains panics on every exit path.
+///
+/// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
+/// this handle, dropping the last callback reference on rejection or early error return cannot
+/// escape containment and poison the pool.
+pub(crate) struct RetainedTaskHook<'a> {
+    // Notification takes the callback; Drop releases it if delivery never happens.
+    hook: Option<TaskHook>,
+    pool_name: &'a str,
+}
+
+impl RetainedTaskHook<'_> {
+    /// Emits `TaskEvent::Admitted` using this retained handle and drops it behind containment.
+    pub(crate) fn notify_admitted(
+        mut self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if let Some(hook) = self.hook.take() {
+            invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
+                task: TaskInfo::new(self.pool_name, group_id, priority, kind),
+            });
+            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
+        }
+    }
+}
+
+impl Drop for RetainedTaskHook<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
+        }
+    }
+}
+
+/// Retained lifecycle hook handle whose destructor contains panics on every exit path.
+///
+/// Allows `PoolRuntime::fail` and `PoolRuntime::fail_for_submission` to reserve delivery of
+/// `LifecycleEvent::PoolPoisoned` before publishing poison and running cleanup that may race
+/// with or reentrantly trigger pool shutdown and hook detachment.
+pub(crate) struct RetainedLifecycleHook<'a> {
+    // Notification takes the callback; Drop releases it if delivery never happens.
+    hook: Option<LifecycleHook>,
+    pool_name: &'a str,
+}
+
+impl RetainedLifecycleHook<'_> {
+    /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle and drops it behind
+    /// containment.
+    pub(crate) fn notify_pool_poisoned(self) {
+        let pool_name = self.pool_name;
+        self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
+    }
+
+    /// Builds and delivers an event outside the registry lock and contains callback failures.
+    fn notify<'a>(mut self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "on_lifecycle", || {
+                (hook.0)(build_event());
+            });
+            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+        }
+    }
+}
+
+impl Drop for RetainedLifecycleHook<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+        }
+    }
+}
+
 /// Detaches one callback slot under its lock and drops any detached handle outside the lock
 /// inside a panic boundary.
 fn release_slot<T>(slot: &Mutex<Option<T>>, pool_name: &str, hook_kind: &str) {
@@ -401,15 +410,6 @@ fn invoke_task_hook<'a>(
     contain_hook_panic(pool_name, "on_task", || {
         (hook.0)(build_event());
     });
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-impl Debug for PoolHooks {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct(type_name::<Self>())
-            .field("has_lifecycle", &self.has_lifecycle.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
 }
 
 /// Runs a user-supplied hook callback behind a panic boundary, logging and discarding any panic.

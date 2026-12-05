@@ -209,15 +209,11 @@ impl BoundBuiltInPolicy {
                 // submission cannot deadlock on the slot. `PoolInner::select_group` defers
                 // `GroupAdded` until this call returns, and worker readiness ensures
                 // `GroupAdded` completes before `WorkerReady`.
-                if let Some(prepared) = created {
-                    start_workers_or_panic(
-                        &prepared.group,
-                        prepared.locality,
-                        &prepared.affinity,
-                        self.count,
-                        &self.pool_name,
-                    );
-                }
+                self.start_lazy_workers(
+                    created
+                        .as_ref()
+                        .map(|prepared| (&prepared.group, prepared.locality, &prepared.affinity)),
+                );
                 id
             }
             PolicyRoutes::MemoryRegion {
@@ -263,33 +259,24 @@ impl BoundBuiltInPolicy {
         members: &[(ProcessorId, AtomicBool)],
         target: SubmissionTarget,
     ) -> WorkerGroupId {
-        let mut created = None;
+        let mut created = false;
         let route = slot.get_or_init(|| {
             let prepared = self.prepare_singleton(registry, target.group, target.processor);
             // The OnceLock publishes both the group route and this initial membership flag.
             // Submitters acquire the route before reading the member, so that publication also
             // orders the singleton's affinity with later established-route observations.
             membership(members, target.processor).store(true, Ordering::Release);
-            let shared = SharedRoute {
-                group: prepared.group.clone(),
-                affinity: Arc::clone(&prepared.affinity),
-            };
-            created = Some(prepared);
-            shared
+            created = true;
+            SharedRoute {
+                group: prepared.group,
+                affinity: prepared.affinity,
+            }
         });
         // Start workers only after OnceLock publishes the route so a reentrant submission
         // cannot deadlock on the slot. `PoolInner::select_group` defers `GroupAdded` until
         // this call returns, and worker readiness ensures `GroupAdded` completes before
         // `WorkerReady`.
-        if let Some(prepared) = created {
-            start_workers_or_panic(
-                &prepared.group,
-                prepared.locality,
-                &prepared.affinity,
-                self.count,
-                &self.pool_name,
-            );
-        }
+        self.start_lazy_workers(created.then_some((&route.group, target.group, &route.affinity)));
         self.expand_if_needed(route, members, target);
         route.group.id()
     }
@@ -307,16 +294,7 @@ impl BoundBuiltInPolicy {
             .filter(|candidate| candidate.id() == processor && locality.contains(candidate))
             .take_all()
             .expect("the policy selected the group's locality from the sampled processor");
-        let affinity = Arc::new(RwLock::new(affinity));
-        let group = registry.add(BuiltInGroupDescription {
-            locality,
-            affinity: Arc::clone(&affinity),
-        });
-        PreparedGroup {
-            group,
-            locality,
-            affinity,
-        }
+        Self::prepare_group(registry, locality, affinity)
     }
 
     fn prepare_group(
@@ -334,6 +312,17 @@ impl BoundBuiltInPolicy {
             locality,
             affinity,
         }
+    }
+
+    /// Starts workers when this call created and subsequently published a lazy route.
+    fn start_lazy_workers(
+        &self,
+        created: Option<(&WorkerGroup, GroupId, &Arc<RwLock<ProcessorSet>>)>,
+    ) {
+        let Some((group, locality, affinity)) = created else {
+            return;
+        };
+        start_workers_or_panic(group, locality, affinity, self.count, &self.pool_name);
     }
 
     fn install_prepared(&self, prepared: &PreparedGroup) {

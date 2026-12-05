@@ -452,7 +452,7 @@ impl Scheduler {
 
         observation.finish(&submission, |outcome| *outcome);
 
-        let _ = submission?;
+        _ = submission?;
         Ok(())
     }
 

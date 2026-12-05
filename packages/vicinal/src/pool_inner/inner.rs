@@ -16,6 +16,7 @@ use std::thread::{Builder, JoinHandle};
 use many_cpus::{ProcessorSet, SystemHardware};
 
 use crate::hooks::PoolHooksConfig;
+use crate::worker_groups::DeferredGroupAddedGuard;
 #[cfg(test)]
 use crate::worker_policy::WorkerGroup;
 use crate::worker_policy::{
@@ -148,7 +149,7 @@ impl PoolInner {
 
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
-        let defer = crate::worker_groups::DeferredGroupAddedGuard::enter(&self.groups);
+        let defer = DeferredGroupAddedGuard::enter(&self.groups);
         let group_id = self
             .policy
             .as_deref()

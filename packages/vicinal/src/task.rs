@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use events_once::PooledSender;
-use fast_time::Instant;
+use fast_time::{Clock, Instant};
 use pin_project::{pin_project, pinned_drop};
 use plurality::{Box as PoolBox, coerce};
 use tracing::error;
@@ -117,7 +117,7 @@ where
         let scheduling_delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
         SCHEDULING_DELAY_MS.with(|event| event.observe_millis(scheduling_delay));
 
-        let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let start = CLOCK.with_borrow_mut(Clock::now);
 
         // Leave captures in their owning handle until fallible metric preparation completes.
         let task = this
@@ -359,7 +359,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
         let mut result_slot = None;
         let mut metric_result = Ok(());
         let mut execute_body = || {
-            let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
+            let start = CLOCK.with_borrow_mut(Clock::now);
             let body = this
                 .body
                 .take()
@@ -625,7 +625,7 @@ mod tests {
     fn wrap_task_sends_return_value() {
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<i32>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task(|| 42, sender, spawn_time);
         Box::pin(wrapped).as_mut().call();
@@ -638,7 +638,7 @@ mod tests {
     fn unexecuted_task_returns_original_body() {
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<String>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
         let capture = String::from("owned task capture");
 
         drop(wrap_task(move || capture, sender, spawn_time));
@@ -660,7 +660,7 @@ mod tests {
         })));
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         drop(wrap_task(move || drop(capture), sender, spawn_time));
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
@@ -677,7 +677,7 @@ mod tests {
         let executed = Arc::new(AtomicBool::new(false));
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
         let wrapped = wrap_task(
             {
                 let executed = Arc::clone(&executed);
@@ -697,7 +697,7 @@ mod tests {
     fn wrap_task_captures_panic() {
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task(
             || {
@@ -716,7 +716,7 @@ mod tests {
     fn wrap_task_captures_panic_with_payload() {
         let lake = EventLake::new();
         let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task(
             || {
@@ -744,7 +744,7 @@ mod tests {
 
         let lake = EventLake::new();
         let (sender, _receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task(
             || {
@@ -765,7 +765,7 @@ mod tests {
     fn wrap_task_and_forget_executes() {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task_and_forget(
             || {
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn wrap_task_and_forget_catches_panic_str() {
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task_and_forget(
             || {
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn wrap_task_and_forget_catches_panic_string() {
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let spawn_time = CLOCK.with_borrow_mut(Clock::now);
 
         let wrapped = wrap_task_and_forget(
             || {

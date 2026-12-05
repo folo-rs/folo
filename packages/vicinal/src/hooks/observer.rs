@@ -4,33 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::hooks::{TaskOutcome, WorkerEvent, contain_hook_panic};
 
-/// Terminal disposition reported to [`TaskObserver::finished`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum TaskObserverEnd {
-    /// The task was never admitted into a queue (for example, due to shutdown or poisoning).
-    NotAdmitted,
-
-    /// The task was admitted into a queue and cancelled before a worker started executing it.
-    Cancelled,
-
-    /// A worker executed the task closure and it returned normally.
-    Returned,
-
-    /// A worker executed the task closure and it panicked.
-    Panicked,
-}
-
-impl From<TaskOutcome> for TaskObserverEnd {
-    #[inline]
-    fn from(outcome: TaskOutcome) -> Self {
-        match outcome {
-            TaskOutcome::Returned => Self::Returned,
-            TaskOutcome::Panicked => Self::Panicked,
-        }
-    }
-}
-
 /// Per-task observer supplied by the submitting caller and moved to the executing worker.
 ///
 /// Create the observer for one task and pass it to
@@ -76,6 +49,33 @@ pub trait TaskObserver: Send + 'static {
     /// [`TaskObserverEnd::Panicked`], or on whichever thread drains or rejects the task for
     /// [`TaskObserverEnd::Cancelled`] and [`TaskObserverEnd::NotAdmitted`].
     fn finished(self, outcome: TaskObserverEnd);
+}
+
+/// Terminal disposition reported to [`TaskObserver::finished`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum TaskObserverEnd {
+    /// The task was never admitted into a queue (for example, due to shutdown or poisoning).
+    NotAdmitted,
+
+    /// The task was admitted into a queue and cancelled before a worker started executing it.
+    Cancelled,
+
+    /// A worker executed the task closure and it returned normally.
+    Returned,
+
+    /// A worker executed the task closure and it panicked.
+    Panicked,
+}
+
+impl From<TaskOutcome> for TaskObserverEnd {
+    #[inline]
+    fn from(outcome: TaskOutcome) -> Self {
+        match outcome {
+            TaskOutcome::Returned => Self::Returned,
+            TaskOutcome::Panicked => Self::Panicked,
+        }
+    }
 }
 
 /// Internal concrete bridge for observed and pool-task-hook-only task wrappers.

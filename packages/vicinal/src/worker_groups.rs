@@ -18,209 +18,6 @@ use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 // receives its owner at construction rather than using a numeric initialization sentinel.
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Deferred `LifecycleEvent::GroupAdded` notification collected while a policy's
-/// `select_group` call is in progress on the current thread.
-struct DeferredGroupAdded {
-    runtime: Arc<PoolRuntime>,
-    state: Arc<WorkerGroupState>,
-    id: WorkerGroupId,
-}
-
-/// Active thread-local deferral frame scoped to one pool's `WorkerGroups` registry owner.
-///
-/// Tagging each frame with the selecting registry's `owner` ensures that constructing or
-/// adding groups to an unrelated pool inside `select_group` notifies immediately rather than
-/// deferring into the outer pool's batch.
-struct DeferredGroupAddedFrame {
-    owner: u64,
-    pending: Vec<DeferredGroupAdded>,
-}
-
-/// Owns the thread's active frames and runs a test action as this thread-local key is destroyed.
-struct DeferredGroupAddedThreadState {
-    frames: RefCell<Vec<DeferredGroupAddedFrame>>,
-    #[cfg(test)]
-    teardown: RefCell<Option<Box<dyn FnOnce()>>>,
-}
-
-impl DeferredGroupAddedThreadState {
-    const fn new() -> Self {
-        Self {
-            frames: RefCell::new(Vec::new()),
-            #[cfg(test)]
-            teardown: RefCell::new(None),
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for DeferredGroupAddedThreadState {
-    fn drop(&mut self) {
-        if let Some(teardown) = self.teardown.get_mut().take() {
-            teardown();
-        }
-    }
-}
-
-thread_local! {
-    // Active deferred `GroupAdded` scopes on this thread, from outermost to innermost.
-    // `ThreadLocalKey::try_with` can fail after this key begins TLS teardown, so hooked registries
-    // retain a narrow per-thread fallback for that phase.
-    static DEFERRED_GROUP_ADDED: DeferredGroupAddedThreadState =
-        const { DeferredGroupAddedThreadState::new() };
-}
-
-/// Selects the storage that owns a guard's deferral frame.
-#[derive(Clone, Copy)]
-enum DeferredGroupAddedStorage {
-    ThreadLocal,
-    Registry,
-}
-
-/// Scoped guard that defers `LifecycleEvent::GroupAdded` callbacks emitted on the current
-/// thread for a specific registry until `BoundPolicy::select_group` returns and its route
-/// publication is complete.
-///
-/// Bound to its originating thread (`!Send`, `!Sync`) because it saves and restores
-/// thread-local deferral state.
-pub(crate) struct DeferredGroupAddedGuard<'a> {
-    // Registry-owned fallback survives destruction of the thread-local key.
-    registry: &'a WorkerGroupsInner,
-    // Identifies the frame this guard removes and same-owner frames that remain outside it.
-    owner: u64,
-    // Key for a registry-backed frame when thread-local storage is unavailable.
-    thread_id: ThreadId,
-    // Records which storage acquired the frame so removal uses the same container.
-    storage: DeferredGroupAddedStorage,
-    // Prevents `Drop` from aborting a frame already removed by `finish`.
-    finished: bool,
-    // Prevents moving the guard across threads where it would corrupt another thread's TLS slot.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl<'a> DeferredGroupAddedGuard<'a> {
-    /// Enters a deferral frame when a lifecycle hook is installed; returns `None` on unhooked
-    /// pools so ordinary routing performs no thread-local access.
-    pub(crate) fn enter(groups: &'a WorkerGroups) -> Option<Self> {
-        if !groups.inner.runtime.has_lifecycle_hook() {
-            return None;
-        }
-
-        let thread_id = thread::current().id();
-        let storage = match DEFERRED_GROUP_ADDED.try_with(|slot| {
-            slot.frames.borrow_mut().push(DeferredGroupAddedFrame {
-                owner: groups.inner.owner,
-                pending: Vec::new(),
-            });
-        }) {
-            Ok(()) => DeferredGroupAddedStorage::ThreadLocal,
-            Err(_) => DeferredGroupAddedStorage::Registry,
-        };
-
-        if matches!(storage, DeferredGroupAddedStorage::Registry) {
-            groups
-                .inner
-                .deferred_group_added
-                .lock()
-                .expect(NEVER_POISONED)
-                .entry(thread_id)
-                .or_default()
-                .push(DeferredGroupAddedFrame {
-                    owner: groups.inner.owner,
-                    pending: Vec::new(),
-                });
-        }
-
-        Some(Self {
-            registry: &groups.inner,
-            owner: groups.inner.owner,
-            thread_id,
-            storage,
-            finished: false,
-            _not_send: PhantomData,
-        })
-    }
-
-    /// Removes this deferral frame and delivers its notifications once routes are published.
-    pub(crate) fn finish(mut self) {
-        self.finished = true;
-        let pending = self.remove_frame(false);
-        for entry in pending {
-            entry.state.notify_group_added(&entry.runtime, entry.id);
-        }
-    }
-
-    /// Removes this scope while either merging with an older same-owner scope or aborting it.
-    fn remove_frame(&self, abort: bool) -> Vec<DeferredGroupAdded> {
-        let pending = match self.storage {
-            DeferredGroupAddedStorage::ThreadLocal => DEFERRED_GROUP_ADDED
-                .try_with(|slot| {
-                    let mut frames = slot.frames.borrow_mut();
-                    let mut frame = frames
-                        .pop()
-                        .expect("every live deferral guard owns one thread-local frame");
-                    debug_assert_eq!(frame.owner, self.owner);
-                    if !abort
-                        && let Some(outer) =
-                            frames.iter_mut().rfind(|outer| outer.owner == self.owner)
-                    {
-                        outer.pending.append(&mut frame.pending);
-                        Vec::new()
-                    } else {
-                        frame.pending
-                    }
-                })
-                .expect("the active frame was entered before TLS teardown"),
-            DeferredGroupAddedStorage::Registry => {
-                let mut deferred = self
-                    .registry
-                    .deferred_group_added
-                    .lock()
-                    .expect(NEVER_POISONED);
-                let frames = deferred
-                    .get_mut(&self.thread_id)
-                    .expect("a registry-backed deferral guard owns a frame for its thread");
-                let mut frame = frames
-                    .pop()
-                    .expect("every live fallback deferral guard owns one registry frame");
-                debug_assert_eq!(frame.owner, self.owner);
-                let pending = if !abort
-                    && let Some(outer) = frames.iter_mut().rfind(|outer| outer.owner == self.owner)
-                {
-                    outer.pending.append(&mut frame.pending);
-                    Vec::new()
-                } else {
-                    frame.pending
-                };
-                if frames.is_empty() {
-                    deferred.remove(&self.thread_id);
-                }
-                pending
-            }
-        };
-
-        if abort {
-            for entry in &pending {
-                entry.state.abort_deferred_group_added();
-            }
-            return Vec::new();
-        }
-
-        pending
-    }
-}
-
-impl Drop for DeferredGroupAddedGuard<'_> {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        // `select_group` unwound before returning. Workers spawned before the panic must wake
-        // and exit without delivering `GroupAdded` or emitting `WorkerReady`.
-        _ = self.remove_frame(true);
-    }
-}
-
 /// A registry of the worker groups in one pool.
 ///
 /// This is the registry a bound policy receives during routing. It can create new groups during
@@ -544,6 +341,209 @@ impl WorkerGroupsInner {
     }
 }
 
+/// Deferred `LifecycleEvent::GroupAdded` notification collected while a policy's
+/// `select_group` call is in progress on the current thread.
+struct DeferredGroupAdded {
+    runtime: Arc<PoolRuntime>,
+    state: Arc<WorkerGroupState>,
+    id: WorkerGroupId,
+}
+
+/// Active thread-local deferral frame scoped to one pool's `WorkerGroups` registry owner.
+///
+/// Tagging each frame with the selecting registry's `owner` ensures that constructing or
+/// adding groups to an unrelated pool inside `select_group` notifies immediately rather than
+/// deferring into the outer pool's batch.
+struct DeferredGroupAddedFrame {
+    owner: u64,
+    pending: Vec<DeferredGroupAdded>,
+}
+
+/// Owns the thread's active frames and runs a test action as this thread-local key is destroyed.
+struct DeferredGroupAddedThreadState {
+    frames: RefCell<Vec<DeferredGroupAddedFrame>>,
+    #[cfg(test)]
+    teardown: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl DeferredGroupAddedThreadState {
+    const fn new() -> Self {
+        Self {
+            frames: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            teardown: RefCell::new(None),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeferredGroupAddedThreadState {
+    fn drop(&mut self) {
+        if let Some(teardown) = self.teardown.get_mut().take() {
+            teardown();
+        }
+    }
+}
+
+thread_local! {
+    // Active deferred `GroupAdded` scopes on this thread, from outermost to innermost.
+    // `ThreadLocalKey::try_with` can fail after this key begins TLS teardown, so hooked registries
+    // retain a narrow per-thread fallback for that phase.
+    static DEFERRED_GROUP_ADDED: DeferredGroupAddedThreadState =
+        const { DeferredGroupAddedThreadState::new() };
+}
+
+/// Selects the storage that owns a guard's deferral frame.
+#[derive(Clone, Copy)]
+enum DeferredGroupAddedStorage {
+    ThreadLocal,
+    Registry,
+}
+
+/// Scoped guard that defers `LifecycleEvent::GroupAdded` callbacks emitted on the current
+/// thread for a specific registry until `BoundPolicy::select_group` returns and its route
+/// publication is complete.
+///
+/// Bound to its originating thread (`!Send`, `!Sync`) because it saves and restores
+/// thread-local deferral state.
+pub(crate) struct DeferredGroupAddedGuard<'a> {
+    // Registry-owned fallback survives destruction of the thread-local key.
+    registry: &'a WorkerGroupsInner,
+    // Identifies the frame this guard removes and same-owner frames that remain outside it.
+    owner: u64,
+    // Key for a registry-backed frame when thread-local storage is unavailable.
+    thread_id: ThreadId,
+    // Records which storage acquired the frame so removal uses the same container.
+    storage: DeferredGroupAddedStorage,
+    // Prevents `Drop` from aborting a frame already removed by `finish`.
+    finished: bool,
+    // Prevents moving the guard across threads where it would corrupt another thread's TLS slot.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl<'a> DeferredGroupAddedGuard<'a> {
+    /// Enters a deferral frame when a lifecycle hook is installed; returns `None` on unhooked
+    /// pools so ordinary routing performs no thread-local access.
+    pub(crate) fn enter(groups: &'a WorkerGroups) -> Option<Self> {
+        if !groups.inner.runtime.has_lifecycle_hook() {
+            return None;
+        }
+
+        let thread_id = thread::current().id();
+        let storage = match DEFERRED_GROUP_ADDED.try_with(|slot| {
+            slot.frames.borrow_mut().push(DeferredGroupAddedFrame {
+                owner: groups.inner.owner,
+                pending: Vec::new(),
+            });
+        }) {
+            Ok(()) => DeferredGroupAddedStorage::ThreadLocal,
+            Err(_) => DeferredGroupAddedStorage::Registry,
+        };
+
+        if matches!(storage, DeferredGroupAddedStorage::Registry) {
+            groups
+                .inner
+                .deferred_group_added
+                .lock()
+                .expect(NEVER_POISONED)
+                .entry(thread_id)
+                .or_default()
+                .push(DeferredGroupAddedFrame {
+                    owner: groups.inner.owner,
+                    pending: Vec::new(),
+                });
+        }
+
+        Some(Self {
+            registry: &groups.inner,
+            owner: groups.inner.owner,
+            thread_id,
+            storage,
+            finished: false,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Removes this deferral frame and delivers its notifications once routes are published.
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+        let pending = self.remove_frame(false);
+        for entry in pending {
+            entry.state.notify_group_added(&entry.runtime, entry.id);
+        }
+    }
+
+    /// Removes this scope while either merging with an older same-owner scope or aborting it.
+    fn remove_frame(&self, abort: bool) -> Vec<DeferredGroupAdded> {
+        let pending = match self.storage {
+            DeferredGroupAddedStorage::ThreadLocal => DEFERRED_GROUP_ADDED
+                .try_with(|slot| {
+                    let mut frames = slot.frames.borrow_mut();
+                    let mut frame = frames
+                        .pop()
+                        .expect("every live deferral guard owns one thread-local frame");
+                    debug_assert_eq!(frame.owner, self.owner);
+                    if !abort
+                        && let Some(outer) =
+                            frames.iter_mut().rfind(|outer| outer.owner == self.owner)
+                    {
+                        outer.pending.append(&mut frame.pending);
+                        Vec::new()
+                    } else {
+                        frame.pending
+                    }
+                })
+                .expect("the active frame was entered before TLS teardown"),
+            DeferredGroupAddedStorage::Registry => {
+                let mut deferred = self
+                    .registry
+                    .deferred_group_added
+                    .lock()
+                    .expect(NEVER_POISONED);
+                let frames = deferred
+                    .get_mut(&self.thread_id)
+                    .expect("a registry-backed deferral guard owns a frame for its thread");
+                let mut frame = frames
+                    .pop()
+                    .expect("every live fallback deferral guard owns one registry frame");
+                debug_assert_eq!(frame.owner, self.owner);
+                let pending = if !abort
+                    && let Some(outer) = frames.iter_mut().rfind(|outer| outer.owner == self.owner)
+                {
+                    outer.pending.append(&mut frame.pending);
+                    Vec::new()
+                } else {
+                    frame.pending
+                };
+                if frames.is_empty() {
+                    deferred.remove(&self.thread_id);
+                }
+                pending
+            }
+        };
+
+        if abort {
+            for entry in &pending {
+                entry.state.abort_deferred_group_added();
+            }
+            return Vec::new();
+        }
+
+        pending
+    }
+}
+
+impl Drop for DeferredGroupAddedGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // `select_group` unwound before returning. Workers spawned before the panic must wake
+        // and exit without delivering `GroupAdded` or emitting `WorkerReady`.
+        _ = self.remove_frame(true);
+    }
+}
+
 #[cfg(test)]
 /// Iterates copied group identities while retaining the registry borrow that owns their state.
 pub(crate) struct InitializedGroups<'a> {
@@ -563,9 +563,12 @@ impl<'a> Iterator for InitializedGroups<'a> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::array::from_fn;
+    use std::collections::HashSet;
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
@@ -617,10 +620,6 @@ mod tests {
     #[test]
     fn concurrent_group_id_generation_produces_distinct_display_strings() {
         with_watchdog(|| {
-            use std::array::from_fn;
-            use std::collections::HashSet;
-            use std::thread;
-
             let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
             let pool = Pool::builder().hardware(hardware).build().unwrap();
             let handles: [_; 4] = from_fn(|_| {

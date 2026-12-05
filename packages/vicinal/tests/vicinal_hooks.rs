@@ -3,17 +3,22 @@
     reason = "This is an integration test of the public lifecycle hooks API."
 )]
 
+use std::any::type_name;
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread;
+use std::thread::{self, ThreadId};
 
 use futures::executor::block_on;
 use many_cpus::SystemHardware;
 use new_zealand::nz;
-use vicinal::Pool;
+use tracing::Span;
+use tracing::span::Entered;
 use vicinal::hooks::{
     LifecycleEvent, TaskEvent, TaskEvents, TaskKind, TaskObserver, TaskObserverEnd, TaskOutcome,
     TaskPriority, WorkerEvent,
@@ -22,6 +27,7 @@ use vicinal::policies::WorkersPerSystem;
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
+use vicinal::{Pool, Scheduler};
 
 testing::init_tracing!();
 
@@ -82,7 +88,7 @@ fn worker_group_id_display_is_distinct_and_deterministic() {
 
     impl Debug for TwoGroupPolicy {
         fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-            f.debug_struct("TwoGroupPolicy").finish_non_exhaustive()
+            f.debug_struct(type_name::<Self>()).finish_non_exhaustive()
         }
     }
 
@@ -274,7 +280,8 @@ fn lifecycle_hook_panic_is_contained_and_does_not_poison_pool() {
 
         drop(pool);
 
-        // GroupAdded, WorkerReady, WorkerLeaving, PoolStopped all ran despite each panicking.
+        // Pool drop waits through WorkerLeaving and PoolStopped. This relaxed load observes
+        // those completed callbacks; the atomic does not provide the synchronization.
         assert_eq!(calls.load(Ordering::Relaxed), 4);
     });
 }
@@ -326,6 +333,8 @@ fn lifecycle_hook_last_setter_wins() {
         .unwrap();
     drop(pool);
 
+    // Pool drop waits for the selected lifecycle callback. The relaxed load observes its count
+    // after that boundary; it is not itself a synchronization point.
     assert_eq!(first_calls.load(Ordering::Relaxed), 0);
     assert!(second_calls.load(Ordering::Relaxed) >= 1);
 }
@@ -558,6 +567,8 @@ fn task_hook_respects_event_filter_and_none_clears_hook() {
 
         assert_eq!(block_on(pool2.scheduler().spawn(|| 2)).unwrap(), 2);
         drop(pool2);
+
+        // Task completion and pool drop provide the boundary after which no disabled hook can run.
         assert_eq!(disabled_calls.load(Ordering::Relaxed), 0);
     });
 }
@@ -565,18 +576,35 @@ fn task_hook_respects_event_filter_and_none_clears_hook() {
 #[test]
 fn task_hook_panic_is_contained_and_preserves_task_result() {
     testing::with_watchdog(|| {
+        let events = Arc::new(Mutex::new(Vec::new()));
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::ALL, |_event| {
-                panic!("task hook exploded");
+            .on_task(TaskEvents::ALL, {
+                let events = Arc::clone(&events);
+                move |event| {
+                    let label = match event {
+                        TaskEvent::Admitted { .. } => "admitted",
+                        TaskEvent::Started { .. } => "started",
+                        TaskEvent::Finished { .. } => "finished",
+                        TaskEvent::Cancelled { .. } => "cancelled",
+                        _ => "other",
+                    };
+                    events.lock().unwrap().push(label);
+                    panic!("task hook exploded");
+                }
             })
             .build()
             .unwrap();
 
         assert_eq!(block_on(pool.scheduler().spawn(|| 123)).unwrap(), 123);
         drop(pool);
+
+        let mut events = events.lock().unwrap();
+        // Admission races with worker execution, so only membership is contractual.
+        events.sort_unstable();
+        assert_eq!(*events, ["admitted", "finished", "started"]);
     });
 }
 
@@ -588,7 +616,7 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
         }
 
         struct ContextObserver {
-            correlation: Arc<u64>,
+            correlation: Arc<NonZeroU64>,
             trace: Arc<Mutex<Vec<&'static str>>>,
         }
 
@@ -597,7 +625,7 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {
                 self.trace.lock().unwrap().push("observer_started");
-                ACTIVE_CORRELATION.set(*self.correlation);
+                ACTIVE_CORRELATION.set(self.correlation.get());
             }
 
             fn finished(self, outcome: TaskObserverEnd) {
@@ -644,7 +672,7 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
 
         // Sampled task: context propagates to worker and bracketing is LIFO.
         ACTIVE_CORRELATION.set(77);
-        let correlation = Arc::new(77);
+        let correlation = Arc::new(NonZeroU64::new(77).unwrap());
         let observed_sampled = block_on(
             scheduler
                 .task()
@@ -656,8 +684,8 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
                     let trace = Arc::clone(&trace);
                     move || {
                         trace.lock().unwrap().push("body");
-                        assert_eq!(*correlation, ACTIVE_CORRELATION.get());
-                        *correlation
+                        assert_eq!(correlation.get(), ACTIVE_CORRELATION.get());
+                        correlation.get()
                     }
                 }),
         )
@@ -904,13 +932,8 @@ fn shutdown_between_routing_and_admission_reports_only_not_admitted() {
             .on_lifecycle(move |event| {
                 if matches!(event, LifecycleEvent::PoolStopped(_)) {
                     stopped_entered_tx.send(()).unwrap();
-                    stopped_release_rx
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .unwrap()
-                        .recv()
-                        .unwrap();
+                    let release = stopped_release_rx.lock().unwrap().take().unwrap();
+                    release.recv().unwrap();
                 }
             })
             .on_task(TaskEvents::CANCELLED, {
@@ -934,7 +957,8 @@ fn shutdown_between_routing_and_admission_reports_only_not_admitted() {
         let shutdown = thread::spawn(move || drop(pool));
         stopped_entered_rx.recv().unwrap();
 
-        // PoolStopped holds hook release open while routing resumes and admission rejects.
+        // Shutdown has reached PoolStopped while the callback keeps pool drop open. Submission
+        // remains paused in routing, so resuming it here makes admission reject after shutdown.
         routing_release_tx.send(()).unwrap();
         let submission = submitter.join();
         stopped_release_tx.send(()).unwrap();
@@ -1052,7 +1076,7 @@ fn routing_failure_notifies_observer_after_claiming_primary_poison() {
     }
 
     struct ReentrantObserver {
-        scheduler: Arc<OnceLock<vicinal::Scheduler>>,
+        scheduler: Arc<OnceLock<Scheduler>>,
         outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
         reentered: Arc<AtomicBool>,
     }
@@ -1117,7 +1141,7 @@ fn routing_failure_notifies_observer_after_claiming_primary_poison() {
 #[test]
 fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
     testing::with_watchdog(|| {
-        let scheduler_slot: Arc<OnceLock<vicinal::Scheduler>> = Arc::new(OnceLock::new());
+        let scheduler_slot: Arc<OnceLock<Scheduler>> = Arc::new(OnceLock::new());
         let (reentrant_tx, reentrant_rx) = mpsc::channel();
         let events = Arc::new(Mutex::new(Vec::new()));
 
@@ -1132,11 +1156,13 @@ fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
                     record_lifecycle(&events, event);
                     if matches!(event, LifecycleEvent::GroupAdded(_))
                         && let Some(scheduler) = scheduler_slot.get()
-                        && let Some(tx) = reentrant_tx.lock().unwrap().take()
                     {
-                        scheduler.spawn_and_forget(move || {
-                            tx.send(()).unwrap();
-                        });
+                        let tx = reentrant_tx.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            scheduler.spawn_and_forget(move || {
+                                tx.send(()).unwrap();
+                            });
+                        }
                     }
                 }
             })
@@ -1161,6 +1187,69 @@ fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
             .position(|e| matches!(e, RecordedLifecycle::WorkerReady { .. }))
             .unwrap();
         assert!(group_idx < ready_idx);
+    });
+}
+
+#[test]
+fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() {
+    testing::with_watchdog(|| {
+        #[derive(Debug)]
+        struct CustomLazyPolicy;
+        #[derive(Debug)]
+        struct BoundCustomLazyPolicy {
+            group: OnceLock<WorkerGroupId>,
+        }
+
+        impl WorkerPolicy for CustomLazyPolicy {
+            fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+                Ok(BoundCustomLazyPolicy {
+                    group: OnceLock::new(),
+                })
+            }
+        }
+
+        impl BoundPolicy for BoundCustomLazyPolicy {
+            fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+                *self.group.get_or_init(|| {
+                    let group = groups.add("custom-lazy");
+                    let worker = group.add_worker();
+                    thread::spawn(move || worker.run());
+                    group.id()
+                })
+            }
+        }
+
+        let scheduler_slot: Arc<Mutex<Option<Scheduler>>> = Arc::new(Mutex::new(None));
+        let (reentrant_tx, reentrant_rx) = mpsc::channel();
+
+        let pool = Pool::builder()
+            .name("custom-lazy-reentrant")
+            .worker_policy(CustomLazyPolicy)
+            .on_lifecycle({
+                let scheduler_slot = Arc::clone(&scheduler_slot);
+                move |event| {
+                    let scheduler = if matches!(event, LifecycleEvent::GroupAdded(_)) {
+                        scheduler_slot.lock().unwrap().as_ref().cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(scheduler) = scheduler {
+                        scheduler.spawn_and_forget({
+                            let reentrant_tx = reentrant_tx.clone();
+                            move || {
+                                reentrant_tx.send(()).unwrap();
+                            }
+                        });
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+
+        *scheduler_slot.lock().unwrap() = Some(pool.scheduler());
+        assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
+        reentrant_rx.recv().unwrap();
+        drop(pool);
     });
 }
 
@@ -1331,20 +1420,27 @@ fn panicking_hook_drop_on_release_does_not_poison_pool() {
 #[test]
 fn task_observer_panics_are_contained_without_poisoning() {
     testing::with_watchdog(|| {
-        struct PanickingObserver;
+        struct PanickingObserver {
+            started_calls: Arc<AtomicUsize>,
+            finished_calls: Arc<AtomicUsize>,
+        }
 
         impl TaskObserver for PanickingObserver {
             type Guard<'a> = ();
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {
+                self.started_calls.fetch_add(1, Ordering::Relaxed);
                 panic!("observer started panic");
             }
 
             fn finished(self, _outcome: TaskObserverEnd) {
+                self.finished_calls.fetch_add(1, Ordering::Relaxed);
                 panic!("observer finished panic");
             }
         }
 
+        let started_calls = Arc::new(AtomicUsize::new(0));
+        let finished_calls = Arc::new(AtomicUsize::new(0));
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
@@ -1356,20 +1452,27 @@ fn task_observer_panics_are_contained_without_poisoning() {
             block_on(
                 pool.scheduler()
                     .task()
-                    .observe(PanickingObserver)
+                    .observe(PanickingObserver {
+                        started_calls: Arc::clone(&started_calls),
+                        finished_calls: Arc::clone(&finished_calls),
+                    })
                     .spawn(|| 88)
             )
             .unwrap(),
             88
         );
         drop(pool);
+        assert_eq!(started_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(finished_calls.load(Ordering::Relaxed), 1);
     });
 }
 
 #[test]
 fn task_observer_drop_panic_is_contained_without_poisoning() {
     testing::with_watchdog(|| {
-        struct PanickingDropObserver;
+        struct PanickingDropObserver {
+            drop_calls: Arc<AtomicUsize>,
+        }
 
         impl TaskObserver for PanickingDropObserver {
             type Guard<'a> = ();
@@ -1381,10 +1484,12 @@ fn task_observer_drop_panic_is_contained_without_poisoning() {
 
         impl Drop for PanickingDropObserver {
             fn drop(&mut self) {
+                self.drop_calls.fetch_add(1, Ordering::Relaxed);
                 panic!("observer destructor panic");
             }
         }
 
+        let drop_calls = Arc::new(AtomicUsize::new(0));
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .build()
@@ -1393,7 +1498,9 @@ fn task_observer_drop_panic_is_contained_without_poisoning() {
             block_on(
                 pool.scheduler()
                     .task()
-                    .observe(PanickingDropObserver)
+                    .observe(PanickingDropObserver {
+                        drop_calls: Arc::clone(&drop_calls),
+                    })
                     .spawn(|| 91)
             )
             .unwrap(),
@@ -1401,20 +1508,17 @@ fn task_observer_drop_panic_is_contained_without_poisoning() {
         );
         assert!(!pool.is_poisoned());
         drop(pool);
+        assert_eq!(drop_calls.load(Ordering::Relaxed), 1);
     });
 }
 
 #[test]
 fn task_observer_holds_non_send_borrowing_guard_across_execution() {
     testing::with_watchdog(|| {
-        use std::marker::PhantomData;
-        use std::rc::Rc;
-        use std::thread::{self, ThreadId};
-
         struct LocalGuard<'a> {
             trace: &'a Mutex<Vec<&'static str>>,
             worker_tid: ThreadId,
-            _span_guard: tracing::span::Entered<'a>,
+            _span_guard: Entered<'a>,
             _not_send: PhantomData<Rc<()>>,
         }
 
@@ -1427,7 +1531,7 @@ fn task_observer_holds_non_send_borrowing_guard_across_execution() {
 
         struct BorrowingSpanObserver {
             trace: Arc<Mutex<Vec<&'static str>>>,
-            span: tracing::Span,
+            span: Span,
         }
 
         impl TaskObserver for BorrowingSpanObserver {
@@ -1483,26 +1587,31 @@ fn task_observer_holds_non_send_borrowing_guard_across_execution() {
 #[test]
 fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
     testing::with_watchdog(|| {
-        use std::marker::PhantomData;
-        use std::rc::Rc;
-
-        struct PanickingLocalGuard(PhantomData<Rc<()>>);
+        struct PanickingLocalGuard {
+            drop_calls: Arc<AtomicUsize>,
+            _not_send: PhantomData<Rc<()>>,
+        }
 
         impl Drop for PanickingLocalGuard {
             fn drop(&mut self) {
+                self.drop_calls.fetch_add(1, Ordering::Relaxed);
                 panic!("guard drop panic");
             }
         }
 
         struct PanickingGuardObserver {
             outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+            drop_calls: Arc<AtomicUsize>,
         }
 
         impl TaskObserver for PanickingGuardObserver {
             type Guard<'a> = PanickingLocalGuard;
 
             fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {
-                PanickingLocalGuard(PhantomData)
+                PanickingLocalGuard {
+                    drop_calls: Arc::clone(&self.drop_calls),
+                    _not_send: PhantomData,
+                }
             }
 
             fn finished(self, outcome: TaskObserverEnd) {
@@ -1511,6 +1620,7 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
         }
 
         let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let drop_calls = Arc::new(AtomicUsize::new(0));
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .name("panicking-guard-drop")
@@ -1526,6 +1636,7 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
                         .task()
                         .observe(PanickingGuardObserver {
                             outcomes: Arc::clone(&outcomes),
+                            drop_calls: Arc::clone(&drop_calls),
                         })
                         .spawn(move || value)
                 )
@@ -1539,6 +1650,7 @@ fn task_observer_panicking_guard_drop_is_contained_and_runs_finished() {
             *outcomes.lock().unwrap(),
             vec![TaskObserverEnd::Returned, TaskObserverEnd::Returned]
         );
+        assert_eq!(drop_calls.load(Ordering::Relaxed), 2);
     });
 }
 
@@ -1796,76 +1908,8 @@ fn post_admission_trace_panic_delivers_admitted_and_cancelled_without_workers() 
 }
 
 #[test]
-fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() {
-    testing::with_watchdog(|| {
-        use std::sync::{OnceLock, mpsc};
-        use std::thread;
-
-        use vicinal::Scheduler;
-
-        #[derive(Debug)]
-        struct CustomLazyPolicy;
-        #[derive(Debug)]
-        struct BoundCustomLazyPolicy {
-            group: OnceLock<WorkerGroupId>,
-        }
-
-        impl WorkerPolicy for CustomLazyPolicy {
-            fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-                Ok(BoundCustomLazyPolicy {
-                    group: OnceLock::new(),
-                })
-            }
-        }
-
-        impl BoundPolicy for BoundCustomLazyPolicy {
-            fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
-                *self.group.get_or_init(|| {
-                    let group = groups.add("custom-lazy");
-                    let worker = group.add_worker();
-                    thread::spawn(move || worker.run());
-                    group.id()
-                })
-            }
-        }
-
-        let scheduler_slot: Arc<Mutex<Option<Scheduler>>> = Arc::new(Mutex::new(None));
-        let (reentrant_tx, reentrant_rx) = mpsc::channel();
-
-        let pool = Pool::builder()
-            .name("custom-lazy-reentrant")
-            .worker_policy(CustomLazyPolicy)
-            .on_lifecycle({
-                let scheduler_slot = Arc::clone(&scheduler_slot);
-                move |event| {
-                    if let LifecycleEvent::GroupAdded(_) = event
-                        && let Some(scheduler) = scheduler_slot.lock().unwrap().as_ref().cloned()
-                    {
-                        scheduler.spawn_and_forget({
-                            let reentrant_tx = reentrant_tx.clone();
-                            move || {
-                                reentrant_tx.send(()).unwrap();
-                            }
-                        });
-                    }
-                }
-            })
-            .build()
-            .unwrap();
-
-        *scheduler_slot.lock().unwrap() = Some(pool.scheduler());
-        assert_eq!(block_on(pool.scheduler().spawn(|| 42)).unwrap(), 42);
-        reentrant_rx.recv().unwrap();
-        drop(pool);
-    });
-}
-
-#[test]
 fn nested_eager_pool_construction_in_select_group_does_not_deadlock() {
     testing::with_watchdog(|| {
-        use std::sync::OnceLock;
-        use std::thread;
-
         #[derive(Debug)]
         struct NestedEagerPoolPolicy {
             inner_group_added: Arc<AtomicUsize>,
