@@ -707,30 +707,36 @@ mod tests {
 
     #[test]
     fn fire_and_forget_diagnostic_claims_concurrent_worker_failure() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let capture = OnDrop(Some(Box::new({
-            let dropped = Arc::clone(&dropped);
-            move || {
-                dropped.fetch_add(1, Ordering::AcqRel);
-            }
-        })));
-        let subscriber = PoisoningSubscriber {
-            runtime: Arc::clone(&pool.inner.runtime),
-            triggered: AtomicBool::new(false),
-        };
+        with_watchdog(|| {
+            let pool = fake_pool();
+            let scheduler = pool.scheduler();
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let capture = OnDrop(Some(Box::new({
+                let dropped = Arc::clone(&dropped);
+                move || {
+                    dropped.fetch_add(1, Ordering::AcqRel);
+                }
+            })));
+            let subscriber = PoisoningSubscriber {
+                runtime: Arc::clone(&pool.inner.runtime),
+                triggered: AtomicBool::new(false),
+            };
 
-        let payload = with_default(subscriber, || {
-            panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                scheduler.spawn_and_forget(move || drop(capture));
-            }))
-            .unwrap_err()
+            let payload = with_default(subscriber, || {
+                panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    scheduler.spawn_and_forget(move || drop(capture));
+                }))
+                .unwrap_err()
+            });
+
+            // Admission precedes the diagnostic, so a worker may already own the capture.
+            // Pool destruction waits for that worker before we check capture disposal.
+            drop(pool);
+
+            assert!(payload.is::<DiagnosticFailure>());
+            assert!(!payload.is::<DiagnosticSecondaryFailure>());
+            assert_eq!(dropped.load(Ordering::Acquire), 1);
         });
-
-        assert!(payload.is::<DiagnosticFailure>());
-        assert!(!payload.is::<DiagnosticSecondaryFailure>());
-        assert_eq!(dropped.load(Ordering::Acquire), 1);
     }
 
     #[test]
