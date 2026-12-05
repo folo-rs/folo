@@ -17,6 +17,17 @@ assembly without registering events and require no optional dependencies or subs
 fixture implementation, so they compile without a private feature. The shell's explicit
 re-exports exclude these constructors.
 
+## Publishing models
+
+Pull publishing writes observations to storage that report collection can inspect directly.
+It favors automatic visibility over the lowest possible observation overhead.
+
+Push publishing writes to thread-local storage associated with a metrics pusher. Publication
+copies the latest local state into report-visible storage via `copy_from`. Unchanged event
+state can be skipped during later publications because observation counts advance whenever data
+changes. This favors a cheaper observation path while making publication an explicit owner
+responsibility.
+
 ## Observation storage
 
 Each event handle owns publication-model-specific observation storage and a cached
@@ -24,30 +35,24 @@ low-precision clock. Event handles remain single-threaded so observation can use
 mutation without synchronization overhead on the hot path.
 
 Registration connects a thread-local event handle to process-wide reporting by event name
-and histogram configuration. Per-thread uniqueness prevents ambiguous ownership of a local
-registration. Cross-thread registrations with the same name are merged only when their
-configurations are compatible. Thread teardown merges compatible observations into compact
-archives and retains incompatible configurations separately, allowing report collection to
-enforce the public configuration contract without panicking from a destructor.
-
-## Publishing models
-
-Pull publishing writes observations to storage that report collection can inspect directly.
-It favors automatic visibility over the lowest possible observation overhead.
-
-Push publishing writes to thread-local storage associated with a metrics pusher. Publication
-copies the latest local state into report-visible storage. Unchanged event state can be
-skipped during later publications because observation counts advance whenever data changes.
-This favors a cheaper observation path while making publication an explicit owner
-responsibility.
+and histogram configuration. The global registry records the canonical histogram buckets from
+the first registration of each event name and applies them to every subsequent registration of
+that name across all threads, ignoring later metadata. On a given thread, duplicate pull
+registrations share one observation bag, and repeated registrations of the same event name on
+the same metrics pusher reuse that pusher's local/global bag pair. Distinct pushers receive
+separate global bags so they do not overwrite one another during `copy_from`. Thread teardown
+merges the thread's report-visible observations (all pull observations and the last published
+snapshot of push observations) into a single process-wide archive map, which is always compatible
+because every bag for an event name shares its canonical buckets. Any bag still referenced by a
+writable handle during thread teardown is retained separately until that handle is dropped so
+later destructor pushes remain visible without overwriting archived totals.
 
 ## Report assembly
 
 Report collection snapshots registered report-visible storage, groups snapshots by event
-name, validates compatible histogram configuration, and combines their count, sum, and
-bucket counts. The resulting event metrics are sorted by name to make human-readable output
-deterministic. Reports own their snapshots, so callers can inspect or render them without
-holding registry access.
+name, and combines their count, sum, and bucket counts. The resulting event metrics are sorted
+by name to make human-readable output deterministic. Reports own their snapshots, so callers
+can inspect or render them without holding registry access.
 
 ## API contract validation
 

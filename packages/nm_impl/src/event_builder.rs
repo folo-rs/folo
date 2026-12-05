@@ -1,13 +1,48 @@
 use std::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::thread::LocalKey;
 
 use crate::{
-    Event, EventName, LOCAL_REGISTRY, Magnitude, MetricsPusher, ObservationBag, ObservationBagSync,
-    PublishModel, Pull, Push, PusherPreRegistration,
+    Event, EventName, LOCAL_REGISTRY, Magnitude, MetricsPusher, PublishModel, Pull, Push,
+    PusherPreRegistration,
 };
+
+/// Histogram bucket boundaries that have been validated as strictly ascending and excluding
+/// `Magnitude::MAX`.
+///
+/// Wrapping the validated slice at the builder boundary prevents internal registration paths from
+/// persisting unvalidated bounds as process-wide canonical metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HistogramBuckets(&'static [Magnitude]);
+
+impl HistogramBuckets {
+    /// Empty bucket list representing an event without a histogram.
+    pub(crate) const EMPTY: Self = Self(&[]);
+
+    /// Validates that `buckets` are strictly ascending and do not contain `Magnitude::MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buckets` are not strictly ascending or contain `Magnitude::MAX`.
+    #[must_use]
+    pub(crate) fn new(buckets: &'static [Magnitude]) -> Self {
+        assert!(
+            buckets
+                .array_windows::<2>()
+                .all(|[lower, upper]| lower < upper)
+        );
+        assert!(!buckets.contains(&Magnitude::MAX));
+
+        Self(buckets)
+    }
+
+    /// Returns the validated bucket upper bounds.
+    #[must_use]
+    pub(crate) const fn as_slice(self) -> &'static [Magnitude] {
+        self.0
+    }
+}
 
 /// Configures and builds instances of [`Event`].
 ///
@@ -25,10 +60,7 @@ where
 
     /// Upper bounds (inclusive) of histogram buckets to use.
     /// Defaults to empty, which means no histogram for this event.
-    ///
-    /// Must be in ascending order if provided.
-    /// Must not have a `Magnitude::MAX` bucket (automatically synthesized).
-    histogram_buckets: &'static [Magnitude],
+    histogram_buckets: HistogramBuckets,
 
     /// If configured for the push publishing model, this is a pre-registration ticket
     /// from the pusher that will deliver the data to the reporting system.
@@ -51,7 +83,7 @@ where
     pub(crate) fn new() -> Self {
         Self {
             name: EventName::default(),
-            histogram_buckets: &[],
+            histogram_buckets: HistogramBuckets::EMPTY,
             push_via: None,
             _p: PhantomData,
             _single_threaded: PhantomData,
@@ -113,15 +145,8 @@ where
     /// that exceed the user-defined buckets.
     #[must_use]
     pub fn histogram(self, buckets: &'static [Magnitude]) -> Self {
-        assert!(
-            buckets
-                .array_windows::<2>()
-                .all(|[lower, upper]| lower < upper)
-        );
-        assert!(!buckets.contains(&Magnitude::MAX));
-
         Self {
-            histogram_buckets: buckets,
+            histogram_buckets: HistogramBuckets::new(buckets),
             ..self
         }
     }
@@ -201,22 +226,21 @@ impl EventBuilder<Pull> {
 
     /// Builds an event from this configuration.
     ///
+    /// If an event with this name has already been registered, observations are merged into the
+    /// existing event and the metadata from the first registration is retained. Mixing pull and
+    /// push publishing models for the same event name is not supported and may result in data loss.
+    ///
     /// # Panics
     ///
     /// Panics if the event name is not set.
-    ///
-    /// Panics if an event with this name has already been registered on this thread.
-    /// You can only create an event with each name once per thread.
     #[must_use]
     // Generated mutations cannot produce a viable alternate implementation for this signature.
     #[cfg_attr(test, mutants::skip)]
     pub fn build(self) -> Event<Pull> {
         assert!(!self.name.is_empty());
 
-        let observation_bag = Arc::new(ObservationBagSync::new(self.histogram_buckets));
-
-        // Duplicate names are rejected to expose invalid duplicate-registration patterns.
-        LOCAL_REGISTRY.with_borrow(|r| r.register(self.name, Arc::clone(&observation_bag)));
+        let observation_bag =
+            LOCAL_REGISTRY.with_borrow(|r| r.register_pull(self.name, self.histogram_buckets));
 
         Event::new(Pull {
             observations: observation_bag,
@@ -227,24 +251,28 @@ impl EventBuilder<Pull> {
 impl EventBuilder<Push> {
     /// Builds an event from this configuration.
     ///
+    /// If an event with this name has already been registered, observations are merged into the
+    /// existing event and the metadata from the first registration is retained. Mixing pull and
+    /// push publishing models for the same event name is not supported and may result in data loss.
+    ///
+    /// Dropping a push event handle does not unregister its pusher or registry storage; prefer
+    /// reusing long-lived handles rather than repeatedly creating push events across distinct
+    /// pushers.
+    ///
     /// # Panics
     ///
     /// Panics if the event name is not set.
-    ///
-    /// Panics if an event with this name has already been registered on this thread.
-    /// You can only create an event with each name once per thread.
     #[must_use]
     pub fn build(self) -> Event<Push> {
         assert!(!self.name.is_empty());
-
-        let observation_bag = Rc::new(ObservationBag::new(self.histogram_buckets));
 
         let pre_registration = self
             .push_via
             .expect("converting to EventBuilder<Push> always records a pusher registration");
 
-        // Completing the registration retains the observation state for subsequent pushes.
-        pre_registration.register(self.name, Rc::clone(&observation_bag));
+        // Completing the registration resolves canonical buckets and retains the observation
+        // state for subsequent pushes.
+        let observation_bag = pre_registration.register(self.name, self.histogram_buckets);
 
         Event::new(Push {
             observations: observation_bag,
@@ -328,7 +356,7 @@ mod tests {
 
     #[test]
     fn pull_build_registers_with_registry() {
-        let previous_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::event_count);
+        let previous_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::live_bag_count);
 
         // Dropping the event handle does not unregister its observation state; it only
         // prevents further observations through this handle.
@@ -338,7 +366,7 @@ mod tests {
                 .build(),
         );
 
-        let new_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::event_count);
+        let new_count = LOCAL_REGISTRY.with_borrow(LocalEventRegistry::live_bag_count);
 
         assert_eq!(new_count, previous_count + 1);
     }
@@ -381,23 +409,49 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn register_pull_and_push_same_name_panics() {
-        let pusher = MetricsPusher::new();
+    fn duplicate_pull_event_merges_and_ignores_later_buckets() {
+        const FIRST_BUCKETS: &[Magnitude] = &[10, 50];
+        const SECOND_BUCKETS: &[Magnitude] = &[1, 2, 3];
 
-        // Dropping the event handle does not unregister its observation state; it only
-        // prevents further observations through this handle.
-        drop(
-            Event::builder()
-                .name("conflicting_name_pull_and_push")
-                .pusher(&pusher)
-                .build(),
-        );
+        let first = Event::builder()
+            .name("duplicate_pull_event_merges")
+            .histogram(FIRST_BUCKETS)
+            .build();
+        first.observe(5);
 
-        drop(
-            Event::builder()
-                .name("conflicting_name_pull_and_push")
-                .build(),
-        );
+        let second = Event::builder()
+            .name("duplicate_pull_event_merges")
+            .histogram(SECOND_BUCKETS)
+            .build();
+        second.observe(25);
+
+        let snapshot = second.snapshot();
+        assert_eq!(snapshot.bucket_magnitudes, FIRST_BUCKETS);
+        assert_eq!(snapshot.count, 2);
+        assert_eq!(snapshot.sum, 30);
+        assert_eq!(snapshot.bucket_counts.as_ref(), [1, 1]);
+    }
+
+    #[test]
+    fn duplicate_push_event_uses_first_buckets_across_pushers() {
+        const FIRST_BUCKETS: &[Magnitude] = &[10, 50];
+        const SECOND_BUCKETS: &[Magnitude] = &[1, 2, 3];
+
+        let first_pusher = MetricsPusher::new();
+        let second_pusher = MetricsPusher::new();
+
+        let first = Event::builder()
+            .name("duplicate_push_event_uses_first_buckets")
+            .histogram(FIRST_BUCKETS)
+            .pusher(&first_pusher)
+            .build();
+        let second = Event::builder()
+            .name("duplicate_push_event_uses_first_buckets")
+            .histogram(SECOND_BUCKETS)
+            .pusher(&second_pusher)
+            .build();
+
+        assert_eq!(first.snapshot().bucket_magnitudes, FIRST_BUCKETS);
+        assert_eq!(second.snapshot().bucket_magnitudes, FIRST_BUCKETS);
     }
 }

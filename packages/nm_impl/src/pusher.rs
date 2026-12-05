@@ -4,7 +4,10 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::{EventName, LOCAL_REGISTRY, ObservationBag, ObservationBagSync, Observations};
+use crate::{
+    EventName, HashMap, HistogramBuckets, LOCAL_REGISTRY, ObservationBag, ObservationBagSync,
+    Observations,
+};
 
 /// Publishes the metrics of events that use the push model.
 ///
@@ -19,6 +22,11 @@ pub struct MetricsPusher {
     /// The events that publish through this pusher, each represented by the pair of observation
     /// bags between which a push copies data.
     push_registry: Rc<RefCell<Vec<LocalGlobalPair>>>,
+
+    /// Maps each event name registered with this pusher to its index in `push_registry`, allowing
+    /// repeated registrations on the same pusher to reuse the existing bag pair without slowing
+    /// down `push()` iteration.
+    registered_names: Rc<RefCell<HashMap<EventName, usize>>>,
 
     // The pusher publishes thread-local observation bags and must not move between threads.
     _single_threaded: PhantomData<Rc<()>>,
@@ -45,6 +53,7 @@ impl MetricsPusher {
     pub fn new() -> Self {
         Self {
             push_registry: Rc::new(RefCell::new(Vec::new())),
+            registered_names: Rc::new(RefCell::new(HashMap::default())),
             _single_threaded: PhantomData,
         }
     }
@@ -103,6 +112,7 @@ impl MetricsPusher {
     pub(crate) fn pre_register(&self) -> PusherPreRegistration {
         PusherPreRegistration {
             push_registry: Rc::clone(&self.push_registry),
+            registered_names: Rc::clone(&self.registered_names),
         }
     }
 
@@ -129,24 +139,44 @@ impl Default for MetricsPusher {
 #[derive(Debug)]
 pub(crate) struct PusherPreRegistration {
     push_registry: Rc<RefCell<Vec<LocalGlobalPair>>>,
+    registered_names: Rc<RefCell<HashMap<EventName, usize>>>,
 }
 
 impl PusherPreRegistration {
-    /// Registers a local observation bag for publishing.
+    /// Registers a push event for publishing and returns its local observation bag.
     ///
-    /// When the pusher is asked to publish data, it will publish the latest state of this
-    /// local observation bag into the global store, making it available for reports.
-    pub(crate) fn register(self, name: EventName, source: Rc<ObservationBag>) {
-        let global = Arc::new(ObservationBagSync::new(source.bucket_magnitudes()));
+    /// If `name` is already registered with this pusher, its existing local observation bag is
+    /// reused so repeated registrations on the same pusher do not allocate extra pairs or grow
+    /// the push list. Otherwise, the registry resolves the canonical histogram buckets for `name`
+    /// first so the local bag matches the global bag even when `name` was previously registered
+    /// with different buckets.
+    pub(crate) fn register(
+        self,
+        name: EventName,
+        requested_buckets: HistogramBuckets,
+    ) -> Rc<ObservationBag> {
+        if let Some(&index) = self.registered_names.borrow().get(name.as_ref()) {
+            let push_registry = self.push_registry.borrow();
+            let pair = push_registry
+                .get(index)
+                .expect("registered_names only stores valid indices into push_registry");
+            return Rc::clone(&pair.local);
+        }
 
-        // Duplicate names are rejected to expose invalid duplicate-registration patterns.
-        LOCAL_REGISTRY.with_borrow(|r| r.register(name, Arc::clone(&global)));
+        let global =
+            LOCAL_REGISTRY.with_borrow(|r| r.register_push(name.clone(), requested_buckets));
+        let local = Rc::new(ObservationBag::new(global.bucket_magnitudes()));
 
-        self.push_registry.borrow_mut().push(LocalGlobalPair {
-            local: source,
+        let mut push_registry = self.push_registry.borrow_mut();
+        let index = push_registry.len();
+        push_registry.push(LocalGlobalPair {
+            local: Rc::clone(&local),
             global,
             last_pushed_count: Cell::new(0),
         });
+        self.registered_names.borrow_mut().insert(name, index);
+
+        local
     }
 }
 
@@ -198,9 +228,6 @@ mod tests {
     /// The number of observations a test records when it needs more than one of them.
     const TWO_OBSERVATIONS: u64 = 2 * ONE_OBSERVATION as u64;
 
-    /// Expected sum of a bag that received `TWO_OBSERVATIONS` observations of `ANY_MAGNITUDE`.
-    const TWO_OBSERVATIONS_SUM: Magnitude = 2 * ANY_MAGNITUDE;
-
     assert_impl_all!(MetricsPusher: UnwindSafe, RefUnwindSafe);
 
     #[test]
@@ -211,23 +238,19 @@ mod tests {
         assert_eq!(pusher.event_count(), 0);
 
         let pre_registration = pusher.pre_register();
-        let source = Rc::new(ObservationBag::new(&[]));
-        pre_registration.register("default_test_event".into(), source);
+        _ = pre_registration.register("default_test_event".into(), HistogramBuckets::EMPTY);
 
         assert_eq!(pusher.event_count(), 1);
     }
 
     #[test]
     fn data_updated_only_on_push() {
-        let local = Rc::new(ObservationBag::new(&[]));
+        let pusher = MetricsPusher::new();
+        let pre_registration = pusher.pre_register();
+        let local = pre_registration.register("test_event".into(), HistogramBuckets::EMPTY);
 
         // Observe one occurrence right away. We do NOT expect this to be published until a push.
         local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
-
-        let pusher = MetricsPusher::new();
-        let pre_registration = pusher.pre_register();
-
-        pre_registration.register("test_event".into(), Rc::clone(&local));
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -262,12 +285,10 @@ mod tests {
         // global bag directly to simulate "external" state. A subsequent idle push
         // (no new observations on local) must not overwrite the manipulated global,
         // proving that the skip path took effect.
-        let local = Rc::new(ObservationBag::new(&[]));
-        local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
-
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        pre_registration.register("idle_skip_test".into(), Rc::clone(&local));
+        let local = pre_registration.register("idle_skip_test".into(), HistogramBuckets::EMPTY);
+        local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -287,11 +308,10 @@ mod tests {
 
     #[test]
     fn observe_after_idle_push_still_publishes() {
-        let local = Rc::new(ObservationBag::new(&[]));
-
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        pre_registration.register("observe_after_idle_test".into(), Rc::clone(&local));
+        let local =
+            pre_registration.register("observe_after_idle_test".into(), HistogramBuckets::EMPTY);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -313,11 +333,9 @@ mod tests {
     fn never_observed_event_first_push_is_skipped() {
         // A freshly registered event has a local count equal to the initial
         // `last_pushed_count`, so the very first push is a no-op for it.
-        let local = Rc::new(ObservationBag::new(&[]));
-
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        pre_registration.register("never_observed_test".into(), Rc::clone(&local));
+        _ = pre_registration.register("never_observed_test".into(), HistogramBuckets::EMPTY);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -331,25 +349,73 @@ mod tests {
     }
 
     #[test]
-    fn pre_existing_local_data_is_published_on_first_push() {
-        // The bag may already contain observations at registration time. Ensure
-        // they are published by the first push (the count advanced past the initial
-        // value, so the pair is considered dirty).
-        let local = Rc::new(ObservationBag::new(&[]));
-        local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
-        local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
+    fn duplicate_push_registration_on_same_pusher_reuses_pair() {
+        const FIRST_BUCKETS: &[Magnitude] = &[10, 50];
+        const SECOND_BUCKETS: &[Magnitude] = &[1, 2, 3];
 
         let pusher = MetricsPusher::new();
-        let pre_registration = pusher.pre_register();
-        pre_registration.register("pre_existing_test".into(), Rc::clone(&local));
+        let first_local = pusher.pre_register().register(
+            "same_pusher_duplicate_event".into(),
+            HistogramBuckets::new(FIRST_BUCKETS),
+        );
+        let second_local = pusher.pre_register().register(
+            "same_pusher_duplicate_event".into(),
+            HistogramBuckets::new(SECOND_BUCKETS),
+        );
 
-        let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
-        assert_eq!(global.snapshot().count, 0);
+        assert!(Rc::ptr_eq(&first_local, &second_local));
+        assert_eq!(pusher.event_count(), 1);
+        assert_eq!(second_local.bucket_magnitudes(), FIRST_BUCKETS);
 
+        first_local.insert(5, ONE_OBSERVATION);
+        second_local.insert(25, ONE_OBSERVATION);
         pusher.push();
 
+        let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
         let snapshot = global.snapshot();
         assert_eq!(snapshot.count, TWO_OBSERVATIONS);
-        assert_eq!(snapshot.sum, TWO_OBSERVATIONS_SUM);
+        assert_eq!(snapshot.sum, 30);
+        assert_eq!(snapshot.bucket_counts.as_ref(), [1, 1]);
+    }
+
+    #[test]
+    fn duplicate_push_registration_adopts_first_buckets_without_clobbering() {
+        const FIRST_BUCKETS: &[Magnitude] = &[10, 50];
+        const SECOND_BUCKETS: &[Magnitude] = &[1, 2, 3];
+
+        let first_pusher = MetricsPusher::new();
+        let second_pusher = MetricsPusher::new();
+
+        let first_local = first_pusher.pre_register().register(
+            "duplicate_push_event".into(),
+            HistogramBuckets::new(FIRST_BUCKETS),
+        );
+        let second_local = second_pusher.pre_register().register(
+            "duplicate_push_event".into(),
+            HistogramBuckets::new(SECOND_BUCKETS),
+        );
+
+        assert_eq!(second_local.bucket_magnitudes(), FIRST_BUCKETS);
+
+        first_local.insert(5, ONE_OBSERVATION);
+        second_local.insert(25, ONE_OBSERVATION);
+
+        first_pusher.push();
+        second_pusher.push();
+
+        let first_global = Arc::clone(&first_pusher.push_registry.borrow().first().unwrap().global);
+        let second_global =
+            Arc::clone(&second_pusher.push_registry.borrow().first().unwrap().global);
+
+        let first_snapshot = first_global.snapshot();
+        let second_snapshot = second_global.snapshot();
+
+        assert_eq!(first_snapshot.count, ONE_OBSERVATION as u64);
+        assert_eq!(first_snapshot.sum, 5);
+        assert_eq!(first_snapshot.bucket_counts.as_ref(), [1, 0]);
+
+        assert_eq!(second_snapshot.count, ONE_OBSERVATION as u64);
+        assert_eq!(second_snapshot.sum, 25);
+        assert_eq!(second_snapshot.bucket_counts.as_ref(), [0, 1]);
     }
 }
