@@ -19,14 +19,15 @@ dropping a cloned callback.
   between.
 * A post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a caller-provided task
   observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
-  stored inline with the body inside the same heterogeneous `infinity_pool` task slot, preserving
-  static dispatch. During submission, `ObservedTask` captures one `Arc` callback and the mask of
+  stored inline with the body inside one heterogeneous slot allocated from the selected worker
+  group's `plurality::MultiPool`, preserving static dispatch. See [task storage] for the allocation
+  and reuse path. During submission, `ObservedTask` captures one `Arc` callback and the mask of
   selected post-admission events. `STARTED`, `FINISHED`, and `CANCELLED` reuse that retained
   callback without acquiring the registry mutex or changing the callback reference count. This
   also keeps delivery stable if concurrent shutdown detaches the registry while an observer is
   finishing. The snapshot owns panic-contained release independently of transfer, so submission
-  preparation can unwind without exposing the callback destructor. The pool still allocates task
-  storage when the applicable layout has no reusable capacity.
+  preparation can unwind without exposing the callback destructor. The worker group's task pool
+  still allocates storage when the applicable layout has no reusable capacity.
 
 ## Admission tracking and deterministic happens-before
 
@@ -92,6 +93,12 @@ publishing `poisoned = true` so concurrent shutdown cannot detach `PoolPoisoned`
 On failed builds, `runtime_build_error()` calls `release_thread_init()` before
 `release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
 
+Panic containment applies when one panic unwinds to a Vicinal containment boundary. It does not
+convert a second panic during that unwind into a recoverable observer failure; Rust's normal
+double-panic behavior, including process termination, remains in effect.
+
+## Group registration and worker readiness
+
 Built-in and custom policies both register new groups through `WorkerGroups::add`. When a
 lifecycle hook is configured, `PoolInner::select_group` enters a `DeferredGroupAddedGuard`
 scope for the duration of `BoundPolicy::select_group`. A group added to the same registry
@@ -106,3 +113,5 @@ workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::
 wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without
 deadlock. Pools without a lifecycle hook bypass both the thread-local deferral scope and the
 worker gate.
+
+[task storage]: task-storage.md#task-storage

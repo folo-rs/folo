@@ -5,12 +5,6 @@ use std::sync::Arc;
 
 use crate::worker_policy::WorkerGroupId;
 
-/// Shared callback invoked for pool and worker lifecycle transitions.
-///
-/// The callback is only invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic),
-/// so its captures do not need to be unwind-safe.
-pub(crate) type LifecycleHook = AssertUnwindSafe<Arc<dyn Fn(LifecycleEvent<'_>) + Send + Sync>>;
-
 /// Pool and worker lifecycle transitions reported to [`PoolBuilder::on_lifecycle`](crate::PoolBuilder::on_lifecycle).
 ///
 /// Additional event variants may be added in future versions; match expressions should handle
@@ -115,6 +109,12 @@ impl<'a> WorkerEvent<'a> {
         self.group_id
     }
 }
+
+/// Shared callback invoked for pool and worker lifecycle transitions.
+///
+/// The callback is only invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic),
+/// so its captures do not need to be unwind-safe.
+pub(crate) type LifecycleHook = AssertUnwindSafe<Arc<dyn Fn(LifecycleEvent<'_>) + Send + Sync>>;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

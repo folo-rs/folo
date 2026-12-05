@@ -1,5 +1,7 @@
 //! Scheduler for spawning tasks on the worker pool.
 
+use std::any::type_name;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
 use events_once::{PooledReceiver, PooledSender};
@@ -255,7 +257,7 @@ impl Scheduler {
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
             .into_parts();
-        let wrapped = wrap_task_with_observer(
+        let task = wrap_task_with_observer(
             task,
             sender,
             spawn_time,
@@ -265,12 +267,8 @@ impl Scheduler {
             observer,
             task_hook,
         );
-        let submission = self.submit_joined_task(state, wrapped, receiver, urgent);
-        let was_admitted = match &submission {
-            Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
-            Err(failure) => failure.was_admitted(),
-        };
-        observation.finish(was_admitted);
+        let submission = self.submit_joined_task(state, task, receiver, urgent);
+        observation.finish(&submission, |(_, outcome)| *outcome);
         let (handle, _) = submission?;
         Ok(handle)
     }
@@ -313,7 +311,7 @@ impl Scheduler {
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
             .into_parts();
-        let wrapped = wrap_task_and_forget_with_observer(
+        let task = wrap_task_and_forget_with_observer(
             task,
             spawn_time,
             Arc::clone(&self.inner.runtime),
@@ -322,12 +320,8 @@ impl Scheduler {
             observer,
             task_hook,
         );
-        let submission = self.submit_fire_and_forget_task(state, wrapped, urgent);
-        let was_admitted = match &submission {
-            Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
-            Err(failure) => failure.was_admitted(),
-        };
-        observation.finish(was_admitted);
+        let submission = self.submit_fire_and_forget_task(state, task, urgent);
+        observation.finish(&submission, |outcome| *outcome);
         _ = submission?;
         Ok(())
     }
@@ -390,11 +384,7 @@ impl Scheduler {
             self.submit_joined_task(state, wrapped, receiver, urgent)
         };
 
-        let was_admitted = match &submission {
-            Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
-            Err(failure) => failure.was_admitted(),
-        };
-        observation.finish(was_admitted);
+        observation.finish(&submission, |(_, outcome)| *outcome);
 
         let (handle, _) = submission?;
         Ok(handle)
@@ -460,11 +450,7 @@ impl Scheduler {
             self.submit_fire_and_forget_task(state, wrapped, urgent)
         };
 
-        let was_admitted = match &submission {
-            Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
-            Err(failure) => failure.was_admitted(),
-        };
-        observation.finish(was_admitted);
+        observation.finish(&submission, |outcome| *outcome);
 
         let _ = submission?;
         Ok(())
@@ -498,9 +484,9 @@ impl Scheduler {
                     self.inner.enqueue_result::<false>(state, task, urgent)?
                 };
 
-                let (_, receiver) = submission.take().expect(
-                    "successful admission is the sole branch that consumes the result receiver",
-                );
+                let (_, receiver) = submission
+                    .take()
+                    .expect("normal admission outcomes transfer the still-owned result receiver");
                 Ok((JoinHandle::new(receiver), outcome))
             })
     }
@@ -523,79 +509,6 @@ impl Scheduler {
                 self.inner.enqueue_result::<false>(state, task, urgent)
             }
         })
-    }
-}
-
-/// Retains task and observer ownership until routing and setup can transfer both together.
-struct PreparedObservedSubmission<F, O: TaskObserver> {
-    // Retained until the task can move into pooled storage or cancellation recovery.
-    task: Option<F>,
-    // Retained until the task wrapper can own it inline or reports `NotAdmitted`.
-    observer: Option<O>,
-    // Runs panic-contained observer cleanup for every rejection path.
-    runtime: Arc<PoolRuntime>,
-}
-
-impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
-    fn new(task: F, observer: O, runtime: &Arc<PoolRuntime>) -> Self {
-        Self {
-            task: Some(task),
-            observer: Some(observer),
-            runtime: Arc::clone(runtime),
-        }
-    }
-
-    fn into_parts(mut self) -> (F, O) {
-        let task = self
-            .task
-            .take()
-            .expect("one-shot submission transfers its task only once");
-        let observer = self
-            .observer
-            .take()
-            .expect("one-shot submission transfers its observer only once");
-        (task, observer)
-    }
-
-    fn reject_joined<R>(mut self, sender: PooledSender<TaskResult<R>>)
-    where
-        R: Send + 'static,
-        F: FnOnce() -> R + Send + 'static,
-    {
-        self.finish_not_admitted();
-        cancel_joined_task(
-            self.task
-                .take()
-                .expect("joined rejection consumes its task once"),
-            sender,
-        );
-    }
-
-    fn reject_fire_and_forget(mut self)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        self.finish_not_admitted();
-        drop(
-            self.task
-                .take()
-                .expect("fire-and-forget rejection consumes its task once"),
-        );
-    }
-
-    fn finish_not_admitted(&mut self) {
-        if let Some(observer) = self.observer.take() {
-            self.runtime.run_observation_finished(
-                InlineTaskObserver::new(observer),
-                TaskObserverEnd::NotAdmitted,
-            );
-        }
-    }
-}
-
-impl<F, O: TaskObserver> Drop for PreparedObservedSubmission<F, O> {
-    fn drop(&mut self) {
-        self.finish_not_admitted();
     }
 }
 
@@ -679,8 +592,7 @@ impl<'a> TaskBuilder<'a> {
 /// A one-shot observed task builder that completes abandoned observers as not admitted.
 ///
 /// Dropping this builder without calling a spawn method is treated as a submission that was
-/// never admitted.
-#[derive(Debug)]
+/// never admitted. Debug formatting reports whether an observer is present without formatting it.
 pub struct ObservedTaskBuilder<'a, O: TaskObserver> {
     scheduler: &'a Scheduler,
     observer: Option<O>,
@@ -753,6 +665,15 @@ impl<O: TaskObserver> ObservedTaskBuilder<'_, O> {
     }
 }
 
+impl<O: TaskObserver> Debug for ObservedTaskBuilder<'_, O> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct(type_name::<Self>())
+            .field("scheduler", &self.scheduler)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
 impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
     fn drop(&mut self) {
         if let Some(observer) = self.observer.take() {
@@ -761,6 +682,79 @@ impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
                 TaskObserverEnd::NotAdmitted,
             );
         }
+    }
+}
+
+/// Retains task and observer ownership until routing and setup can transfer both together.
+struct PreparedObservedSubmission<F, O: TaskObserver> {
+    // Retained until the task can move into pooled storage or cancellation recovery.
+    task: Option<F>,
+    // Retained until the task wrapper can own it inline or reports `NotAdmitted`.
+    observer: Option<O>,
+    // Runs panic-contained observer cleanup for every rejection path.
+    runtime: Arc<PoolRuntime>,
+}
+
+impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
+    fn new(task: F, observer: O, runtime: &Arc<PoolRuntime>) -> Self {
+        Self {
+            task: Some(task),
+            observer: Some(observer),
+            runtime: Arc::clone(runtime),
+        }
+    }
+
+    fn into_parts(mut self) -> (F, O) {
+        let task = self
+            .task
+            .take()
+            .expect("one-shot submission transfers its task only once");
+        let observer = self
+            .observer
+            .take()
+            .expect("one-shot submission transfers its observer only once");
+        (task, observer)
+    }
+
+    fn reject_joined<R>(mut self, sender: PooledSender<TaskResult<R>>)
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        self.finish_not_admitted();
+        cancel_joined_task(
+            self.task
+                .take()
+                .expect("joined rejection consumes its task once"),
+            sender,
+        );
+    }
+
+    fn reject_fire_and_forget(mut self)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.finish_not_admitted();
+        drop(
+            self.task
+                .take()
+                .expect("fire-and-forget rejection consumes its task once"),
+        );
+    }
+
+    fn finish_not_admitted(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            self.runtime.run_observation_finished(
+                InlineTaskObserver::new(observer),
+                TaskObserverEnd::NotAdmitted,
+            );
+        }
+    }
+}
+
+impl<F, O: TaskObserver> Drop for PreparedObservedSubmission<F, O> {
+    fn drop(&mut self) {
+        self.finish_not_admitted();
     }
 }
 
@@ -830,8 +824,17 @@ impl<'a> PreparedTaskHooks<'a> {
         self.task_hook.take()
     }
 
-    /// Delivers `TaskEvent::Admitted` when the submission actually reached the queue.
-    fn finish(self, was_admitted: bool) {
+    /// Delivers `TaskEvent::Admitted` according to the submission's admission disposition.
+    fn finish<T>(
+        self,
+        result: &Result<T, SubmissionFailure>,
+        outcome: impl FnOnce(&T) -> AdmissionOutcome,
+    ) {
+        let was_admitted = match result {
+            Ok(value) => outcome(value) == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+
         if was_admitted && let Some(hook) = self.admitted_hook {
             hook.notify_admitted(self.group, self.priority, self.kind);
         }
@@ -842,7 +845,9 @@ impl<'a> PreparedTaskHooks<'a> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::type_name;
+    use std::cell::Cell;
     use std::fmt::{Debug, Formatter, Result as FmtResult};
+    use std::marker::PhantomPinned;
     use std::panic;
     use std::panic::{RefUnwindSafe, UnwindSafe, panic_any};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -860,15 +865,44 @@ mod tests {
     use tracing::subscriber::with_default;
     use tracing::{Event, Metadata, Subscriber};
 
+    use crate::hooks::{TaskObserver, TaskObserverEnd, WorkerEvent};
     use crate::metrics::CLOCK;
     use crate::pool_inner::{OnDrop, POOL_LOG_TARGET, PanickingPayload, TestPolicy};
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
-    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler, TaskBuilder, extract_panic_message};
+    use crate::{
+        ObservedTaskBuilder, PanicFailures, Pool, PoolRuntime, Scheduler, TaskBuilder,
+        extract_panic_message,
+    };
 
-    assert_impl_all!(Scheduler: UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskBuilder<'static>: UnwindSafe, RefUnwindSafe);
+    /// Carries representative observer state so builder auto traits reflect observer state.
+    struct TraitObserver<T> {
+        _state: T,
+    }
+
+    impl<T: Send + 'static> TaskObserver for TraitObserver<T> {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
+
+        fn finished(self, _outcome: TaskObserverEnd) {}
+    }
+
+    assert_impl_all!(Scheduler: Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskBuilder<'static>: Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(
+        ObservedTaskBuilder<'static, TraitObserver<()>>:
+            Debug, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe
+    );
+    assert_impl_all!(
+        ObservedTaskBuilder<'static, TraitObserver<Cell<()>>>:
+            Send, Unpin, UnwindSafe
+    );
+    assert_impl_all!(
+        ObservedTaskBuilder<'static, TraitObserver<PhantomPinned>>:
+            Send, Sync, UnwindSafe, RefUnwindSafe
+    );
 
     /// Drops a captured pool when it receives the infrastructure-failure diagnostic.
     struct PoolDroppingSubscriber {
@@ -1317,6 +1351,31 @@ mod tests {
 
         assert_eq!(block_on(handle1).unwrap(), 1);
         assert_eq!(block_on(handle2).unwrap(), 2);
+    }
+
+    #[test]
+    fn observed_builder_debug_does_not_format_observer() {
+        struct DebugObserver;
+
+        impl Debug for DebugObserver {
+            fn fmt(&self, _: &mut Formatter<'_>) -> FmtResult {
+                panic!("observer state must not be formatted");
+            }
+        }
+
+        impl TaskObserver for DebugObserver {
+            type Guard<'a> = ();
+
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+
+            fn finished(self, _: TaskObserverEnd) {}
+        }
+
+        let pool = fake_pool();
+        let scheduler = pool.scheduler();
+        let builder = scheduler.task().observe(DebugObserver);
+
+        _ = format!("{builder:?}");
     }
 
     #[test]

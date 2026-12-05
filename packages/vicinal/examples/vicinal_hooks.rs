@@ -3,18 +3,19 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ohno::AppError;
 use vicinal::hooks::{
     LifecycleEvent, TaskEvent, TaskEvents, TaskObserver, TaskObserverEnd, TaskOutcome, WorkerEvent,
 };
+use vicinal::worker_policy::WorkerGroupId;
 use vicinal::{Pool, TaskError};
 
 /// Per-task observer that records caller-construction-to-start wait and execution duration.
 struct TimingObserver {
     created_at: Instant,
-    started_at: Option<Instant>,
+    started: Option<(WorkerGroupId, Duration, Instant)>,
 }
 
 impl TaskObserver for TimingObserver {
@@ -23,18 +24,16 @@ impl TaskObserver for TimingObserver {
     fn started(&mut self, worker: WorkerEvent<'_>) {
         let now = Instant::now();
         let wait = now.saturating_duration_since(self.created_at);
-        println!(
-            "  [observer] started on group {} after {wait:?} since observer creation",
-            worker.group_id()
-        );
-        // Record after printing so the example's stdout formatting is excluded from execution time.
-        self.started_at = Some(Instant::now());
+        self.started = Some((worker.group_id(), wait, now));
     }
 
     fn finished(self, outcome: TaskObserverEnd) {
-        if let Some(start) = self.started_at {
+        if let Some((group_id, wait, start)) = self.started {
             let exec = start.elapsed();
-            println!("  [observer] finished with outcome {outcome:?} (approx exec {exec:?})");
+            println!(
+                "  [observer] group {group_id}, wait since observer creation {wait:?}, \
+                 outcome {outcome:?}, approx exec {exec:?}"
+            );
         } else {
             println!("  [observer] finished without starting: {outcome:?}");
         }
@@ -77,8 +76,8 @@ async fn main() -> Result<(), AppError> {
                     ..
                 } = event
                 {
-                    // Relaxed ordering suffices: `await`ing the task handles and `drop(pool)`
-                    // both establish happens-before before the main thread reads the final count.
+                    // The counter publishes no other data, and each awaited result follows
+                    // its Finished callback, so relaxed atomic increments suffice.
                     completed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -91,14 +90,14 @@ async fn main() -> Result<(), AppError> {
         .task()
         .observe(TimingObserver {
             created_at: Instant::now(),
-            started_at: None,
+            started: None,
         })
         .spawn(|| 21 * 2);
     let h2 = scheduler
         .task()
         .observe(TimingObserver {
             created_at: Instant::now(),
-            started_at: None,
+            started: None,
         })
         .spawn_urgent(|| 100 + 23);
 
@@ -115,8 +114,8 @@ async fn main() -> Result<(), AppError> {
 
     println!(
         "total returned tasks counted by on_task: {}",
-        // Relaxed ordering suffices because `drop(pool)` waited for every pool-tracked worker
-        // that could write to it to leave `Worker::run`.
+        // Both results were awaited, so their Finished callbacks have already incremented
+        // the counter. The load does not synchronize any other data.
         completed.load(Ordering::Relaxed)
     );
     Ok(())

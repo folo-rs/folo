@@ -9,8 +9,10 @@ a setter replace the previously configured callback (last setter wins).
 ## Design tenets
 
 * **Strictly observational.** Hook callbacks never alter admission, routing, execution, or
-  task outcomes. Any panic raised by a hook callback, observer method, or observer destructor
-  is caught, logged via `tracing`, and discarded without poisoning the pool.
+  task outcomes. A panic from a hook callback, observer method, or observer destructor that
+  reaches Vicinal's containment boundary is logged via `tracing` and discarded without poisoning
+  the pool. A second panic during unwinding uses Rust's normal double-panic behavior and can
+  terminate the process; Vicinal does not suppress it.
 * **No extra per-task wrapping when unused.** Pools without execution-side task hooks or
   per-task observers use the standard task path without extra per-task allocation or wrapping.
 * **Vicinal holds no internal locks during user callbacks.** Vicinal releases its queue,
@@ -48,12 +50,13 @@ a setter replace the previously configured callback (last setter wins).
 setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.
 Callbacks running on a worker must not synchronously shut down their own pool.
 
-## Flat per-task events (`on_task`)
+## Pool-wide task events (`on_task`)
 
-`PoolBuilder::on_task(events, callback)` registers a callback filtered by a `TaskEvents`
-bitmask (`ADMITTED`, `STARTED`, `FINISHED`, `CANCELLED`, `TERMINAL`, `ALL`, `NONE`). Events
-excluded from the mask are never emitted. Passing `TaskEvents::NONE` clears any previously
-configured task hook.
+`PoolBuilder::on_task(events, callback)` registers a pool-wide callback filtered by a
+`TaskEvents` bitmask (`ADMITTED`, `STARTED`, `FINISHED`, `CANCELLED`, `TERMINAL`, `ALL`, `NONE`).
+Events excluded from the mask are never emitted. Passing `TaskEvents::NONE` clears any
+previously configured task hook. Vicinal constructs the `Started` and `Finished` events, keeping
+their task and worker metadata associated with the same pool and group.
 
 * `TaskEvent::Admitted { task }` — emitted on the submitting thread after queue admission.
   Ordering relative to `Started` on the worker thread is not serialized.
@@ -71,10 +74,10 @@ configured task hook.
 The one-shot builder returned by `Scheduler::task()` accepts a caller-created `TaskObserver`
 with `TaskBuilder::observe(observer)`. The caller can give the observer and task body references
 to the same metadata, so task correlation does not depend on ambient context or an internal map.
-The concrete observer type remains local to that submission; `Scheduler`, `Pool`, and
-`JoinHandle` remain nongeneric. Ordinary `Scheduler::spawn*` calls continue to work without an
-observer. Applications that need observation on every submission can wrap `Scheduler` and add
-the observer in that wrapper.
+The observer type is local to that submission. `Pool`, `Scheduler`, and `JoinHandle<R>` do not
+take an observer type parameter; `R` is still the task result type. Use `Scheduler::spawn*` for
+submissions without a per-task observer. Applications that need observation on every submission
+can wrap `Scheduler` and add the observer in that wrapper.
 
 * `TaskObserver::started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>` runs on the
   worker thread immediately before the task closure executes. The returned worker-local
@@ -86,7 +89,11 @@ the observer in that wrapper.
   tasks rejected during shutdown, poisoning, routing, or setup. Dropping the observed task
   builder before spawning also counts as `NotAdmitted`.
 
-When both `on_task` and a task-specific observer are active, execution is bracketed in LIFO
-order: `on_task(Started)` runs before `observer.started()`, and after the worker-local guard drops,
-`observer.finished()` runs before `on_task(Finished)` (and before `on_task(Cancelled)` on
-cancellation).
+When both `on_task` and a task-specific observer are active during execution, `on_task(Started)`
+runs before `observer.started()`. After execution, the worker-local guard drops, then
+`observer.finished()` runs before `on_task(Finished)`. This orders the observer as the inner
+observation scope within the pool callback scope.
+
+Cancellation before execution has no observation scope to unwind. For an admitted task,
+`observer.finished(Cancelled)` runs before `on_task(Cancelled)`; a task rejected before admission
+reports `NotAdmitted` to the observer and does not emit `on_task(Cancelled)`.

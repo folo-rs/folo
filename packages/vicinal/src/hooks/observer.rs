@@ -46,10 +46,13 @@ impl From<TaskOutcome> for TaskObserverEnd {
 /// (borrowing from `&self`) or `tracing::span::EnteredSpan`.
 ///
 /// Every observer passed to the task builder receives [`finished`](Self::finished) exactly once,
-/// whether the task runs, is cancelled, or is rejected before admission. Any panic raised by
+/// whether the task runs, is cancelled, or is rejected before admission. Panics raised by
 /// [`started`](Self::started), dropping [`Guard`](Self::Guard), [`finished`](Self::finished), or
-/// dropping the observer is caught, logged via [`tracing`], and discarded without poisoning the
-/// pool. Dropping the observed task builder without spawning also reports
+/// dropping the observer are caught, logged via [`tracing`], and discarded when they reach
+/// Vicinal's panic boundary without poisoning the pool. A second panic during unwinding—for
+/// example, a panicking observer destructor while [`finished`](Self::finished) is unwinding—uses
+/// Rust's normal double-panic behavior and can terminate the process. Vicinal does not suppress
+/// that panic. Dropping the observed task builder without spawning also reports
 /// [`TaskObserverEnd::NotAdmitted`].
 pub trait TaskObserver: Send + 'static {
     /// Worker-local guard held on the worker thread while the task closure executes.
@@ -75,8 +78,14 @@ pub trait TaskObserver: Send + 'static {
     fn finished(self, outcome: TaskObserverEnd);
 }
 
-/// Supplies the no-observer branch for tasks wrapped only by flat task hooks.
-pub(crate) struct NoTaskObserver;
+/// Internal concrete bridge for observed and pool-task-hook-only task wrappers.
+pub(crate) trait TaskExecutionObserver: Send + 'static {
+    /// Brackets `body` with any worker-local observer guard.
+    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut());
+
+    /// Reports a terminal outcome once.
+    fn finished(self, pool_name: &str, outcome: TaskObserverEnd);
+}
 
 /// Stores a caller-provided observer inline in a task's pooled storage.
 pub(crate) struct InlineTaskObserver<O> {
@@ -88,23 +97,6 @@ impl<O> InlineTaskObserver<O> {
     pub(crate) fn new(observer: O) -> Self {
         Self { observer }
     }
-}
-
-/// Internal concrete bridge for observed and flat-hook-only task wrappers.
-pub(crate) trait TaskExecutionObserver: Send + 'static {
-    /// Brackets `body` with any worker-local observer guard.
-    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut());
-
-    /// Reports a terminal outcome once.
-    fn finished(self, pool_name: &str, outcome: TaskObserverEnd);
-}
-
-impl TaskExecutionObserver for NoTaskObserver {
-    fn run_started(&mut self, _pool_name: &str, _worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
-        body();
-    }
-
-    fn finished(self, _pool_name: &str, _outcome: TaskObserverEnd) {}
 }
 
 impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
@@ -133,6 +125,17 @@ impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
     }
 }
 
+/// Supplies the no-observer branch for tasks wrapped only by pool task hooks.
+pub(crate) struct NoTaskObserver;
+
+impl TaskExecutionObserver for NoTaskObserver {
+    fn run_started(&mut self, _pool_name: &str, _worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
+        body();
+    }
+
+    fn finished(self, _pool_name: &str, _outcome: TaskObserverEnd) {}
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -143,6 +146,9 @@ mod tests {
     use testing::assert_panics_with;
 
     use super::*;
+    use crate::PoolRuntime;
+    use crate::hooks::PoolHooksConfig;
+    use crate::worker_policy::WorkerGroups;
 
     assert_impl_all!(TaskObserverEnd: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 
@@ -176,11 +182,11 @@ mod tests {
         });
         let worker = WorkerEvent::new(
             "test",
-            crate::worker_policy::WorkerGroups::new(crate::PoolRuntime::new(
+            WorkerGroups::new(PoolRuntime::new(
                 0,
                 "test".to_owned(),
                 None,
-                crate::hooks::PoolHooksConfig::default(),
+                PoolHooksConfig::default(),
             ))
             .add("test")
             .id(),

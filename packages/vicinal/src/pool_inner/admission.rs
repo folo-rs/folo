@@ -48,7 +48,7 @@ impl SubmissionFailure {
     }
 
     /// Records whether the task had already been admitted before this failure was raised.
-    fn with_admitted(mut self, admitted: bool) -> Self {
+    fn admitted(mut self, admitted: bool) -> Self {
         self.admitted = admitted;
         self
     }
@@ -243,7 +243,7 @@ impl PoolInner {
             let failures = self.runtime.fail_for_submission(payload);
             let cleanup = task.take().and_then(discard_task_after_failure);
             let was_admitted = outcome == AdmissionOutcome::Admitted;
-            return Err(SubmissionFailure::new(failures, cleanup).with_admitted(was_admitted));
+            return Err(SubmissionFailure::new(failures, cleanup).admitted(was_admitted));
         }
         Ok(outcome)
     }

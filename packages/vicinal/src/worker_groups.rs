@@ -273,7 +273,6 @@ impl WorkerGroups {
     ///
     /// Panics if the pool is poisoned. Clean shutdown alone does not prevent group creation.
     #[must_use]
-    #[inline]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
         let needs_notification = self.inner.runtime.has_lifecycle_hook();
         let state = Arc::new(WorkerGroupState::new(description, needs_notification));

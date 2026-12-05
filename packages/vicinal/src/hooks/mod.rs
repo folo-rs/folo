@@ -1,9 +1,10 @@
 //! Lifecycle hooks for observing pool, worker, and task transitions.
 //!
 //! Configure hooks on [`PoolBuilder`](crate::PoolBuilder) before building a pool.
-//! Hooks are purely observational: any panic raised by a hook callback is caught,
-//! logged via [`tracing`], and discarded without poisoning the pool or altering
-//! task outcomes.
+//! Hooks are purely observational: a hook panic that reaches Vicinal's containment
+//! boundary is logged via [`tracing`] and discarded without poisoning the pool or
+//! altering task outcomes. A second panic during unwinding follows Rust's normal
+//! double-panic behavior; Vicinal does not suppress it.
 
 mod lifecycle;
 mod observer;

@@ -122,6 +122,7 @@ pub(crate) struct PoolHooksConfig {
 /// this handle, dropping the last callback reference on rejection or early error return cannot
 /// escape containment and poison the pool.
 pub(crate) struct RetainedTaskHook<'a> {
+    // Notification takes the callback; Drop releases it if delivery never happens.
     hook: Option<TaskHook>,
     pool_name: &'a str,
 }
@@ -157,6 +158,7 @@ impl Drop for RetainedTaskHook<'_> {
 /// `LifecycleEvent::PoolPoisoned` before publishing poison and running cleanup that may race
 /// with or reentrantly trigger pool shutdown and hook detachment.
 pub(crate) struct RetainedLifecycleHook<'a> {
+    // Notification takes the callback; Drop releases it if delivery never happens.
     hook: Option<LifecycleHook>,
     pool_name: &'a str,
 }
@@ -164,10 +166,16 @@ pub(crate) struct RetainedLifecycleHook<'a> {
 impl RetainedLifecycleHook<'_> {
     /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle and drops it behind
     /// containment.
-    pub(crate) fn notify_pool_poisoned(mut self) {
+    pub(crate) fn notify_pool_poisoned(self) {
+        let pool_name = self.pool_name;
+        self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
+    }
+
+    /// Builds and delivers an event outside the registry lock and contains callback failures.
+    fn notify<'a>(mut self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
         if let Some(hook) = self.hook.take() {
             contain_hook_panic(self.pool_name, "on_lifecycle", || {
-                (hook.0)(LifecycleEvent::PoolPoisoned(PoolEvent::new(self.pool_name)));
+                (hook.0)(build_event());
             });
             contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
         }
@@ -286,6 +294,8 @@ impl PoolHooks {
         &self,
         pool_name: &'a str,
     ) -> Option<RetainedLifecycleHook<'a>> {
+        // The hook is installed before the runtime is visible, and release synchronizes
+        // through the mutex, so the fast-path presence check needs only relaxed ordering.
         if !self.has_lifecycle.load(Ordering::Relaxed) {
             return None;
         }
@@ -367,28 +377,8 @@ impl PoolHooks {
         pool_name: &'a str,
         build_event: impl FnOnce() -> LifecycleEvent<'a>,
     ) {
-        // Fast path: skip locking when no lifecycle hook is configured or after shutdown release.
-        // Relaxed is safe because the hook is installed before any worker or caller can observe
-        // the runtime, and `release` synchronizes through the mutex.
-        if !self.has_lifecycle.load(Ordering::Relaxed) {
-            return;
-        }
-        let hook = {
-            let guard = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard
-                .as_ref()
-                .map(|hook| AssertUnwindSafe(Arc::clone(&hook.0)))
-        };
-        if let Some(hook) = hook {
-            contain_hook_panic(pool_name, "on_lifecycle", || {
-                (hook.0)(build_event());
-            });
-            contain_hook_panic(pool_name, "drop lifecycle hook", || {
-                drop(hook);
-            });
+        if let Some(hook) = self.retain_lifecycle_hook(pool_name) {
+            hook.notify(build_event);
         }
     }
 }
@@ -458,6 +448,8 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::PoolRuntime;
+    use crate::worker_policy::WorkerGroups;
 
     /// Exercises concurrent hook dispatch and `release()` across threads under `--lib` Miri runs.
     #[test]
@@ -492,9 +484,8 @@ mod tests {
                 .notify_pool_poisoned();
             assert_eq!(lifecycle_calls.load(Ordering::Relaxed), 1);
 
-            let runtime =
-                crate::PoolRuntime::new(0, "test".to_owned(), None, PoolHooksConfig::default());
-            let groups = crate::worker_policy::WorkerGroups::new(runtime);
+            let runtime = PoolRuntime::new(0, "test".to_owned(), None, PoolHooksConfig::default());
+            let groups = WorkerGroups::new(runtime);
             let group_id = groups.add("test").id();
 
             hooks

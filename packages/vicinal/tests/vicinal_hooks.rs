@@ -216,18 +216,19 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
 fn lifecycle_hook_emits_pool_poisoned_and_skips_worker_events_when_thread_init_panics() {
     testing::with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let events_for_hook = Arc::clone(&events);
-
         let processors = SystemHardware::current().processors();
         let build_result = Pool::builder()
             .name("init-panic")
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
             .thread_init(|| panic!("boom in thread_init"))
-            .on_lifecycle(move |event| record_lifecycle(&events_for_hook, event))
+            .on_lifecycle({
+                let events = Arc::clone(&events);
+                move |event| record_lifecycle(&events, event)
+            })
             .build();
 
-        let _ = build_result.unwrap_err();
+        _ = build_result.unwrap_err();
 
         let recorded = events.lock().unwrap();
         // GroupAdded happened during binding, then thread_init panicked before WorkerReady.
@@ -252,16 +253,17 @@ fn lifecycle_hook_emits_pool_poisoned_and_skips_worker_events_when_thread_init_p
 fn lifecycle_hook_panic_is_contained_and_does_not_poison_pool() {
     testing::with_watchdog(|| {
         let calls = Arc::new(AtomicUsize::new(0));
-        let calls_for_hook = Arc::clone(&calls);
-
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .name("hook-panic")
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_lifecycle(move |_event| {
-                calls_for_hook.fetch_add(1, Ordering::Relaxed);
-                panic!("hook blew up");
+            .on_lifecycle({
+                let calls = Arc::clone(&calls);
+                move |_event| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    panic!("hook blew up");
+                }
             })
             .build()
             .unwrap();
@@ -398,15 +400,14 @@ fn record_task(log: &Arc<Mutex<Vec<RecordedTask>>>, event: TaskEvent<'_>) {
 fn task_hook_observes_joined_and_fire_and_forget_outcomes() {
     testing::with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let events_for_hook = Arc::clone(&events);
-
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .name("task-outcomes")
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::ALL, move |event| {
-                record_task(&events_for_hook, event);
+            .on_task(TaskEvents::ALL, {
+                let events = Arc::clone(&events);
+                move |event| record_task(&events, event)
             })
             .build()
             .unwrap();
@@ -478,12 +479,11 @@ fn task_hook_observes_joined_and_fire_and_forget_outcomes() {
 fn task_hook_emits_cancelled_for_admitted_tasks_drained_at_shutdown() {
     testing::with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let events_for_hook = Arc::clone(&events);
-
         let pool = Pool::builder()
             .worker_policy(NoWorkerPolicy)
-            .on_task(TaskEvents::ALL, move |event| {
-                record_task(&events_for_hook, event);
+            .on_task(TaskEvents::ALL, {
+                let events = Arc::clone(&events);
+                move |event| record_task(&events, event)
             })
             .build()
             .unwrap();
@@ -614,25 +614,22 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
         }
 
         let trace = Arc::new(Mutex::new(Vec::new()));
-        let trace_for_task = Arc::clone(&trace);
-        let trace_for_observer = Arc::clone(&trace);
-
         let processors = SystemHardware::current().processors();
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(
-                TaskEvents::STARTED | TaskEvents::FINISHED,
+            .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, {
+                let trace = Arc::clone(&trace);
                 move |event| match event {
                     TaskEvent::Started { .. } => {
-                        trace_for_task.lock().unwrap().push("on_task_started");
+                        trace.lock().unwrap().push("on_task_started");
                     }
                     TaskEvent::Finished { .. } => {
-                        trace_for_task.lock().unwrap().push("on_task_finished");
+                        trace.lock().unwrap().push("on_task_finished");
                     }
                     _ => {}
-                },
-            )
+                }
+            })
             .build()
             .unwrap();
 
@@ -647,19 +644,21 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
 
         // Sampled task: context propagates to worker and bracketing is LIFO.
         ACTIVE_CORRELATION.set(77);
-        let trace_for_body = Arc::clone(&trace);
         let correlation = Arc::new(77);
         let observed_sampled = block_on(
             scheduler
                 .task()
                 .observe(ContextObserver {
                     correlation: Arc::clone(&correlation),
-                    trace: Arc::clone(&trace_for_observer),
+                    trace: Arc::clone(&trace),
                 })
-                .spawn(move || {
-                    trace_for_body.lock().unwrap().push("body");
-                    assert_eq!(*correlation, ACTIVE_CORRELATION.get());
-                    *correlation
+                .spawn({
+                    let trace = Arc::clone(&trace);
+                    move || {
+                        trace.lock().unwrap().push("body");
+                        assert_eq!(*correlation, ACTIVE_CORRELATION.get());
+                        *correlation
+                    }
                 }),
         )
         .unwrap();
@@ -921,14 +920,14 @@ fn shutdown_between_routing_and_admission_reports_only_not_admitted() {
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
-        let observer_outcomes = Arc::clone(&outcomes);
-        let submitter = thread::spawn(move || {
-            scheduler
-                .task()
-                .observe(OutcomeObserver {
-                    outcomes: observer_outcomes,
-                })
-                .spawn(|| String::from("recoverable body"))
+        let submitter = thread::spawn({
+            let outcomes = Arc::clone(&outcomes);
+            move || {
+                scheduler
+                    .task()
+                    .observe(OutcomeObserver { outcomes })
+                    .spawn(|| String::from("recoverable body"))
+            }
         });
 
         routing_entered_rx.recv().unwrap();
@@ -1242,7 +1241,7 @@ fn failed_binding_releases_hooks_after_panicking_thread_init_drop() {
         })
         .build();
 
-    let _ = build_result.unwrap_err();
+    _ = build_result.unwrap_err();
     assert!(hook_dropped.load(Ordering::Acquire));
 }
 
@@ -1842,9 +1841,11 @@ fn custom_lazy_policy_reentrant_submission_from_group_added_does_not_deadlock() 
                     if let LifecycleEvent::GroupAdded(_) = event
                         && let Some(scheduler) = scheduler_slot.lock().unwrap().as_ref().cloned()
                     {
-                        let tx = reentrant_tx.clone();
-                        scheduler.spawn_and_forget(move || {
-                            tx.send(()).unwrap();
+                        scheduler.spawn_and_forget({
+                            let reentrant_tx = reentrant_tx.clone();
+                            move || {
+                                reentrant_tx.send(()).unwrap();
+                            }
                         });
                     }
                 }

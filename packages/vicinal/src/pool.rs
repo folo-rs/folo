@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
-use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents};
+use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
 use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
@@ -306,11 +306,11 @@ impl PoolBuilder {
     /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
     /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
     ///
-    /// Hooks are purely observational: any panic raised by the callback is caught, logged via
-    /// [`tracing`], and discarded without poisoning the pool. Shutdown detaches the registration
-    /// after [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
-    /// [`Scheduler`] clones do not keep it alive; captures retained by an in-flight or reserved
-    /// delivery are destroyed when that delivery finishes.
+    /// Hooks are purely observational: a callback panic that reaches Vicinal's containment
+    /// boundary is logged via [`tracing`] and discarded without poisoning the pool. Shutdown
+    /// detaches the registration after [`LifecycleEvent::PoolStopped`] is delivered, or when
+    /// [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it alive; captures retained
+    /// by an in-flight or reserved delivery are destroyed when that delivery finishes.
     ///
     /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work submitted to its new
     /// group. A callback running on a worker must not synchronously shut down its own pool.
@@ -330,11 +330,12 @@ impl PoolBuilder {
     /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
     /// task event callbacks and clears any previously configured task hook.
     ///
-    /// Hooks are purely observational: any panic raised by the callback is caught, logged via
-    /// [`tracing`], and discarded without poisoning the pool or altering task outcomes. Shutdown
-    /// detaches the registration after [`LifecycleEvent::PoolStopped`] is delivered, or when
-    /// [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it alive; captures
-    /// retained by an in-flight or reserved delivery are destroyed when that delivery finishes.
+    /// Hooks are purely observational: a callback panic that reaches Vicinal's containment
+    /// boundary is logged via [`tracing`] and discarded without poisoning the pool or altering
+    /// task outcomes. Shutdown detaches the registration after [`LifecycleEvent::PoolStopped`]
+    /// is delivered, or when [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it
+    /// alive; captures retained by an in-flight or reserved delivery are destroyed when that
+    /// delivery finishes.
     ///
     /// By default, no task hook is configured. Repeated calls replace the callback and mask.
     #[must_use]
@@ -343,8 +344,13 @@ impl PoolBuilder {
         events: TaskEvents,
         callback: impl Fn(TaskEvent<'_>) + Send + Sync + 'static,
     ) -> Self {
-        self.hooks.task =
-            crate::hooks::TaskHookConfig::new(events, AssertUnwindSafe(Arc::new(callback)));
+        self.hooks.task = if events.is_empty() {
+            // An empty mask clears the registration without creating shared ownership.
+            drop(callback);
+            None
+        } else {
+            TaskHookConfig::new(events, AssertUnwindSafe(Arc::new(callback)))
+        };
         self
     }
 

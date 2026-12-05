@@ -495,7 +495,8 @@ where
 /// Wraps a joined task with a caller-provided observer stored inline in pooled task storage.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal wrapper constructor passing task body, channel, and retained state"
+    reason = "separate arguments make ownership transfer into the joined wrapper explicit, and a \
+              carrier for this one call would add indirection without simplifying construction"
 )]
 pub(crate) fn wrap_task_with_observer<R, F, O>(
     task: F,

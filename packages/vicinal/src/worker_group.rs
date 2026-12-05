@@ -7,6 +7,7 @@ use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::io;
 #[cfg(test)]
 use std::num::NonZero;
+use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -259,7 +260,7 @@ impl WorkerGroup {
             // interrupts the wait (for example when `GroupAdded` itself drops the pool), exit
             // without emitting `WorkerReady` so pool destruction cannot deadlock waiting for
             // this worker.
-            if !self.state.wait_for_group_added(&self.runtime) {
+            if self.state.wait_for_group_added(&self.runtime).is_break() {
                 self.trace_worker_exiting(worker_index);
                 return Ok(());
             }
@@ -776,11 +777,11 @@ impl WorkerGroupState {
 
     /// Waits until `GroupAdded` completes, is aborted, or shutdown interrupts startup.
     ///
-    /// Returns `true` when `GroupAdded` has completed and `false` when shutdown or selection
+    /// Continues startup when `GroupAdded` has completed and stops it when shutdown or selection
     /// unwind aborted startup before notification finished.
-    pub(crate) fn wait_for_group_added(&self, runtime: &PoolRuntime) -> bool {
+    pub(crate) fn wait_for_group_added(&self, runtime: &PoolRuntime) -> ControlFlow<()> {
         if self.group_added_done.load(Ordering::Acquire) {
-            return true;
+            return ControlFlow::Continue(());
         }
         let mut state = self
             .group_added_state
@@ -788,11 +789,11 @@ impl WorkerGroupState {
             .unwrap_or_else(PoisonError::into_inner);
         loop {
             match *state {
-                GroupAddedState::Done => return true,
-                GroupAddedState::Aborted => return false,
+                GroupAddedState::Done => return ControlFlow::Continue(()),
+                GroupAddedState::Aborted => return ControlFlow::Break(()),
                 GroupAddedState::Pending | GroupAddedState::Notifying => {
                     if self.shutdown_flag.load(Ordering::Acquire) || runtime.is_shutdown() {
-                        return false;
+                        return ControlFlow::Break(());
                     }
                     state = self
                         .group_added_changed
@@ -821,8 +822,8 @@ impl WorkerGroupState {
         // gap. The atomic does not replace queue locks or publish all queue access.
         self.shutdown_flag.store(true, Ordering::Release);
         self.wake_event.notify(usize::MAX);
-        // Also wake any worker blocked waiting for a deferred or in-flight `GroupAdded`
-        // callback so pool shutdown from inside `GroupAdded` cannot deadlock.
+        // The mutex serializes notification with the worker's shutdown check and transition
+        // into Condvar::wait, preventing a missed wakeup when shutdown interrupts GroupAdded.
         if !self.group_added_done.load(Ordering::Acquire) {
             let _state = self
                 .group_added_state

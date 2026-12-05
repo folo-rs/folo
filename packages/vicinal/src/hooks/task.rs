@@ -16,7 +16,8 @@ pub(crate) type TaskHook = AssertUnwindSafe<Arc<dyn Fn(TaskEvent<'_>) + Send + S
 /// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).
 ///
 /// Additional event variants may be added in future versions; match expressions should handle
-/// unknown variants.
+/// unknown variants. Only Vicinal constructs the `Started` and `Finished` variants; match their
+/// fields with `..` to allow for additional metadata.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum TaskEvent<'a> {
@@ -31,6 +32,14 @@ pub enum TaskEvent<'a> {
     },
 
     /// A worker began executing the task.
+    ///
+    /// ```compile_fail
+    /// use vicinal::hooks::{TaskEvent, TaskInfo, WorkerEvent};
+    /// fn event<'a>(task: TaskInfo<'a>, worker: WorkerEvent<'a>) -> TaskEvent<'a> {
+    ///     TaskEvent::Started { task, worker }
+    /// }
+    /// ```
+    #[non_exhaustive]
     Started {
         /// Metadata for the task.
         task: TaskInfo<'a>,
@@ -39,6 +48,16 @@ pub enum TaskEvent<'a> {
     },
 
     /// A worker finished executing the task.
+    ///
+    /// ```compile_fail
+    /// use vicinal::hooks::{TaskEvent, TaskInfo, TaskOutcome, WorkerEvent};
+    /// fn event<'a>(
+    ///     task: TaskInfo<'a>, worker: WorkerEvent<'a>, outcome: TaskOutcome,
+    /// ) -> TaskEvent<'a> {
+    ///     TaskEvent::Finished { task, worker, outcome }
+    /// }
+    /// ```
+    #[non_exhaustive]
     Finished {
         /// Metadata for the task.
         task: TaskInfo<'a>,
