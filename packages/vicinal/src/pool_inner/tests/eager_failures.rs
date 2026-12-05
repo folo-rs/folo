@@ -643,19 +643,32 @@ fn dropping_a_binding_worker_cancels_its_readiness_target() {
     with_watchdog(|| {
         let (reserved, reservation) = channel();
         let (waiting, wait) = channel();
+        let (finished, completion) = channel();
         let builder = spawn(move || {
-            Pool::builder()
-                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                    nz!(1),
-                    nz!(1),
-                )))
-                .worker_policy(DroppedWorkerPolicy { reserved, waiting })
-                .build()
+            let returned = waiting.clone();
+            let result = catch_unwind(|| {
+                Pool::builder()
+                    .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                        nz!(1),
+                        nz!(1),
+                    )))
+                    .worker_policy(DroppedWorkerPolicy { reserved, waiting })
+                    .build()
+            });
+            // Construction may incorrectly finish without entering its wait. Release the
+            // controller so cancellation can expose the missing readiness count.
+            finished.send(()).unwrap();
+            _ = returned.send(());
+            result.unwrap()
         });
 
         let worker = reservation.recv().unwrap();
         wait.recv().unwrap();
+        // Construction must still await this worker until we cancel its reservation.
+        let finished_early = completion.try_recv().is_ok();
         drop(worker);
         drop(builder.join().unwrap().unwrap());
+
+        assert!(!finished_early);
     });
 }
