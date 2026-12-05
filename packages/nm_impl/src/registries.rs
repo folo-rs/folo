@@ -10,8 +10,8 @@ use crate::{EventName, HashMap, HistogramBuckets, ObservationBagSync};
 // Registry writers establish canonical buckets before constructing bags (so archive merges stay
 // compatible) and never invoke caller code while holding a write guard.
 const ERR_POISONED_REGISTRY_LOCK: &str = concat!(
-    "registry lock poisoned; verify that canonical buckets are recorded before bag creation ",
-    "and no panicking operation runs while holding a registry write guard"
+    "registry write paths record canonical buckets before constructing bags and never invoke ",
+    "caller code while holding a write guard, so the lock cannot be poisoned"
 );
 
 /// Keeps track of the events registered on a single thread, for local access only.
