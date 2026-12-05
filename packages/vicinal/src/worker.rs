@@ -69,12 +69,6 @@ impl Worker {
             }),
         );
     }
-
-    /// Lets readiness fixtures verify their wait precondition without starting the worker.
-    #[cfg(test)]
-    pub(crate) fn is_binding_pending(&self) -> bool {
-        self.reservation.is_binding_pending()
-    }
 }
 
 impl Debug for Worker {

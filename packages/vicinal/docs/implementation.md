@@ -268,14 +268,18 @@ exit accounting. Detecting the missing transition in these cases would require a
 Ordinary tests continue to exercise startup, participation, poisoning, queue draining and
 shutdown.
 
-Binding cancellation fixtures assert that their received worker owns a readiness target before
-waiting for the builder's barrier. Missing reservations therefore fail without blocking.
+Inspection fixtures retain their observations but finish barrier and channel coordination before
+asserting on them. Missing groups or incorrect metrics therefore fail without stranding workers.
+The binding-cancellation fixture also signals construction completion so unexpected early return
+cannot strand its controller before cancellation checks readiness accounting.
 Secondary-payload destruction tests use a nonblocking lock probe to verify that cleanup can
 re-enter failure ownership.
 
-Narrow expression exclusions also cover omitted failure publication or payload containment,
-and an affinity intersection that poisons the mask lock
-before worker signaling. These mutations violate lifecycle requirements, but another test
+Narrow expression exclusions also cover missing binding reservations, omitted failure publication
+or payload containment, and an affinity intersection that poisons the mask lock before worker
+signaling. Without binding reservations, early pool teardown can prevent a sibling initializer
+from reaching a handshake already awaited by another initializer.
+These mutations violate lifecycle requirements, but another test
 detecting the violation cannot release a waiter already stranded in a concurrent fixture.
 Submission cleanup can release secondary payloads immediately when it holds no shared lock;
 its release timing is not a public promise. Diagnostic-only mutations use the same

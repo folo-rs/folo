@@ -65,6 +65,13 @@ exclude_re = [
     'packages/vicinal/src/worker\.rs:\d+:\d+: replace BindingReservation::(initialize|complete) with \(\)$',
     'packages/vicinal/src/worker\.rs:\d+:\d+: replace <impl Drop for BindingReservation>::drop with \(\)$',
 
+    # Without binding reservations, build can return before sibling initializers enter.
+    # Early pool teardown then prevents a sibling from reaching the barrier or channel
+    # handshake already awaited by another initializer. A separate assertion cannot release it.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::begin_worker_binding with \(\)$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::reserve_binding_worker -> bool with false$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: delete ! in PoolRuntime::reserve_binding_worker$',
+
     # Without the exit accounting, teardown waits for participation that was never released.
     "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitGuard<'_>>::drop with \\(\\)$",
 

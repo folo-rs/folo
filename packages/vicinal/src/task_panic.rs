@@ -280,11 +280,13 @@ mod tests {
             }
         }
 
-        DROPS.store(0, Ordering::Relaxed);
-        discard_panic_safely(Box::new(RecursivePayload));
+        testing::with_watchdog(|| {
+            DROPS.store(0, Ordering::Relaxed);
+            discard_panic_safely(Box::new(RecursivePayload));
 
-        // The attempt count is tuning, not an API promise.
-        assert_ne!(DROPS.load(Ordering::Relaxed), 0);
+            // The attempt count is tuning, not an API promise.
+            assert_ne!(DROPS.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[test]
