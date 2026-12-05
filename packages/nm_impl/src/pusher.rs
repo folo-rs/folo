@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::{
-    EventName, HashMap, LOCAL_REGISTRY, ObservationBag, ObservationBagSync, Observations,
-    ValidatedHistogramBuckets,
+    EventName, HashMap, HistogramBuckets, LOCAL_REGISTRY, ObservationBag, ObservationBagSync,
+    Observations,
 };
 
 /// Publishes the metrics of events that use the push model.
@@ -153,7 +153,7 @@ impl PusherPreRegistration {
     pub(crate) fn register(
         self,
         name: EventName,
-        requested_buckets: ValidatedHistogramBuckets,
+        requested_buckets: HistogramBuckets,
     ) -> Rc<ObservationBag> {
         if let Some(&index) = self.registered_names.borrow().get(name.as_ref()) {
             let push_registry = self.push_registry.borrow();
@@ -238,10 +238,7 @@ mod tests {
         assert_eq!(pusher.event_count(), 0);
 
         let pre_registration = pusher.pre_register();
-        _ = pre_registration.register(
-            "default_test_event".into(),
-            ValidatedHistogramBuckets::EMPTY,
-        );
+        _ = pre_registration.register("default_test_event".into(), HistogramBuckets::EMPTY);
 
         assert_eq!(pusher.event_count(), 1);
     }
@@ -250,8 +247,7 @@ mod tests {
     fn data_updated_only_on_push() {
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        let local =
-            pre_registration.register("test_event".into(), ValidatedHistogramBuckets::EMPTY);
+        let local = pre_registration.register("test_event".into(), HistogramBuckets::EMPTY);
 
         // Observe one occurrence right away. We do NOT expect this to be published until a push.
         local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
@@ -291,8 +287,7 @@ mod tests {
         // proving that the skip path took effect.
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        let local =
-            pre_registration.register("idle_skip_test".into(), ValidatedHistogramBuckets::EMPTY);
+        let local = pre_registration.register("idle_skip_test".into(), HistogramBuckets::EMPTY);
         local.insert(ANY_MAGNITUDE, ONE_OBSERVATION);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
@@ -315,10 +310,8 @@ mod tests {
     fn observe_after_idle_push_still_publishes() {
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        let local = pre_registration.register(
-            "observe_after_idle_test".into(),
-            ValidatedHistogramBuckets::EMPTY,
-        );
+        let local =
+            pre_registration.register("observe_after_idle_test".into(), HistogramBuckets::EMPTY);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -342,10 +335,7 @@ mod tests {
         // `last_pushed_count`, so the very first push is a no-op for it.
         let pusher = MetricsPusher::new();
         let pre_registration = pusher.pre_register();
-        _ = pre_registration.register(
-            "never_observed_test".into(),
-            ValidatedHistogramBuckets::EMPTY,
-        );
+        _ = pre_registration.register("never_observed_test".into(), HistogramBuckets::EMPTY);
 
         let global = Arc::clone(&pusher.push_registry.borrow().first().unwrap().global);
 
@@ -366,11 +356,11 @@ mod tests {
         let pusher = MetricsPusher::new();
         let first_local = pusher.pre_register().register(
             "same_pusher_duplicate_event".into(),
-            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+            HistogramBuckets::new(FIRST_BUCKETS),
         );
         let second_local = pusher.pre_register().register(
             "same_pusher_duplicate_event".into(),
-            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+            HistogramBuckets::new(SECOND_BUCKETS),
         );
 
         assert!(Rc::ptr_eq(&first_local, &second_local));
@@ -398,11 +388,11 @@ mod tests {
 
         let first_local = first_pusher.pre_register().register(
             "duplicate_push_event".into(),
-            ValidatedHistogramBuckets::new(FIRST_BUCKETS),
+            HistogramBuckets::new(FIRST_BUCKETS),
         );
         let second_local = second_pusher.pre_register().register(
             "duplicate_push_event".into(),
-            ValidatedHistogramBuckets::new(SECOND_BUCKETS),
+            HistogramBuckets::new(SECOND_BUCKETS),
         );
 
         assert_eq!(second_local.bucket_magnitudes(), FIRST_BUCKETS);

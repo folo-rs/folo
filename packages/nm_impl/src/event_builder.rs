@@ -14,9 +14,9 @@ use crate::{
 /// Wrapping the validated slice at the builder boundary prevents internal registration paths from
 /// persisting unvalidated bounds as process-wide canonical metadata.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ValidatedHistogramBuckets(&'static [Magnitude]);
+pub(crate) struct HistogramBuckets(&'static [Magnitude]);
 
-impl ValidatedHistogramBuckets {
+impl HistogramBuckets {
     /// Empty bucket list representing an event without a histogram.
     pub(crate) const EMPTY: Self = Self(&[]);
 
@@ -60,7 +60,7 @@ where
 
     /// Upper bounds (inclusive) of histogram buckets to use.
     /// Defaults to empty, which means no histogram for this event.
-    histogram_buckets: ValidatedHistogramBuckets,
+    histogram_buckets: HistogramBuckets,
 
     /// If configured for the push publishing model, this is a pre-registration ticket
     /// from the pusher that will deliver the data to the reporting system.
@@ -83,7 +83,7 @@ where
     pub(crate) fn new() -> Self {
         Self {
             name: EventName::default(),
-            histogram_buckets: ValidatedHistogramBuckets::EMPTY,
+            histogram_buckets: HistogramBuckets::EMPTY,
             push_via: None,
             _p: PhantomData,
             _single_threaded: PhantomData,
@@ -146,7 +146,7 @@ where
     #[must_use]
     pub fn histogram(self, buckets: &'static [Magnitude]) -> Self {
         Self {
-            histogram_buckets: ValidatedHistogramBuckets::new(buckets),
+            histogram_buckets: HistogramBuckets::new(buckets),
             ..self
         }
     }
