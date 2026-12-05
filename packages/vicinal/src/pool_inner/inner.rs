@@ -15,6 +15,7 @@ use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
 
+use crate::hooks::PoolHooksConfig;
 #[cfg(test)]
 use crate::worker_policy::WorkerGroup;
 use crate::worker_policy::{
@@ -48,19 +49,20 @@ impl PoolInner {
         hardware: &SystemHardware,
         policy: Box<dyn WorkerPolicyBinding>,
         thread_init: Option<ThreadInit>,
+        hooks: PoolHooksConfig,
         eager: Option<&ProcessorSet>,
     ) -> Result<Self, BuildError> {
         if let Some(processors) = eager
             && let Err(error) = validate_eager_processors(hardware, processors)
         {
-            // Configuration destructors may panic. Dispose of their captured state before
-            // allocating the fallible return value so that this incidental panic cannot
-            // bypass normal destruction of the eager-hardware error during unwind.
-            drop(thread_init);
+            // Release non-hook build state before dropping hooks so a panicking hook destructor
+            // cannot skip cleanup of the remaining build state before propagating.
             drop(policy);
+            drop(thread_init);
+            drop(hooks);
             return Err(error.into());
         }
-        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init);
+        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init, hooks);
         let groups = WorkerGroups::new(Arc::clone(&runtime));
         runtime.begin_worker_binding();
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -146,10 +148,16 @@ impl PoolInner {
 
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
-        self.policy
+        let defer = crate::worker_groups::DeferredGroupAddedGuard::enter(&self.groups);
+        let group_id = self
+            .policy
             .as_deref()
             .expect("the bound policy remains owned until the last pool handle is destroyed")
-            .select_group(&self.groups)
+            .select_group(&self.groups);
+        if let Some(defer) = defer {
+            defer.finish();
+        }
+        group_id
     }
 
     /// Publishes shutdown, contains queue cleanup and waits for all participating workers.
@@ -172,7 +180,11 @@ impl PoolInner {
                 self.runtime.fail(PanicFailures::new(payload));
             }
         });
+        // Release `thread_init` before emitting `PoolStopped` and detaching lifecycle hooks so a
+        // panicking initializer capture destructor still delivers `PoolPoisoned`.
         self.runtime.release_thread_init();
+        self.runtime.notify_pool_stopped();
+        self.runtime.release_hooks();
     }
 }
 
@@ -184,6 +196,7 @@ impl Drop for PoolInner {
             self.runtime.fail(PanicFailures::new(payload));
         }
         self.runtime.release_thread_init();
+        self.runtime.release_hooks();
     }
 }
 
@@ -200,14 +213,15 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.wait_for_workers();
 }
 
-/// Releases builder-owned initialization state before converting the selected primary failure.
+/// Releases builder-owned initialization state and hooks before converting the selected failure.
 ///
-/// Ref: docs/implementation.md, "Affinity and failure coordination".
+/// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // Returning no error after a retained failure makes failed construction continue into waiters
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     runtime.release_thread_init();
+    runtime.release_hooks();
     let failure = runtime.take_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }

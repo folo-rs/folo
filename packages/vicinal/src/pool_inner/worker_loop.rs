@@ -11,7 +11,7 @@ use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGrou
 
 /// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
 ///
-/// Ref: docs/implementation.md, "Affinity and failure coordination".
+/// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // A stripped or nonblocking worker loop can strand accepted work indefinitely.
 #[cfg_attr(test, mutants::skip)]
 pub(crate) fn worker_loop_with(
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn update_published_during_post_dequeue_callback_precedes_task() {
-        let state = Arc::new(WorkerGroupState::new("updates"));
+        let state = Arc::new(WorkerGroupState::new("updates", true));
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
@@ -176,7 +176,12 @@ mod tests {
             &state.regular_queue,
             &state.shutdown_flag,
         );
-        let runtime = PoolRuntime::new(0, "updates".to_string(), None);
+        let runtime = PoolRuntime::new(
+            0,
+            "updates".to_string(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
 
         let outcome = core
             .run_one_iteration_with(
@@ -196,8 +201,13 @@ mod tests {
 
     #[test]
     fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
-        let state = Arc::new(WorkerGroupState::new("shutdown-update"));
-        let runtime = PoolRuntime::new(0, "shutdown-update".to_string(), None);
+        let state = Arc::new(WorkerGroupState::new("shutdown-update", true));
+        let runtime = PoolRuntime::new(
+            0,
+            "shutdown-update".to_string(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));

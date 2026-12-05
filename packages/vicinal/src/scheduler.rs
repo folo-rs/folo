@@ -2,13 +2,21 @@
 
 use std::sync::Arc;
 
+use events_once::{PooledReceiver, PooledSender};
 use tracing::trace;
 
+use crate::hooks::{
+    InlineTaskObserver, RetainedTaskHook, TaskEvents, TaskHook, TaskKind, TaskObserver,
+    TaskObserverEnd, TaskPriority,
+};
 use crate::metrics::CLOCK;
-use crate::pool_inner::{POOL_LOG_TARGET, SubmissionFailure};
+use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
+use crate::worker_policy::WorkerGroupId;
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, VicinalTask, WorkerGroupState,
-    cancel_joined_task, init_task, wrap_task, wrap_task_and_forget,
+    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, PoolRuntime, TaskAdmissionTracking,
+    TaskResult, VicinalTask, WorkerGroupState, cancel_joined_task, init_task, wrap_task,
+    wrap_task_and_forget, wrap_task_and_forget_with_hooks, wrap_task_and_forget_with_observer,
+    wrap_task_with_hooks, wrap_task_with_observer,
 };
 
 /// A handle for spawning tasks on a [`Pool`][crate::Pool].
@@ -82,6 +90,16 @@ impl Scheduler {
     /// Creates a new scheduler for the given pool.
     pub(crate) fn new(inner: Arc<PoolInner>) -> Self {
         Self { inner }
+    }
+
+    /// Starts configuring one task submission.
+    ///
+    /// The returned builder is consumed by one of its spawn methods. Use
+    /// [`TaskBuilder::observe`] to attach caller-provided state to that submission.
+    #[must_use]
+    #[inline]
+    pub fn task(&self) -> TaskBuilder<'_> {
+        TaskBuilder { scheduler: self }
     }
 
     /// Spawns a task near the caller, according to the pool's worker policy.
@@ -175,6 +193,145 @@ impl Scheduler {
             .submit_result(task, |task| self.spawn_internal_and_forget(task, true));
     }
 
+    /// Submits a joined task whose observer remains concrete through execution.
+    fn spawn_observed<R, F, O>(&self, task: F, observer: O, urgent: bool) -> JoinHandle<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+        O: TaskObserver,
+    {
+        let prepared = PreparedObservedSubmission::new(task, observer, &self.inner.runtime);
+        self.inner.submit_result(prepared, |prepared| {
+            self.spawn_observed_internal(prepared, urgent)
+        })
+    }
+
+    /// Submits a fire-and-forget task whose observer remains concrete through execution.
+    fn spawn_observed_and_forget<F, O>(&self, task: F, observer: O, urgent: bool)
+    where
+        F: FnOnce() + Send + 'static,
+        O: TaskObserver,
+    {
+        let prepared = PreparedObservedSubmission::new(task, observer, &self.inner.runtime);
+        self.inner.submit_result(prepared, |prepared| {
+            self.spawn_observed_internal_and_forget(prepared, urgent)
+        });
+    }
+
+    /// Transfers a caller-owned observer only after routing and channel setup complete.
+    fn spawn_observed_internal<R, F, O>(
+        &self,
+        prepared: &mut Option<PreparedObservedSubmission<F, O>>,
+        urgent: bool,
+    ) -> Result<JoinHandle<R>, SubmissionFailure>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+        O: TaskObserver,
+    {
+        if self.inner.runtime.is_shutdown() {
+            trace!(
+                target: POOL_LOG_TARGET,
+                pool_id = self.inner.pool_id,
+                "abandoned task during shutdown"
+            );
+            let (sender, receiver) = self.inner.runtime.result_channel_pool.rent();
+            prepared
+                .take()
+                .expect("shutdown rejection consumes one prepared observed submission")
+                .reject_joined(sender);
+            return Ok(JoinHandle::new(receiver));
+        }
+
+        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let group = self.inner.select_group();
+        let state = self.inner.groups.resolve(group);
+        let (sender, receiver) = state.result_channel_pool.rent();
+        let priority = TaskPriority::from_urgent(urgent);
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
+        let cancelled_hook = observation.take_cancelled_hook();
+        let (task, observer) = prepared
+            .take()
+            .expect("wrapping consumes a prepared observed submission exactly once")
+            .into_parts();
+        let wrapped = wrap_task_with_observer(
+            task,
+            sender,
+            spawn_time,
+            Arc::clone(&self.inner.runtime),
+            group,
+            priority,
+            observer,
+            cancelled_hook,
+        );
+        let submission = self.submit_joined_task(state, wrapped, receiver, urgent);
+        let was_admitted = match &submission {
+            Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        observation.finish(was_admitted);
+        let (handle, _) = submission?;
+        Ok(handle)
+    }
+
+    /// Transfers a caller-owned observer only after routing has completed.
+    fn spawn_observed_internal_and_forget<F, O>(
+        &self,
+        prepared: &mut Option<PreparedObservedSubmission<F, O>>,
+        urgent: bool,
+    ) -> Result<(), SubmissionFailure>
+    where
+        F: FnOnce() + Send + 'static,
+        O: TaskObserver,
+    {
+        if self.inner.runtime.is_shutdown() {
+            trace!(
+                target: POOL_LOG_TARGET,
+                pool_id = self.inner.pool_id,
+                "abandoned task during shutdown"
+            );
+            prepared
+                .take()
+                .expect("shutdown rejection consumes one prepared observed submission")
+                .reject_fire_and_forget();
+            return Ok(());
+        }
+
+        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+        let group = self.inner.select_group();
+        let state = self.inner.groups.resolve(group);
+        let priority = TaskPriority::from_urgent(urgent);
+        let mut observation = PreparedTaskHooks::prepare(
+            &self.inner.runtime,
+            group,
+            priority,
+            TaskKind::FireAndForget,
+        );
+        let cancelled_hook = observation.take_cancelled_hook();
+        let (task, observer) = prepared
+            .take()
+            .expect("wrapping consumes a prepared observed submission exactly once")
+            .into_parts();
+        let wrapped = wrap_task_and_forget_with_observer(
+            task,
+            spawn_time,
+            Arc::clone(&self.inner.runtime),
+            group,
+            priority,
+            observer,
+            cancelled_hook,
+        );
+        let submission = self.submit_fire_and_forget_task(state, wrapped, urgent);
+        let was_admitted = match &submission {
+            Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        observation.finish(was_admitted);
+        _ = submission?;
+        Ok(())
+    }
+
     /// Prepares a joined task while retaining its captures across each fallible ownership transfer.
     fn spawn_internal<R, F>(
         &self,
@@ -206,28 +363,41 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
 
-        let wrapped = wrap_task(
-            task.take()
-                .expect("submission keeps the task in this Option until first wrapping"),
-            sender,
-            spawn_time,
-        );
+        let priority = TaskPriority::from_urgent(urgent);
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
 
-        // Retain both endpoints outside preparation's unwind: cancellation can move captures
-        // into the receiver, whose destruction must also happen behind the cleanup boundary.
-        self.inner
-            .submit_nested((Some(wrapped), receiver), |submission| {
-                let (wrapped, _) = submission.as_mut().expect(
-                    "nested submit moves the wrapped task only after this borrow is released",
-                );
-                let task = allocate_task(state, wrapped);
-                self.inner.enqueue_result(state, task, urgent)?;
+        let submission = if observation.needs_wrapper() {
+            let cancelled_hook = observation.take_cancelled_hook();
+            let wrapped = wrap_task_with_hooks(
+                task.take()
+                    .expect("submission keeps the task in this Option until first wrapping"),
+                sender,
+                spawn_time,
+                Arc::clone(&self.inner.runtime),
+                group,
+                priority,
+                cancelled_hook,
+            );
+            self.submit_joined_task(state, wrapped, receiver, urgent)
+        } else {
+            let wrapped = wrap_task(
+                task.take()
+                    .expect("submission keeps the task in this Option until first wrapping"),
+                sender,
+                spawn_time,
+            );
+            self.submit_joined_task(state, wrapped, receiver, urgent)
+        };
 
-                let (_, receiver) = submission.take().expect(
-                    "successful admission is the sole branch that consumes the result receiver",
-                );
-                Ok(JoinHandle::new(receiver))
-            })
+        let was_admitted = match &submission {
+            Ok((_, outcome)) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        observation.finish(was_admitted);
+
+        let (handle, _) = submission?;
+        Ok(handle)
     }
 
     /// Prepares a task without a result channel, retaining captures across allocation failure.
@@ -259,16 +429,338 @@ impl Scheduler {
         let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
 
-        let wrapped = wrap_task_and_forget(
-            task.take()
-                .expect("fire-and-forget wrapping is the first operation that consumes this task"),
-            spawn_time,
+        let priority = TaskPriority::from_urgent(urgent);
+        let mut observation = PreparedTaskHooks::prepare(
+            &self.inner.runtime,
+            group,
+            priority,
+            TaskKind::FireAndForget,
         );
 
+        let submission = if observation.needs_wrapper() {
+            let cancelled_hook = observation.take_cancelled_hook();
+            let wrapped = wrap_task_and_forget_with_hooks(
+                task.take().expect(
+                    "fire-and-forget wrapping is the first operation that consumes this task",
+                ),
+                spawn_time,
+                Arc::clone(&self.inner.runtime),
+                group,
+                priority,
+                cancelled_hook,
+            );
+            self.submit_fire_and_forget_task(state, wrapped, urgent)
+        } else {
+            let wrapped = wrap_task_and_forget(
+                task.take().expect(
+                    "fire-and-forget wrapping is the first operation that consumes this task",
+                ),
+                spawn_time,
+            );
+            self.submit_fire_and_forget_task(state, wrapped, urgent)
+        };
+
+        let was_admitted = match &submission {
+            Ok(outcome) => *outcome == AdmissionOutcome::Admitted,
+            Err(failure) => failure.was_admitted(),
+        };
+        observation.finish(was_admitted);
+
+        let _ = submission?;
+        Ok(())
+    }
+
+    /// Allocates and enqueues a wrapped joined task while retaining its receiver across failure.
+    fn submit_joined_task<R, T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        receiver: PooledReceiver<TaskResult<R>>,
+        urgent: bool,
+    ) -> Result<(JoinHandle<R>, AdmissionOutcome), SubmissionFailure>
+    where
+        R: Send + 'static,
+        T: VicinalTask + TaskAdmissionTracking + 'static,
+    {
+        // Retain both endpoints outside preparation's unwind: cancellation can move captures
+        // into the receiver, whose destruction must also happen behind the cleanup boundary.
+        self.inner
+            .submit_nested((Some(wrapped), receiver), |submission| {
+                let (wrapped, _) = submission.as_mut().expect(
+                    "nested submit moves the wrapped task only after this borrow is released",
+                );
+                let task = allocate_task(state, wrapped);
+                // Select one of two shared admission instantiations after allocation, while `T`
+                // still exposes its concrete wrapper's admission requirement.
+                let outcome = if T::TRACK_ADMISSION {
+                    self.inner.enqueue_result::<true>(state, task, urgent)?
+                } else {
+                    self.inner.enqueue_result::<false>(state, task, urgent)?
+                };
+
+                let (_, receiver) = submission.take().expect(
+                    "successful admission is the sole branch that consumes the result receiver",
+                );
+                Ok((JoinHandle::new(receiver), outcome))
+            })
+    }
+
+    /// Allocates and enqueues a wrapped fire-and-forget task while retaining it across failure.
+    fn submit_fire_and_forget_task<T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        urgent: bool,
+    ) -> Result<AdmissionOutcome, SubmissionFailure>
+    where
+        T: VicinalTask + TaskAdmissionTracking + 'static,
+    {
         self.inner.submit_nested(wrapped, |wrapped| {
             let task = allocate_task(state, wrapped);
-            self.inner.enqueue_result(state, task, urgent)
+            if T::TRACK_ADMISSION {
+                self.inner.enqueue_result::<true>(state, task, urgent)
+            } else {
+                self.inner.enqueue_result::<false>(state, task, urgent)
+            }
         })
+    }
+}
+
+/// Retains task and observer ownership until routing and setup can transfer both together.
+struct PreparedObservedSubmission<F, O: TaskObserver> {
+    // Retained until the task can move into pooled storage or cancellation recovery.
+    task: Option<F>,
+    // Retained until the task wrapper can own it inline or reports `NotAdmitted`.
+    observer: Option<O>,
+    // Runs panic-contained observer cleanup for every rejection path.
+    runtime: Arc<PoolRuntime>,
+}
+
+impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
+    fn new(task: F, observer: O, runtime: &Arc<PoolRuntime>) -> Self {
+        Self {
+            task: Some(task),
+            observer: Some(observer),
+            runtime: Arc::clone(runtime),
+        }
+    }
+
+    fn into_parts(mut self) -> (F, O) {
+        let task = self
+            .task
+            .take()
+            .expect("one-shot submission transfers its task only once");
+        let observer = self
+            .observer
+            .take()
+            .expect("one-shot submission transfers its observer only once");
+        (task, observer)
+    }
+
+    fn reject_joined<R>(mut self, sender: PooledSender<TaskResult<R>>)
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        self.finish_not_admitted();
+        cancel_joined_task(
+            self.task
+                .take()
+                .expect("joined rejection consumes its task once"),
+            sender,
+        );
+    }
+
+    fn reject_fire_and_forget(mut self)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.finish_not_admitted();
+        drop(
+            self.task
+                .take()
+                .expect("fire-and-forget rejection consumes its task once"),
+        );
+    }
+
+    fn finish_not_admitted(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            self.runtime.run_observation_finished(
+                InlineTaskObserver::new(observer),
+                TaskObserverEnd::NotAdmitted,
+            );
+        }
+    }
+}
+
+impl<F, O: TaskObserver> Drop for PreparedObservedSubmission<F, O> {
+    fn drop(&mut self) {
+        self.finish_not_admitted();
+    }
+}
+
+/// A one-shot builder for a task submitted through a [`Scheduler`].
+///
+/// Task observers are attached per submission, so callers can share the same metadata object
+/// between the observer and task body without introducing pool-wide generic state.
+#[derive(Debug)]
+pub struct TaskBuilder<'a> {
+    // Shared destination; never makes Scheduler generic over observer state.
+    scheduler: &'a Scheduler,
+}
+
+impl<'a> TaskBuilder<'a> {
+    /// Attaches a caller-constructed observer to this task.
+    #[must_use]
+    pub fn observe<O: TaskObserver>(self, observer: O) -> ObservedTaskBuilder<'a, O> {
+        ObservedTaskBuilder {
+            scheduler: self.scheduler,
+            observer: Some(observer),
+        }
+    }
+
+    /// Spawns a task with normal priority and a join handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[must_use]
+    #[inline]
+    pub fn spawn<R, F>(self, task: F) -> JoinHandle<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        self.scheduler.spawn(task)
+    }
+
+    /// Spawns a task with urgent priority and a join handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[must_use]
+    #[inline]
+    pub fn spawn_urgent<R, F>(self, task: F) -> JoinHandle<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        self.scheduler.spawn_urgent(task)
+    }
+
+    /// Spawns a fire-and-forget task with normal priority.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[inline]
+    pub fn spawn_and_forget<F>(self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.scheduler.spawn_and_forget(task);
+    }
+
+    /// Spawns a fire-and-forget task with urgent priority.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[inline]
+    pub fn spawn_urgent_and_forget<F>(self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.scheduler.spawn_urgent_and_forget(task);
+    }
+}
+
+/// A one-shot observed task builder that completes abandoned observers as not admitted.
+///
+/// Dropping this builder without calling a spawn method is treated as a submission that was
+/// never admitted.
+#[derive(Debug)]
+pub struct ObservedTaskBuilder<'a, O: TaskObserver> {
+    scheduler: &'a Scheduler,
+    observer: Option<O>,
+}
+
+impl<O: TaskObserver> ObservedTaskBuilder<'_, O> {
+    /// Transfers the observer before entering the fallible submission boundary.
+    fn take_observer(&mut self) -> O {
+        self.observer
+            .take()
+            .expect("one-shot builder transfers its observer exactly once")
+    }
+
+    /// Spawns an observed task with normal priority and a join handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[must_use]
+    pub fn spawn<R, F>(mut self, task: F) -> JoinHandle<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let observer = self.take_observer();
+        self.scheduler.spawn_observed(task, observer, false)
+    }
+
+    /// Spawns an observed task with urgent priority and a join handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    #[must_use]
+    pub fn spawn_urgent<R, F>(mut self, task: F) -> JoinHandle<R>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let observer = self.take_observer();
+        self.scheduler.spawn_observed(task, observer, true)
+    }
+
+    /// Spawns an observed fire-and-forget task with normal priority.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    pub fn spawn_and_forget<F>(mut self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let observer = self.take_observer();
+        self.scheduler
+            .spawn_observed_and_forget(task, observer, false);
+    }
+
+    /// Spawns an observed fire-and-forget task with urgent priority.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [worker failure](Scheduler#worker-failures).
+    pub fn spawn_urgent_and_forget<F>(mut self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let observer = self.take_observer();
+        self.scheduler
+            .spawn_observed_and_forget(task, observer, true);
+    }
+}
+
+impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            self.scheduler.inner.runtime.run_observation_finished(
+                InlineTaskObserver::new(observer),
+                TaskObserverEnd::NotAdmitted,
+            );
+        }
     }
 }
 
@@ -292,6 +784,70 @@ fn allocate_task<T: VicinalTask>(
         task.take()
             .expect("initialization consumes the wrapped task only after allocation succeeds"),
     )
+}
+
+/// Per-submission hook state shared by joined and fire-and-forget admission paths.
+struct PreparedTaskHooks<'a> {
+    group: WorkerGroupId,
+    priority: TaskPriority,
+    kind: TaskKind,
+    // Retained `Admitted` callback so concurrent shutdown cannot detach it between enqueue and
+    // emission on the submitting thread.
+    admitted_hook: Option<RetainedTaskHook<'a>>,
+    // Retained `Cancelled` callback passed into `ObservedTask` so admitted-task cancellation still
+    // fires even if concurrent shutdown detaches the registry while an observer finishes.
+    cancelled_hook: Option<TaskHook>,
+    // True when worker-side or cancellation-side hooks require wrapping in `ObservedTask`.
+    needs_wrapper: bool,
+}
+
+impl<'a> PreparedTaskHooks<'a> {
+    /// Captures hook state for one submission before enqueueing.
+    fn prepare(
+        runtime: &'a PoolRuntime,
+        group: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) -> Self {
+        let task_events = runtime.task_event_mask();
+        let admitted_hook = runtime.retain_admitted_task_hook();
+        // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
+        // wrapping the queued task in `ObservedTask`.
+        let needs_wrapper = task_events.contains(TaskEvents::STARTED)
+            || task_events.contains(TaskEvents::FINISHED)
+            || task_events.contains(TaskEvents::CANCELLED);
+        let cancelled_hook = if needs_wrapper {
+            runtime.retain_cancelled_task_hook()
+        } else {
+            None
+        };
+
+        Self {
+            group,
+            priority,
+            kind,
+            admitted_hook,
+            cancelled_hook,
+            needs_wrapper,
+        }
+    }
+
+    /// Returns whether the task must be wrapped in `ObservedTask`.
+    fn needs_wrapper(&self) -> bool {
+        self.needs_wrapper
+    }
+
+    /// Transfers the retained `Cancelled` callback into `ObservedTask`.
+    fn take_cancelled_hook(&mut self) -> Option<TaskHook> {
+        self.cancelled_hook.take()
+    }
+
+    /// Delivers `TaskEvent::Admitted` when the submission actually reached the queue.
+    fn finish(self, was_admitted: bool) {
+        if was_admitted && let Some(hook) = self.admitted_hook {
+            hook.notify_admitted(self.group, self.priority, self.kind);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,9 +877,10 @@ mod tests {
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
-    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler, extract_panic_message};
+    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler, TaskBuilder, extract_panic_message};
 
     assert_impl_all!(Scheduler: UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskBuilder<'static>: UnwindSafe, RefUnwindSafe);
 
     /// Drops a captured pool when it receives the infrastructure-failure diagnostic.
     struct PoolDroppingSubscriber {

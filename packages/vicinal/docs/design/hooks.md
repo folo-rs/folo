@@ -1,0 +1,92 @@
+# Lifecycle hooks
+
+`vicinal::hooks` lets callers observe pool, worker, and per-task lifecycle transitions.
+Pool-wide callbacks are configured on `PoolBuilder`; stateful task observers belong to one
+submission and are supplied through `Scheduler::task()`. Pool-wide hooks are registered once at
+build time and cannot be added or removed after `PoolBuilder::build()` succeeds. Repeated calls to
+a setter replace the previously configured callback (last setter wins).
+
+## Design tenets
+
+* **Strictly observational.** Hook callbacks never alter admission, routing, execution, or
+  task outcomes. Any panic raised by a hook callback, observer method, or observer destructor
+  is caught, logged via `tracing`, and discarded without poisoning the pool.
+* **No extra per-task wrapping when unused.** Pools without execution-side task hooks or
+  per-task observers use the standard task path without extra per-task allocation or wrapping.
+* **Vicinal holds no internal locks during user callbacks.** Vicinal releases its queue,
+  registry, and failure-coordination locks before invoking user callbacks, so callbacks may
+  safely inspect the pool or submit follow-up work.
+* **Bounded callback lifetime.** Configured hook registrations are detached once `PoolStopped`
+  has been delivered (or when `PoolBuilder::build()` fails), so registered callbacks do not
+  outlive the pool while retained `Scheduler` clones exist; any callback or observer already
+  retained by an in-flight operation drops when that operation finishes.
+
+## Pool and worker lifecycle (`on_lifecycle`)
+
+`PoolBuilder::on_lifecycle` registers a callback receiving `LifecycleEvent`:
+
+* `GroupAdded(GroupEvent)` — emitted after a worker group is registered, before workers for
+  that group report `WorkerReady`. When a policy adds a group during selection, the callback
+  runs after selection returns. Other additions can invoke the callback before `add` returns,
+  so policies must not hold locks that prevent reentrant submission. The callback must not
+  wait for work submitted to the new group.
+* `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
+  `PoolBuilder::thread_init` succeed and before the worker executes tasks. For workers
+  reserved during `WorkerPolicy::bind`, `WorkerReady` completes before `PoolBuilder::build()`
+  returns.
+* `WorkerLeaving(WorkerEvent)` — emitted on the worker thread when exiting after having
+  reached `WorkerReady`, before the pool's shutdown wait unblocks. Workers that fail during
+  initialization before `WorkerReady` do not emit `WorkerLeaving`.
+* `PoolPoisoned(PoolEvent)` — emitted at most once when the pool transitions from healthy to
+  poisoned after an infrastructure failure.
+* `PoolStopped(PoolEvent)` — emitted at most once during `Pool::drop` after all participating
+  workers have exited and been joined and builder-owned `thread_init` state has been released
+  (including when the pool was previously poisoned). Not emitted when `PoolBuilder::build()`
+  fails.
+
+`PoolBuilder::thread_init` remains separate from `on_lifecycle`: `thread_init` is a worker
+setup step whose panic poisons the pool, whereas `on_lifecycle` is observational.
+Callbacks running on a worker must not synchronously shut down their own pool.
+
+## Flat per-task events (`on_task`)
+
+`PoolBuilder::on_task(events, callback)` registers a callback filtered by a `TaskEvents`
+bitmask (`ADMITTED`, `STARTED`, `FINISHED`, `CANCELLED`, `TERMINAL`, `ALL`, `NONE`). Events
+excluded from the mask are never emitted. Passing `TaskEvents::NONE` clears any previously
+configured task hook.
+
+* `TaskEvent::Admitted { task }` — emitted on the submitting thread after queue admission.
+  Ordering relative to `Started` on the worker thread is not serialized.
+* `TaskEvent::Started { task, worker }` — emitted on the worker thread before the task closure
+  executes.
+* `TaskEvent::Finished { task, worker, outcome }` — emitted on the worker thread after the
+  task closure finishes (`TaskOutcome::Returned` or `TaskOutcome::Panicked`) and before a
+  `JoinHandle` receives its result.
+* `TaskEvent::Cancelled { task }` — emitted when an admitted task is cancelled before starting
+  (for example, drained during shutdown or poisoning) and before a `JoinHandle` receives its
+  cancellation error.
+
+## Stateful per-task observers
+
+The one-shot builder returned by `Scheduler::task()` accepts a caller-created `TaskObserver`
+with `TaskBuilder::observe(observer)`. The caller can give the observer and task body references
+to the same metadata, so task correlation does not depend on ambient context or an internal map.
+The concrete observer type remains local to that submission; `Scheduler`, `Pool`, and
+`JoinHandle` remain nongeneric. Ordinary `Scheduler::spawn*` calls continue to work without an
+observer. Applications that need observation on every submission can wrap `Scheduler` and add
+the observer in that wrapper.
+
+* `TaskObserver::started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>` runs on the
+  worker thread immediately before the task closure executes. The returned worker-local
+  `Guard<'_>` does not need to be `Send` (so observers can return `tracing::span::Entered<'_>`
+  or `tracing::span::EnteredSpan`), stays alive on the worker stack while the task closure
+  executes, and drops on that same thread before `finished` runs.
+* `TaskObserver::finished(self, outcome: TaskObserverEnd)` is guaranteed to run exactly once for
+  every supplied observer with `Returned`, `Panicked`, `Cancelled`, or `NotAdmitted`, including
+  tasks rejected during shutdown, poisoning, routing, or setup. Dropping the observed task
+  builder before spawning also counts as `NotAdmitted`.
+
+When both `on_task` and a task-specific observer are active, execution is bracketed in LIFO
+order: `on_task(Started)` runs before `observer.started()`, and after the worker-local guard drops,
+`observer.finished()` runs before `on_task(Finished)` (and before `on_task(Cancelled)` on
+cancellation).

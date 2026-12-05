@@ -20,7 +20,13 @@ use std::thread::Result as ThreadResult;
 use events_once::EventLake;
 use tracing::error;
 
+use crate::hooks::{
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskEvents,
+    TaskExecutionObserver, TaskHook, TaskKind, TaskObserverEnd, TaskOutcome, TaskPriority,
+    WorkerEvent, invoke_retained_task_cancelled,
+};
 use crate::pool_inner::POOL_LOG_TARGET;
+use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
     extract_panic_message,
@@ -29,13 +35,14 @@ use crate::{
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
 /// It is shared by the pool, schedulers and every policy-created worker. Ref:
-/// docs/implementation.md, "Ownership and coordination" and "Affinity and failure coordination".
+/// docs/implementation/ownership-and-coordination.md and docs/implementation/worker-lifecycle.md.
 pub(crate) struct PoolRuntime {
     pool_id: u64,
     pool_name: Arc<str>,
     // Failed construction must release the callback on the builder, even while
     // a departed policy thread still owns a runtime handle.
     thread_init: Mutex<Option<Arc<ThreadInit>>>,
+    hooks: PoolHooks,
     shutdown: AtomicBool,
     poisoned: AtomicBool,
     groups: Mutex<Vec<RegisteredGroup>>,
@@ -56,11 +63,13 @@ impl PoolRuntime {
         pool_id: u64,
         pool_name: String,
         thread_init: Option<ThreadInit>,
+        hooks: PoolHooksConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool_id,
             pool_name: Arc::from(pool_name),
             thread_init: Mutex::new(thread_init.map(Arc::new)),
+            hooks: PoolHooks::new(hooks),
             shutdown: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             groups: Mutex::new(Vec::new()),
@@ -97,6 +106,107 @@ impl PoolRuntime {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(callback))) {
             self.fail(PanicFailures::new(payload));
         }
+    }
+
+    pub(crate) fn notify_group_added(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_group_added(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_worker_ready(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_ready(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_worker_leaving(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_leaving(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_pool_stopped(&self) {
+        self.hooks.notify_pool_stopped(&self.pool_name);
+    }
+
+    pub(crate) fn release_hooks(&self) {
+        self.hooks.release(&self.pool_name);
+    }
+
+    pub(crate) fn task_event_mask(&self) -> TaskEvents {
+        self.hooks.task_event_mask()
+    }
+
+    pub(crate) fn retain_admitted_task_hook(&self) -> Option<RetainedTaskHook<'_>> {
+        self.hooks.retain_admitted_task_hook(&self.pool_name)
+    }
+
+    pub(crate) fn notify_task_started(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        self.hooks
+            .notify_task_started(&self.pool_name, group_id, priority, kind);
+    }
+
+    pub(crate) fn notify_task_finished(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+        outcome: TaskOutcome,
+    ) {
+        self.hooks
+            .notify_task_finished(&self.pool_name, group_id, priority, kind, outcome);
+    }
+
+    pub(crate) fn has_lifecycle_hook(&self) -> bool {
+        self.hooks.has_lifecycle()
+    }
+
+    pub(crate) fn retain_cancelled_task_hook(&self) -> Option<TaskHook> {
+        self.hooks.retain_cancelled_task_hook()
+    }
+
+    pub(crate) fn invoke_retained_task_cancelled(
+        &self,
+        hook: TaskHook,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        invoke_retained_task_cancelled(hook, &self.pool_name, group_id, priority, kind);
+    }
+
+    pub(crate) fn notify_task_cancelled(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        self.hooks
+            .notify_task_cancelled(&self.pool_name, group_id, priority, kind);
+    }
+
+    /// Invokes `TaskObserver::started` behind panic containment, runs `body` while holding the
+    /// returned worker-local guard on the stack, and drops the guard behind panic containment.
+    pub(crate) fn run_observation_started<O: TaskExecutionObserver>(
+        &self,
+        observer: &mut O,
+        group_id: WorkerGroupId,
+        body: &mut dyn FnMut(),
+    ) {
+        observer.run_started(
+            &self.pool_name,
+            WorkerEvent::new(&self.pool_name, group_id),
+            body,
+        );
+    }
+
+    /// Invokes the concrete observer's terminal callback behind panic containment.
+    pub(crate) fn run_observation_finished<O: TaskExecutionObserver>(
+        &self,
+        observer: O,
+        outcome: TaskObserverEnd,
+    ) {
+        observer.finished(&self.pool_name, outcome);
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
@@ -260,23 +370,27 @@ impl PoolRuntime {
 
     /// Retains the original worker failure and reports later failures as secondary.
     ///
-    /// Ref: docs/implementation.md, "Affinity and failure coordination".
+    /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
-        let (message, secondary) = {
+        let (message, lifecycle_hook, secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             match &mut *failure {
                 FailureState::Vacant => {
                     let message = extract_panic_message(failures.primary());
+                    // Reserve the lifecycle hook before publishing poison so concurrent shutdown
+                    // cannot detach the hook in the window between poison publication and
+                    // `complete_failure`.
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
                     *failure = FailureState::Retained(failures);
                     // Publication and permanent admission rejection become one decision for
                     // submissions and reentrant cleanup. Tracing runs only after this release.
                     self.poisoned.store(true, Ordering::Release);
-                    (Some(message), None)
+                    (Some(message), lifecycle_hook, None)
                 }
-                FailureState::Retained(_) => (None, Some(failures)),
+                FailureState::Retained(_) => (None, None, Some(failures)),
                 FailureState::Unavailable => {
                     drop(failure);
-                    (None, Some(failures))
+                    (None, None, Some(failures))
                 }
             }
         };
@@ -290,7 +404,7 @@ impl PoolRuntime {
             return;
         };
 
-        if let Some(cleanup) = self.complete_failure(&message) {
+        if let Some(cleanup) = self.complete_failure(&message, lifecycle_hook) {
             self.report_secondary_failure(cleanup);
         }
     }
@@ -303,19 +417,22 @@ impl PoolRuntime {
         &self,
         payload: Box<dyn Any + Send>,
     ) -> Option<PanicFailures> {
-        let (mut failures, message) = {
+        let (mut failures, message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
                 FailureState::Vacant => {
                     let failures = PanicFailures::new(payload);
                     let message = extract_panic_message(failures.primary());
+                    // Reserve the lifecycle hook before publishing poison so concurrent shutdown
+                    // cannot detach the hook before `complete_failure` delivers `PoolPoisoned`.
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
                     self.poisoned.store(true, Ordering::Release);
-                    (failures, Some(message))
+                    (failures, Some(message), lifecycle_hook)
                 }
                 FailureState::Retained(mut retained) => {
                     retained.append(PanicFailures::new(payload));
-                    (retained, None)
+                    (retained, None, None)
                 }
                 FailureState::Unavailable => {
                     drop(failure);
@@ -326,7 +443,7 @@ impl PoolRuntime {
         };
 
         if let Some(message) = message
-            && let Some(cleanup) = self.complete_failure(&message)
+            && let Some(cleanup) = self.complete_failure(&message, lifecycle_hook)
         {
             failures.append(cleanup);
         }
@@ -335,7 +452,11 @@ impl PoolRuntime {
     }
 
     /// Reports first publication and drains queues without disposing of caught payloads.
-    fn complete_failure(&self, message: &str) -> Option<PanicFailures> {
+    fn complete_failure(
+        &self,
+        message: &str,
+        lifecycle_hook: Option<RetainedLifecycleHook<'_>>,
+    ) -> Option<PanicFailures> {
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
         self.stop_workers();
@@ -359,6 +480,11 @@ impl PoolRuntime {
                 PanicFailures::accumulate(&mut failures, cleanup);
             }
         });
+        // Emit `PoolPoisoned` after terminal state is published and queues are drained,
+        // outside all locks. Hook panics are contained internally and never poison recursively.
+        if let Some(hook) = lifecycle_hook {
+            hook.notify_pool_poisoned();
+        }
         failures
     }
 
@@ -512,7 +638,7 @@ mod tests {
 
     #[test]
     fn ending_worker_binding_rejects_later_reservations() {
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
 
         runtime.begin_worker_binding();
         assert!(runtime.reserve_binding_worker());
@@ -527,7 +653,7 @@ mod tests {
         /// Identifies the original infrastructure payload before diagnostics run.
         struct OriginalFailure;
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         let state_was_ready = Arc::new(AtomicBool::new(false));
         let subscriber = InspectingSubscriber {
             runtime: Arc::clone(&runtime),
@@ -557,7 +683,7 @@ mod tests {
             }
         }
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         runtime.fail(PanicFailures::new(Box::new("primary")));
         let drops = Arc::new(AtomicUsize::new(0));
 
@@ -587,7 +713,7 @@ mod tests {
             }
         }
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         runtime.fail(PanicFailures::new(Box::new("primary")));
         let unlocked = Arc::new(AtomicBool::new(false));
         let failures = runtime.fail_for_submission(Box::new(ReentrantPayload {
