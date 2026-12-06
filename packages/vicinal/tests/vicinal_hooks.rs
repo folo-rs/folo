@@ -3,7 +3,7 @@
     reason = "This is an integration test of the public lifecycle hooks API."
 )]
 
-use std::any::type_name;
+use std::any::{Any, type_name};
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::marker::PhantomData;
@@ -1103,6 +1103,69 @@ fn pooled_lifecycle_capture_panic_preserves_claimed_submission_failure() {
         Some(&"admitted callback cause")
     );
     assert_eq!(capture_drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn admitted_callback_failure_is_published_before_final_capture_release() {
+    struct ReentrantCaptureDrop {
+        scheduler: Arc<Mutex<Option<Scheduler>>>,
+        attempted: Arc<AtomicBool>,
+        payload: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
+    }
+
+    impl Drop for ReentrantCaptureDrop {
+        fn drop(&mut self) {
+            let scheduler = self.scheduler.lock().unwrap().clone().unwrap();
+            self.attempted.store(true, Ordering::Relaxed);
+            let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).err();
+            *self.payload.lock().unwrap() = payload;
+        }
+    }
+
+    let pool_slot = Arc::new(Mutex::new(None));
+    let scheduler_slot = Arc::new(Mutex::new(None));
+    let attempted = Arc::new(AtomicBool::new(false));
+    let nested_payload = Arc::new(Mutex::new(None));
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_task(TaskEvents::ADMITTED, {
+            let pool_slot = Arc::clone(&pool_slot);
+            let capture = ReentrantCaptureDrop {
+                scheduler: Arc::clone(&scheduler_slot),
+                attempted: Arc::clone(&attempted),
+                payload: Arc::clone(&nested_payload),
+            };
+            move |event| {
+                _ = &capture;
+                if matches!(event, TaskEvent::Admitted { .. }) {
+                    drop(pool_slot.lock().unwrap().take());
+                    panic!("admitted callback failure");
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    *scheduler_slot.lock().unwrap() = Some(pool.scheduler());
+    pool_slot.lock().unwrap().replace(pool);
+    let scheduler = scheduler_slot.lock().unwrap().clone().unwrap();
+
+    let payload =
+        catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).expect_err("callback panics");
+
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"admitted callback failure")
+    );
+    assert!(attempted.load(Ordering::Relaxed));
+    assert_eq!(
+        nested_payload
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<&str>(),
+        Some(&"worker pool is poisoned")
+    );
 }
 
 #[test]

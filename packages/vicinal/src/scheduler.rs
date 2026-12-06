@@ -856,8 +856,8 @@ impl<'a> PreparedTaskHooks<'a> {
         };
 
         if was_admitted && let Some(hook) = self.admitted_hook.take() {
-            let delivery = hook.notify_admitted(self.group, self.priority, self.kind);
-            if let Some(payload) = delivery.callback {
+            let mut delivery = hook.notify_admitted(self.group, self.priority, self.kind);
+            if let Some(payload) = delivery.callback.take() {
                 match result {
                     Err(failure) => failure.promote_panic(payload),
                     Ok(_) => {
@@ -870,7 +870,7 @@ impl<'a> PreparedTaskHooks<'a> {
                     }
                 }
             }
-            if let Some(payload) = delivery.release {
+            if let Some(payload) = delivery.release() {
                 let cleanup = submission_cleanup_failure(payload);
                 if let Err(failure) = result {
                     failure.append(Some(cleanup));

@@ -335,9 +335,9 @@ impl RetainedTaskHook<'_> {
         group_id: WorkerGroupId,
         priority: TaskPriority,
         kind: TaskKind,
-    ) -> TaskHookDeliveryFailure {
+    ) -> TaskHookDelivery {
         let Some(hook) = self.hook.take() else {
-            return TaskHookDeliveryFailure::default();
+            return TaskHookDelivery::default();
         };
         let callback = catch_unwind(AssertUnwindSafe(|| {
             invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
@@ -345,8 +345,10 @@ impl RetainedTaskHook<'_> {
             });
         }))
         .err();
-        let release = catch_unwind(AssertUnwindSafe(|| drop(hook))).err();
-        TaskHookDeliveryFailure { callback, release }
+        TaskHookDelivery {
+            callback,
+            hook: Some(hook),
+        }
     }
 
     /// Releases a retained hook when admission did not occur.
@@ -356,11 +358,21 @@ impl RetainedTaskHook<'_> {
     }
 }
 
-/// Keeps called-hook and incidental release failures distinct for submission ownership.
+/// Retains the callback through failure publication, then exposes release failures separately.
 #[derive(Default)]
-pub(crate) struct TaskHookDeliveryFailure {
+pub(crate) struct TaskHookDelivery {
+    // The called callback's panic, owned by the submission failure boundary.
     pub(crate) callback: Option<Box<dyn std::any::Any + Send>>,
-    pub(crate) release: Option<Box<dyn std::any::Any + Send>>,
+    // Keeps the final capture alive until the submission failure boundary publishes poison.
+    hook: Option<TaskHook>,
+}
+
+impl TaskHookDelivery {
+    /// Releases the callback only after the caller has published any callback failure.
+    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        let hook = self.hook.take()?;
+        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
+    }
 }
 
 impl Drop for RetainedTaskHook<'_> {
