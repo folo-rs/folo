@@ -195,9 +195,9 @@ impl PoolHooks {
 
     /// Shared dispatcher for pool and worker lifecycle hooks.
     ///
-    /// Filters by lifecycle callback presence, clones the callback while holding only its slot
-    /// lock, drops the guard before constructing the event lazily, and invokes the callback
-    /// unlocked inside a panic boundary while releasing its `Arc` in a separate boundary.
+    /// Filters by lifecycle callback presence, retains the callback under its slot lock, and
+    /// releases that lock before constructing or delivering the event. The caller owns any
+    /// callback and final-capture panic boundary; this dispatcher does not catch either panic.
     fn notify_lifecycle<'a>(
         &self,
         pool_name: &'a str,
@@ -394,6 +394,12 @@ impl RetainedLifecycleHook<'_> {
         if let Some(hook) = self.hook.as_ref() {
             (hook.0)(build_event());
         }
+    }
+
+    /// Releases the reserved callback while separating capture destruction from callback use.
+    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        let hook = self.hook.take()?;
+        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
     }
 }
 

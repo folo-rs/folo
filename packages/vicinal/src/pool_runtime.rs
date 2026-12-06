@@ -482,7 +482,9 @@ impl PoolRuntime {
                     failures = PanicFailures::new(payload).promote_before(failures);
                 }
             }
-            drop(lifecycle_hook);
+            if let Some(payload) = lifecycle_hook.and_then(RetainedLifecycleHook::release) {
+                failures.append(PanicFailures::new(payload));
+            }
         }
 
         Some(failures)
@@ -525,7 +527,9 @@ impl PoolRuntime {
                     failures = PanicFailures::new(payload).promote_before(failures);
                 }
             }
-            drop(lifecycle_hook);
+            if let Some(payload) = lifecycle_hook.and_then(RetainedLifecycleHook::release) {
+                failures = PanicFailures::new(payload).promote_before(failures);
+            }
         }
 
         failures

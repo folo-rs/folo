@@ -1063,6 +1063,49 @@ fn terminal_callback_failure_precedes_synchronous_result_waker_reentry() {
 }
 
 #[test]
+fn pooled_lifecycle_capture_panic_preserves_claimed_submission_failure() {
+    struct PanickingLifecycleCapture(Arc<AtomicUsize>);
+
+    impl Drop for PanickingLifecycleCapture {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("reserved lifecycle capture destructor");
+        }
+    }
+
+    let pool_slot = Arc::new(Mutex::new(None));
+    let capture_drops = Arc::new(AtomicUsize::new(0));
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_lifecycle({
+            let pool_slot = Arc::clone(&pool_slot);
+            let capture = PanickingLifecycleCapture(Arc::clone(&capture_drops));
+            move |event| {
+                _ = &capture;
+                if matches!(event, LifecycleEvent::PoolPoisoned(_)) {
+                    drop(pool_slot.lock().unwrap().take());
+                }
+            }
+        })
+        .on_task(TaskEvents::ADMITTED, |_| panic!("admitted callback cause"))
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    pool_slot.lock().unwrap().replace(pool);
+
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        scheduler.spawn(|| 17);
+    }))
+    .unwrap_err();
+
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"admitted callback cause")
+    );
+    assert_eq!(capture_drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn admitted_callback_failure_survives_displaced_joined_result_cleanup() {
     struct PanickingCapture;
 
