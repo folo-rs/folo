@@ -515,6 +515,9 @@ fn lazy_setup_failure_happens_after_queue_admission() {
         assert!(error.is_cancel());
         assert!(!error.is_panic());
 
+        // Cancellation can wake the task before the worker finishes publishing its failure.
+        // Shutdown waits for that worker, making the original cause available to the scheduler.
+        drop(pool);
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(
             payload
