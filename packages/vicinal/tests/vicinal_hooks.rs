@@ -308,7 +308,7 @@ fn worker_leaving_panic_poisons_after_worker_accounting() {
 }
 
 #[test]
-fn pool_stopped_panic_releases_hooks_before_propagating() {
+fn pool_stopped_panic_poisons_after_releasing_hooks() {
     testing::with_watchdog(|| {
         struct ReleaseFlag(Arc<AtomicBool>);
 
@@ -331,13 +331,53 @@ fn pool_stopped_panic_releases_hooks_before_propagating() {
             .build()
             .unwrap();
 
-        let payload = catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap_err();
+        let scheduler = pool.scheduler();
+        drop(pool);
+
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"pool stopped callback panic")
         );
         assert!(released.load(Ordering::Acquire));
     });
+}
+
+#[test]
+fn pool_stopped_panic_poisons_during_outer_unwind() {
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_lifecycle(|event| {
+            if matches!(event, LifecycleEvent::PoolStopped(_)) {
+                panic!("pool stopped during outer unwind");
+            }
+        })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"pool stopped during outer unwind")
+    );
 }
 
 #[test]
@@ -667,6 +707,86 @@ fn cancelled_task_hook_panic_is_exposed_after_shutdown_drain() {
 }
 
 #[test]
+fn queued_fire_and_forget_capture_panic_poisons_during_outer_unwind() {
+    struct PanickingCapture;
+
+    impl Drop for PanickingCapture {
+        fn drop(&mut self) {
+            panic!("queued capture during outer unwind");
+        }
+    }
+
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    let capture = PanickingCapture;
+    scheduler.spawn_and_forget(move || {
+        _ = &capture;
+    });
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"queued capture during outer unwind")
+    );
+}
+
+#[test]
+fn cancelled_task_hook_panic_poisons_during_outer_unwind() {
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_task(TaskEvents::CANCELLED, |_| {
+            panic!("task hook during outer unwind");
+        })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    scheduler.spawn_and_forget(|| ());
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"task hook during outer unwind")
+    );
+}
+
+#[test]
 fn task_hook_respects_event_filter_and_none_clears_hook() {
     testing::with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -750,6 +870,106 @@ fn task_hook_callback_panic_poisons_submission() {
         drop(pool);
 
         assert_eq!(*events.lock().unwrap(), ["admitted"]);
+    });
+}
+
+#[test]
+fn cancelled_observer_and_task_hook_panics_finish_normal_cleanup() {
+    struct PanickingObserver {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Cancelled);
+            self.calls.lock().unwrap().push("observer");
+            panic!("cancelled observer panic");
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let pool = Pool::builder()
+            .worker_policy(NoWorkerPolicy)
+            .on_task(TaskEvents::CANCELLED, {
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    calls.lock().unwrap().push("hook");
+                    panic!("cancelled hook panic");
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let handle = scheduler
+            .task()
+            .observe(PanickingObserver {
+                calls: Arc::clone(&calls),
+            })
+            .spawn(|| ());
+
+        drop(pool);
+
+        assert!(block_on(handle).unwrap_err().is_cancel());
+        assert_eq!(*calls.lock().unwrap(), ["observer", "hook"]);
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"cancelled hook panic")
+        );
+    });
+}
+
+#[test]
+fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
+    struct PanickingObserver {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Returned);
+            self.calls.lock().unwrap().push("observer");
+            panic!("finished observer panic");
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let processors = SystemHardware::current().processors();
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .eager(processors)
+            .on_task(TaskEvents::FINISHED, {
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    calls.lock().unwrap().push("hook");
+                    panic!("finished hook panic");
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let handle = scheduler
+            .task()
+            .observe(PanickingObserver {
+                calls: Arc::clone(&calls),
+            })
+            .spawn(|| 7);
+
+        assert_eq!(block_on(handle).unwrap(), 7);
+        assert_eq!(*calls.lock().unwrap(), ["observer", "hook"]);
+        drop(pool);
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
     });
 }
 
@@ -1008,7 +1228,7 @@ fn abandoned_task_builder_reports_not_admitted_once() {
 }
 
 #[test]
-fn abandoned_task_builder_poisons_for_callback_and_destructor_panics() {
+fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
     struct FinishedPanicObserver {
         calls: Arc<AtomicUsize>,
     }
@@ -1078,6 +1298,42 @@ fn abandoned_task_builder_poisons_for_callback_and_destructor_panics() {
     assert_eq!(callback_calls.load(Ordering::Relaxed), 1);
     assert_eq!(destructor_calls.load(Ordering::Relaxed), 1);
     assert!(pool.is_poisoned());
+}
+
+#[test]
+fn abandoned_task_builder_callback_poisons_during_outer_unwind() {
+    struct PanickingObserver;
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            panic!("abandoned observer during outer unwind");
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _builder = scheduler.task().observe(PanickingObserver);
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    drop(pool);
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"abandoned observer during outer unwind")
+    );
 }
 
 #[test]
@@ -1484,18 +1740,115 @@ fn panicking_thread_init_drop_on_shutdown_emits_pool_poisoned_before_pool_stoppe
         .build()
         .unwrap();
 
+    let scheduler = pool.scheduler();
     drop(pool);
 
     let recorded = events.lock().unwrap();
     let poisoned_idx = recorded
         .iter()
-        .position(|e| matches!(e, RecordedLifecycle::PoolPoisoned { .. }))
+        .position(|event| matches!(event, RecordedLifecycle::PoolPoisoned { .. }))
         .unwrap();
     let stopped_idx = recorded
         .iter()
-        .position(|e| matches!(e, RecordedLifecycle::PoolStopped { .. }))
+        .position(|event| matches!(event, RecordedLifecycle::PoolStopped { .. }))
         .unwrap();
     assert!(poisoned_idx < stopped_idx);
+    drop(recorded);
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"thread_init capture drop panic")
+    );
+}
+
+#[test]
+fn initializer_destructor_poisons_during_outer_unwind() {
+    struct PanickingInitDrop;
+
+    impl Drop for PanickingInitDrop {
+        fn drop(&mut self) {
+            panic!("initializer during outer unwind");
+        }
+    }
+
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let capture = PanickingInitDrop;
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .thread_init(move || {
+            _ = &capture;
+        })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"initializer during outer unwind")
+    );
+}
+
+#[test]
+fn policy_destructor_remains_contained_during_outer_unwind() {
+    #[derive(Debug)]
+    struct PanickingPolicy;
+
+    impl WorkerPolicy for PanickingPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for PanickingPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            unreachable!("the fixture never submits work")
+        }
+    }
+
+    impl Drop for PanickingPolicy {
+        fn drop(&mut self) {
+            panic!("policy during outer unwind");
+        }
+    }
+
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(PanickingPolicy)
+        .build()
+        .unwrap();
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
 }
 
 #[test]
@@ -1748,7 +2101,7 @@ fn task_observer_started_and_finished_panics_poison_pool() {
 }
 
 #[test]
-fn task_observer_destructor_panic_poisons_after_result_delivery() {
+fn task_observer_destructor_panic_follows_worker_failure_boundary() {
     testing::with_watchdog(|| {
         struct PanickingDropObserver {
             drop_calls: Arc<AtomicUsize>,

@@ -5,7 +5,6 @@ use std::fmt::{self, Debug, Formatter};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 
 use crate::hooks::{
     GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskEvent, TaskEvents, TaskHook,
@@ -223,7 +222,7 @@ impl Debug for PoolHooks {
 ///
 /// A task acquires one snapshot during submission and reuses it for every selected worker-side
 /// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. Its
-/// retained callback destructor remains on the task's infrastructure failure boundary.
+/// retained callback destructor remains on the task's ordinary destruction boundary.
 pub(crate) struct TaskHookSnapshot {
     events: TaskEvents,
     hook: Option<TaskHook>,
@@ -367,16 +366,15 @@ pub(crate) struct RetainedLifecycleHook<'a> {
 
 impl RetainedLifecycleHook<'_> {
     /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle.
-    pub(crate) fn notify_pool_poisoned(self) {
+    pub(crate) fn notify_pool_poisoned(&self) {
         let pool_name = self.pool_name;
         self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
     }
 
     /// Builds and delivers an event outside the registry lock.
-    fn notify<'a>(mut self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
-        if let Some(hook) = self.hook.take() {
+    fn notify<'a>(&self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
+        if let Some(hook) = self.hook.as_ref() {
             (hook.0)(build_event());
-            drop(hook);
         }
     }
 }
@@ -400,10 +398,6 @@ fn invoke_task_hook<'a>(
     _pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
-    if thread::panicking() {
-        (hook.0)(build_event());
-        return;
-    }
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
         (hook.0)(build_event());
     })) {

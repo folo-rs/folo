@@ -183,23 +183,16 @@ impl PoolInner {
                 self.runtime.fail(PanicFailures::new(payload));
             }
         });
-        // Release `thread_init` before emitting `PoolStopped` and detaching lifecycle hooks so a
-        // panicking initializer capture destructor still delivers `PoolPoisoned`.
-        self.runtime.release_thread_init();
+        // Restore the established cleanup contract: initializer destruction is contained and
+        // poisons the pool. The guard still delivers `PoolStopped` and detaches hooks if other
+        // shutdown state unwinds.
         let hooks = ShutdownHookRelease::new(&self.runtime);
-        if thread::panicking() {
-            // Preserve a natural double panic while another destructor is already unwinding.
-            self.runtime.notify_pool_stopped();
-        } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-            self.runtime.notify_pool_stopped();
-        })) {
-            self.runtime.fail_for_shutdown(payload).resume();
-        }
+        self.runtime.release_thread_init();
         drop(hooks);
     }
 }
 
-/// Releases hook registrations if `PoolStopped` or its failure reporting unwinds.
+/// Delivers `PoolStopped` and releases registrations after worker participation ends.
 struct ShutdownHookRelease<'a> {
     runtime: &'a PoolRuntime,
 }
@@ -212,8 +205,16 @@ impl<'a> ShutdownHookRelease<'a> {
 
 impl Drop for ShutdownHookRelease<'_> {
     fn drop(&mut self) {
+        // `PoolStopped` is called user code. Its panic remains an infrastructure failure even
+        // when shutdown itself is already unwinding from an incidental destructor.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime.notify_pool_stopped();
+        })) {
+            self.runtime.fail(PanicFailures::new(payload));
+        }
+
         if thread::panicking() {
-            // Do not catch hook destruction during an active unwind.
+            // Incidental capture destruction follows Rust's natural double-panic behavior.
             self.runtime.release_hooks();
             return;
         }
@@ -258,9 +259,7 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_thread_init())) {
-        runtime.fail_for_shutdown(payload).resume();
-    }
+    runtime.release_thread_init();
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())) {
         runtime.fail_for_shutdown(payload).resume();
     }

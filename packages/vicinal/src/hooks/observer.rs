@@ -20,11 +20,12 @@ use crate::hooks::{TaskOutcome, WorkerEvent};
 /// (borrowing from `&self`) or `tracing::span::EnteredSpan`.
 ///
 /// Every observer passed to the task builder receives [`finished`](Self::finished) exactly once,
-/// whether the task runs, is cancelled, or is rejected before admission. Every panic from an
-/// observer method or from dropping its observer or guard is an infrastructure failure that
-/// poisons the pool. A second panic during unwinding uses Rust's normal double-panic behavior
-/// and can terminate the process. Dropping the observed task builder without spawning also
-/// reports [`TaskObserverEnd::NotAdmitted`].
+/// whether the task runs, is cancelled, or is rejected before admission. Panics from called
+/// observer methods and from destruction of observer or guard state follow the pool's
+/// infrastructure-failure boundary at the invoking task operation. A second incidental panic
+/// during unwinding uses Rust's normal double-panic behavior and can terminate the process.
+/// Dropping the observed task builder without spawning also reports
+/// [`TaskObserverEnd::NotAdmitted`].
 pub trait TaskObserver: Send + 'static {
     /// Worker-local guard held on the worker thread while the task closure executes.
     ///

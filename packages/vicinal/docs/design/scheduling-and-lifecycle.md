@@ -61,14 +61,19 @@ submission to claim the cause resumes the original panic; all other submissions 
 pool panic with a generic poisoned-pool message. This applies across scheduler clones, task
 priorities and fire-and-forget calls. A policy panic inside a submission can be reported by
 that call. A worker panic after a submission returns cannot retroactively fail the call.
-Later unrelated failures during cleanup or tracing do not replace the cause. A hook or observer
-failure raised while handling a failure is promoted according to that failure boundary.
+Later unrelated failures during cleanup or tracing do not replace the cause. A called hook or
+observer failure raised while handling a failure is promoted according to that failure boundary.
 
 Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
-take or rethrow an already-recorded cause. A `PoolStopped` callback or hook-registration
-destructor panic during that drop is owned by the shutdown boundary, poisons the pool and
-propagates after required hook cleanup finishes. A retained scheduler can report an earlier
-worker or submission cause after pool shutdown.
+take or rethrow an already-recorded cause. A `PoolStopped` callback panic during that drop poisons
+the pool through the shutdown boundary, where its cause remains claimable by a retained
+scheduler, including when pool destruction is already unwinding. Queued task and initializer
+cleanup retain their normal poison behavior during shutdown and can leave a cause claimable by
+a retained scheduler. Bound-policy cleanup runs only after the last scheduler releases the
+shared pool owner, so it cannot produce a cause for a retained scheduler to claim. A panic from
+final hook registration destruction follows that registration's cleanup boundary after required
+hook cleanup finishes. A retained scheduler can report an earlier worker or submission cause
+after pool shutdown.
 If nobody ever claims the cause, the error event is its report; destruction is not a second
 reporting channel.
 

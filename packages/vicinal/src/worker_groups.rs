@@ -468,8 +468,15 @@ impl<'a> DeferredGroupAddedGuard<'a> {
     pub(crate) fn finish(mut self) {
         self.finished = true;
         let pending = self.remove_frame(false);
-        for entry in pending {
+        let mut pending = pending.into_iter();
+        for entry in pending.by_ref() {
             entry.state.notify_group_added(&entry.runtime, entry.id);
+            if entry.runtime.is_poisoned() {
+                for remaining in pending {
+                    remaining.state.abort_deferred_group_added();
+                }
+                break;
+            }
         }
     }
 

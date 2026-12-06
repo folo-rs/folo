@@ -18,7 +18,7 @@ use crate::hooks::{
 };
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
 use crate::worker_policy::WorkerGroupId;
-use crate::{PoolRuntime, TaskError, discard_panic, extract_panic_message};
+use crate::{PanicFailures, PoolRuntime, TaskError, discard_panic, extract_panic_message};
 
 /// Groups task execution and panic-disposal diagnostics under the task owner.
 pub(crate) const TASK_LOG_TARGET: &str = module_path!();
@@ -246,15 +246,18 @@ struct PendingCompletion<B: ObservedBody> {
 
 /// Keeps post-observer hook delivery and result completion attached after body execution.
 struct PendingTerminal<B: ObservedBody> {
+    runtime: Arc<PoolRuntime>,
     completion: Option<PendingCompletion<B>>,
     task_hook: Option<TaskHookSnapshot>,
     group_id: WorkerGroupId,
     priority: TaskPriority,
     outcome: TaskOutcome,
+    finished: bool,
 }
 
 impl<B: ObservedBody> PendingTerminal<B> {
     fn new(
+        runtime: Arc<PoolRuntime>,
         completion: B::Completion,
         task_hook: Option<TaskHookSnapshot>,
         group_id: WorkerGroupId,
@@ -262,27 +265,83 @@ impl<B: ObservedBody> PendingTerminal<B> {
         outcome: TaskOutcome,
     ) -> Self {
         Self {
+            runtime,
             completion: Some(PendingCompletion::new(completion)),
             task_hook,
             group_id,
             priority,
             outcome,
+            finished: false,
         }
     }
 
-    fn finish(self) {
-        drop(self);
+    fn finish(mut self, observer_failure: Option<PanicFailures>) {
+        self.finished = true;
+
+        let hook_failure = self.task_hook.as_ref().and_then(|hook| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
+            }))
+            .err()
+            .map(PanicFailures::new)
+        });
+        let callback_failure = combine_callback_failures(hook_failure, observer_failure);
+
+        let hook_release_failure = self
+            .task_hook
+            .take()
+            .and_then(catch_release_failure)
+            .map(PanicFailures::new);
+        let completion_failure = self
+            .completion
+            .take()
+            .and_then(|completion| {
+                panic::catch_unwind(AssertUnwindSafe(|| completion.finish())).err()
+            })
+            .map(PanicFailures::new);
+
+        finish_cleanup_failures(
+            &self.runtime,
+            callback_failure,
+            hook_release_failure,
+            completion_failure,
+        );
     }
 }
 
 impl<B: ObservedBody> Drop for PendingTerminal<B> {
     fn drop(&mut self) {
-        if let Some(hook) = self.task_hook.take() {
-            hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
+        if self.finished {
+            return;
         }
-        if let Some(completion) = self.completion.take() {
-            completion.finish();
-        }
+
+        let hook_failure = self.task_hook.as_ref().and_then(|hook| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
+            }))
+            .err()
+            .map(PanicFailures::new)
+        });
+        let callback_failure = combine_callback_failures(hook_failure, None);
+
+        let hook_release_failure = self
+            .task_hook
+            .take()
+            .and_then(catch_release_failure)
+            .map(PanicFailures::new);
+        let completion_failure = self
+            .completion
+            .take()
+            .and_then(|completion| {
+                panic::catch_unwind(AssertUnwindSafe(|| completion.finish())).err()
+            })
+            .map(PanicFailures::new);
+        finish_cleanup_failures(
+            &self.runtime,
+            callback_failure,
+            hook_release_failure,
+            completion_failure,
+        );
     }
 }
 
@@ -315,37 +374,95 @@ struct PendingCancellation<B: ObservedBody> {
 
 /// Runs outer cancellation observation and result cancellation after the observer fails.
 struct PendingAdmittedCancellation<B: ObservedBody> {
-    _body: PendingCancellation<B>,
+    runtime: Arc<PoolRuntime>,
+    body: Option<PendingCancellation<B>>,
     task_hook: Option<TaskHookSnapshot>,
     group_id: WorkerGroupId,
     priority: TaskPriority,
+    finished: bool,
 }
 
 impl<B: ObservedBody> PendingAdmittedCancellation<B> {
     fn new(
+        runtime: Arc<PoolRuntime>,
         body: B,
         task_hook: Option<TaskHookSnapshot>,
         group_id: WorkerGroupId,
         priority: TaskPriority,
     ) -> Self {
         Self {
-            _body: PendingCancellation::new(body),
+            runtime,
+            body: Some(PendingCancellation::new(body)),
             task_hook,
             group_id,
             priority,
+            finished: false,
         }
     }
 
-    fn finish(self) {
-        drop(self);
+    fn finish(mut self, observer_failure: Option<PanicFailures>) {
+        self.finished = true;
+
+        let hook_failure = self.task_hook.as_ref().and_then(|hook| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                hook.notify_cancelled(self.group_id, self.priority, B::KIND);
+            }))
+            .err()
+            .map(PanicFailures::new)
+        });
+        let callback_failure = combine_callback_failures(hook_failure, observer_failure);
+
+        let hook_release_failure = self
+            .task_hook
+            .take()
+            .and_then(catch_release_failure)
+            .map(PanicFailures::new);
+        let cancellation_failure = self
+            .body
+            .take()
+            .and_then(|body| panic::catch_unwind(AssertUnwindSafe(|| body.cancel())).err())
+            .map(PanicFailures::new);
+
+        finish_cleanup_failures(
+            &self.runtime,
+            callback_failure,
+            hook_release_failure,
+            cancellation_failure,
+        );
     }
 }
 
 impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
     fn drop(&mut self) {
-        if let Some(hook) = self.task_hook.take() {
-            hook.notify_cancelled(self.group_id, self.priority, B::KIND);
+        if self.finished {
+            return;
         }
+
+        let hook_failure = self.task_hook.as_ref().and_then(|hook| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                hook.notify_cancelled(self.group_id, self.priority, B::KIND);
+            }))
+            .err()
+            .map(PanicFailures::new)
+        });
+        let callback_failure = combine_callback_failures(hook_failure, None);
+
+        let hook_release_failure = self
+            .task_hook
+            .take()
+            .and_then(catch_release_failure)
+            .map(PanicFailures::new);
+        let cancellation_failure = self
+            .body
+            .take()
+            .and_then(|body| panic::catch_unwind(AssertUnwindSafe(|| body.cancel())).err())
+            .map(PanicFailures::new);
+        finish_cleanup_failures(
+            &self.runtime,
+            callback_failure,
+            hook_release_failure,
+            cancellation_failure,
+        );
     }
 }
 
@@ -366,6 +483,48 @@ impl<B: ObservedBody> Drop for PendingCancellation<B> {
         if let Some(body) = self.body.take() {
             body.cancel();
         }
+    }
+}
+
+fn combine_callback_failures(
+    hook_failure: Option<PanicFailures>,
+    observer_failure: Option<PanicFailures>,
+) -> Option<PanicFailures> {
+    match (hook_failure, observer_failure) {
+        (Some(hook), Some(observer)) => Some(hook.promote_before(observer)),
+        (Some(hook), None) => Some(hook),
+        (None, observer) => observer,
+    }
+}
+
+fn catch_release_failure<T>(value: T) -> Option<Box<dyn Any + Send>> {
+    panic::catch_unwind(AssertUnwindSafe(|| drop(value))).err()
+}
+
+fn finish_cleanup_failures(
+    runtime: &PoolRuntime,
+    callback_failure: Option<PanicFailures>,
+    primary_cleanup: Option<PanicFailures>,
+    secondary_cleanup: Option<PanicFailures>,
+) {
+    let cleanup_failure = match (primary_cleanup, secondary_cleanup) {
+        (Some(mut primary), Some(secondary)) => {
+            primary.append(secondary);
+            Some(primary)
+        }
+        (Some(primary), None) | (None, Some(primary)) => Some(primary),
+        (None, None) => None,
+    };
+
+    if let Some(callback_failure) = callback_failure {
+        if cleanup_failure.is_some() || std::thread::panicking() {
+            runtime.fail(callback_failure);
+        } else {
+            callback_failure.resume();
+        }
+    }
+    if let Some(cleanup_failure) = cleanup_failure {
+        cleanup_failure.resume();
     }
 }
 
@@ -502,6 +661,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
             let (outcome, completion) = body.run();
             *this.execution_outcome = Some(outcome);
             *this.terminal = Some(PendingTerminal::new(
+                Arc::clone(this.runtime),
                 completion,
                 this.task_hook.take(),
                 *this.group_id,
@@ -534,11 +694,15 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
 
         // LIFO teardown: observer guard already dropped, then `observer.finished()` inner,
         // then flat `on_task(Finished)` outer.
-        if let Some(observer) = this.observer.take() {
-            this.runtime
-                .run_observation_finished(observer, TaskObserverEnd::from(outcome));
-        }
-        terminal.finish();
+        let observer_failure = this.observer.take().and_then(|observer| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                this.runtime
+                    .run_observation_finished(observer, TaskObserverEnd::from(outcome));
+            }))
+            .err()
+            .map(PanicFailures::new)
+        });
+        terminal.finish(observer_failure);
 
         if let Err(payload) = metric_result {
             panic::resume_unwind(payload);
@@ -559,39 +723,69 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         let terminal = this.terminal.take();
-        if this.body.is_none()
+        let observer_failure = if this.body.is_none()
             && let (Some(observer), Some(outcome)) =
                 (this.observer.take(), this.execution_outcome.take())
         {
-            this.runtime
-                .run_observation_finished(observer, TaskObserverEnd::from(outcome));
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                this.runtime
+                    .run_observation_finished(observer, TaskObserverEnd::from(outcome));
+            }))
+            .err()
+            .map(PanicFailures::new)
+        } else {
+            None
+        };
+        if let Some(terminal) = terminal {
+            terminal.finish(observer_failure);
+        } else if let Some(failures) = observer_failure {
+            finish_cleanup_failures(this.runtime, Some(failures), None, None);
         }
-        drop(terminal);
         if let Some(body) = this.body.take() {
             if *this.admitted {
                 let body = PendingAdmittedCancellation::new(
+                    Arc::clone(this.runtime),
                     body,
                     this.task_hook.take(),
                     *this.group_id,
                     *this.priority,
                 );
-                if let Some(observer) = this.observer.take() {
-                    this.runtime
-                        .run_observation_finished(observer, TaskObserverEnd::Cancelled);
-                }
-                body.finish();
+                let observer_failure = this.observer.take().and_then(|observer| {
+                    panic::catch_unwind(AssertUnwindSafe(|| {
+                        this.runtime
+                            .run_observation_finished(observer, TaskObserverEnd::Cancelled);
+                    }))
+                    .err()
+                    .map(PanicFailures::new)
+                });
+                body.finish(observer_failure);
             } else {
                 let body = PendingCancellation::<B>::new(body);
-                if let Some(observer) = this.observer.take() {
-                    this.runtime
-                        .run_observation_finished(observer, TaskObserverEnd::NotAdmitted);
-                }
-                // Release the unused callback before `body.cancel()` so a capture destructor cannot
-                // unwind into an uncontained hook drop.
-                if let Some(hook) = this.task_hook.take() {
-                    drop(hook);
-                }
-                body.cancel();
+                let observer_failure = this.observer.take().and_then(|observer| {
+                    panic::catch_unwind(AssertUnwindSafe(|| {
+                        this.runtime
+                            .run_observation_finished(observer, TaskObserverEnd::NotAdmitted);
+                    }))
+                    .err()
+                    .map(PanicFailures::new)
+                });
+                let callback_failure = combine_callback_failures(None, observer_failure);
+                // Release the unused callback before cancellation, preserving the task's original
+                // ownership order so a capture destructor cannot skip the later body cleanup.
+                let hook_release_failure = this
+                    .task_hook
+                    .take()
+                    .and_then(catch_release_failure)
+                    .map(PanicFailures::new);
+                let cancellation_failure = panic::catch_unwind(AssertUnwindSafe(|| body.cancel()))
+                    .err()
+                    .map(PanicFailures::new);
+                finish_cleanup_failures(
+                    this.runtime,
+                    callback_failure,
+                    hook_release_failure,
+                    cancellation_failure,
+                );
             }
         }
         if let Some(hook) = this.task_hook.take() {
@@ -730,7 +924,9 @@ mod tests {
     use plurality::MultiPool;
 
     use super::*;
+    use crate::hooks::{PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
     use crate::pool_inner::OnDrop;
+    use crate::worker_policy::WorkerGroups;
 
     /// Makes capacity growth observable after live tasks fill an initial chunk.
     const TEST_CHUNK_SIZE: u32 = 2;
@@ -813,6 +1009,142 @@ mod tests {
 
         assert!(error.is_cancel());
         assert_eq!(error.into_body().unwrap()(), "owned task capture");
+    }
+
+    #[test]
+    fn not_admitted_releases_hook_before_cancelling_body() {
+        struct PanickingHookCapture;
+
+        impl Drop for PanickingHookCapture {
+            fn drop(&mut self) {
+                panic!("hook capture destructor");
+            }
+        }
+
+        let capture = PanickingHookCapture;
+        let callback: Arc<dyn Fn(TaskEvent<'_>) + Send + Sync> =
+            Arc::new(move |_: TaskEvent<'_>| {
+                _ = &capture;
+            });
+        let hook = AssertUnwindSafe(callback);
+        let runtime = PoolRuntime::new(
+            0,
+            "not-admitted-cleanup".to_owned(),
+            None,
+            PoolHooksConfig {
+                task: TaskHookConfig::new(TaskEvents::FINISHED, hook),
+                ..PoolHooksConfig::default()
+            },
+        );
+        let snapshot = runtime
+            .retain_task_hook_snapshot()
+            .expect("configured task hook provides a snapshot");
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let group_id = groups.add("not-admitted-cleanup").id();
+        runtime.release_hooks();
+
+        let body_dropped = Arc::new(AtomicBool::new(false));
+        let body = OnDrop(Some(Box::new({
+            let body_dropped = Arc::clone(&body_dropped);
+            move || body_dropped.store(true, Ordering::Release)
+        })));
+        let task = {
+            move || {
+                _ = &body;
+            }
+        };
+        let wrapped = wrap_task_and_forget_with_hooks(
+            task,
+            CLOCK.with_borrow_mut(Clock::now),
+            Arc::clone(&runtime),
+            group_id,
+            TaskPriority::Regular,
+            Some(snapshot),
+        );
+
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| drop(wrapped))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"hook capture destructor")
+        );
+        assert!(body_dropped.load(Ordering::Acquire));
+        assert!(!runtime.is_poisoned());
+    }
+
+    #[test]
+    fn terminal_callback_failure_survives_separate_capture_destructor_panic() {
+        struct TestBody;
+
+        impl ObservedBody for TestBody {
+            const KIND: TaskKind = TaskKind::FireAndForget;
+            type Completion = Arc<AtomicBool>;
+
+            fn run(self) -> (TaskOutcome, Self::Completion) {
+                unreachable!("the fixture prepares terminal state directly");
+            }
+
+            fn finish(completion: Self::Completion) {
+                completion.store(true, Ordering::Release);
+            }
+
+            fn cancel(self) {
+                unreachable!("the fixture executes terminal completion");
+            }
+        }
+
+        struct PanickingHookCapture;
+
+        impl Drop for PanickingHookCapture {
+            fn drop(&mut self) {
+                panic!("terminal hook capture destructor");
+            }
+        }
+
+        let capture = PanickingHookCapture;
+        let callback: Arc<dyn Fn(TaskEvent<'_>) + Send + Sync> =
+            Arc::new(move |_: TaskEvent<'_>| -> () {
+                _ = &capture;
+                panic!("terminal callback");
+            });
+        let hook = AssertUnwindSafe(callback);
+        let runtime = PoolRuntime::new(
+            0,
+            "terminal-cleanup".to_owned(),
+            None,
+            PoolHooksConfig {
+                task: TaskHookConfig::new(TaskEvents::FINISHED, hook),
+                ..PoolHooksConfig::default()
+            },
+        );
+        let snapshot = runtime
+            .retain_task_hook_snapshot()
+            .expect("configured task hook provides a snapshot");
+        runtime.release_hooks();
+        let completed = Arc::new(AtomicBool::new(false));
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let group_id = groups.add("terminal-cleanup").id();
+        let terminal = PendingTerminal::<TestBody>::new(
+            Arc::clone(&runtime),
+            Arc::clone(&completed),
+            Some(snapshot),
+            group_id,
+            TaskPriority::Regular,
+            TaskOutcome::Returned,
+        );
+
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| terminal.finish(None))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"terminal hook capture destructor")
+        );
+        assert!(completed.load(Ordering::Acquire));
+        let failure = runtime
+            .take_failure()
+            .expect("callback panic poisons independently of capture destruction");
+        assert_eq!(
+            failure.primary().downcast_ref::<&str>(),
+            Some(&"terminal callback")
+        );
     }
 
     #[test]

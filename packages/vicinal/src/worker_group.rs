@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -616,10 +615,7 @@ impl Drop for WorkerExitGuard<'_> {
         if self.phase == WorkerExitPhase::Ready {
             // Emit before `mark_worker_finished` / `end_worker` so shutdown barriers do not
             // unblock until every ready worker has reported leaving.
-            if thread::panicking() {
-                // A second callback panic must remain a natural double panic.
-                self.group.runtime.notify_worker_leaving(self.group.id);
-            } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                 self.group.runtime.notify_worker_leaving(self.group.id);
             })) {
                 let failures = PanicFailures::new(payload);
@@ -804,18 +800,12 @@ impl WorkerGroupState {
             *state = GroupAddedState::Notifying;
         }
         let mut completion = GroupAddedCompletion::new(self);
-        if thread::panicking() {
-            runtime.notify_group_added(id);
-            completion.finish();
-            return;
-        }
         match catch_unwind(AssertUnwindSafe(|| runtime.notify_group_added(id))) {
             Ok(()) => completion.finish(),
             Err(payload) => {
                 // Shutdown wakes the waiting workers. Publish poison first so their exit
                 // diagnostics and update destructors cannot reenter an accepting scheduler.
                 runtime.fail(PanicFailures::new(payload));
-                panic!("worker group lifecycle notification failed");
             }
         }
     }

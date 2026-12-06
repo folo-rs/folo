@@ -8,11 +8,11 @@ a setter replace the previously configured callback (last setter wins).
 
 ## Design tenets
 
-* **Infrastructure failure boundary.** Hook callbacks and per-task observers do not change task
-  routing or task-body outcomes directly. Any callback or observer method panic, including
-  destruction of a callback capture, observer, or guard, is an infrastructure failure and
-  poisons the pool through the invoking boundary. A second panic during unwinding uses Rust's
-  normal double-panic behavior and can terminate the process; Vicinal does not suppress it.
+* **Infrastructure failure boundary.** Hook callbacks and per-task observer methods do not change
+  task routing or task-body outcomes directly. A panic from invoking one is an infrastructure
+  failure and poisons the pool through the invoking boundary. Destructor panics are not callback
+  invocations: they use the cleanup boundary that owns the capture, observer or guard. That
+  boundary retains the established poison and propagation behavior.
 * **No extra per-task wrapping when unused.** Pools without execution-side task hooks or
   per-task observers use the standard task path without extra per-task allocation or wrapping.
 * **Vicinal holds no internal locks during user callbacks.** Vicinal releases its queue,
@@ -89,9 +89,10 @@ can wrap `Scheduler` and add the observer in that wrapper.
   tasks rejected during shutdown, poisoning, routing, or setup. Dropping the observed task
   builder before spawning also counts as `NotAdmitted`.
 
-Observer failures do not become task-body `Panicked` outcomes. The task wrapper still delivers an
-available joined result or cancellation when possible, then publishes the observer failure as the
-pool's infrastructure cause.
+Called observer method failures do not become task-body `Panicked` outcomes. The task wrapper
+still delivers an available joined result or cancellation when possible, then publishes the
+observer failure as the pool's infrastructure cause. Dropping observer or guard state follows
+the same task cleanup boundary, but is destruction rather than another observer callback.
 
 When both `on_task` and a task-specific observer are active during execution, `on_task(Started)`
 runs before `observer.started()`. After execution, the worker-local guard drops, then

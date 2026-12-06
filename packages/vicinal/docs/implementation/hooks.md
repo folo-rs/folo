@@ -65,38 +65,42 @@ or checks the pool's primary failure before disposing this preparation. Observer
 already handling. Joined clean-shutdown rejection rents its result channel first, then reports
 `NotAdmitted` before recovering the body into the cancellation error.
 `ObservedTaskBuilder` similarly owns its pending observer until transfer and reports
-`NotAdmitted` from `Drop` when the caller abandons it. Normal callback or destructor panics poison
-the runtime and then propagate to that caller.
+`NotAdmitted` from `Drop` when the caller abandons it. Called callback panics poison the runtime and
+then propagate to that caller. Observer destructor panics remain subject to the task operation's
+established cleanup boundary rather than being treated as another called observer method.
 
-Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Observer
-methods, observer destructors and guard destructors instead remain infrastructure panics. If a
-guard fails after body execution, the wrapper records the body's outcome and still delivers
-`observer.finished(Returned | Panicked)` from task cleanup. A second panic during that unwind
-uses Rust's normal double-panic behavior.
+Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Panics from
+called observer methods remain infrastructure failures. Observer and guard destructor panics
+retain the cleanup boundary's established infrastructure behavior. If a guard fails after body
+execution, the wrapper records the body's outcome and still delivers `observer.finished(Returned | Panicked)`
+from task cleanup. A second panic during that unwind uses Rust's normal double-panic behavior.
 
 ## Panic routing and callback release
 
 Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
 invoke them after releasing the mutex. `ObservedTask` instead captures one task-hook snapshot at
 submission and borrows its `Arc` for selected execution and cancellation events. Callback bodies
-and final `Arc` releases run outside registry and queue locks. Their panics reach the owning
-submission, worker, construction or shutdown boundary, which publishes the payload as an
-infrastructure failure. `PoolPoisoned` reporting catches a callback panic only to promote it above
+and final `Arc` releases run outside registry and queue locks. A called callback panic reaches the
+owning submission, worker, construction or shutdown boundary, which publishes it as an
+infrastructure failure. Destructor panics instead follow that boundary's normal destruction
+behavior. `PoolPoisoned` reporting catches a callback panic only to promote it above
 the failure that caused recursive notification, then retains it for the next eligible claim.
 The runtime marks that failure `Publishing` until cleanup and notification finish, so reentrant
 submissions cannot take the payload partway through reporting.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
 their respective slot mutexes, then drops each detached callback without a panic boundary around
-both slots. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`,
-`release_thread_init()` runs first so a panicking initializer destructor still emits
-`PoolPoisoned`, followed by `notify_pool_stopped()` and `release_hooks()`. On infrastructure
+both slots. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`, a guard owns
+`notify_pool_stopped()` and `release_hooks()` while `release_thread_init()` runs before them.
+Called `PoolStopped` failures poison the pool, including while another shutdown action is
+unwinding. Final hook-capture destruction retains its existing release behavior: outside another
+unwind, shutdown claims and propagates it; during an outer unwind, its panic follows Rust's normal
+double-panic behavior. The guard still performs the remaining lifecycle cleanup. On infrastructure
 failure, `PoolRuntime::fail` and `fail_for_submission` retain the lifecycle callback before
 publishing `poisoned = true` so concurrent shutdown cannot detach `PoolPoisoned` in between.
-An RAII shutdown release guard completes hook detachment if `PoolStopped` unwinds. It claims
-shutdown-owned panic state before resuming, so a retained scheduler cannot steal that payload
-between notification and hook release. On failed builds, `runtime_build_error()` calls
-`release_thread_init()` before `release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
+An RAII shutdown release guard completes hook detachment if another shutdown action unwinds.
+Failed construction releases `thread_init`, then releases hooks through the build-error boundary;
+`PoolInner::drop()` acts as a final safety net.
 
 Vicinal catches infrastructure panics only to perform required ownership and synchronization
 cleanup before re-propagating or retaining them. It never suppresses a naturally occurring second

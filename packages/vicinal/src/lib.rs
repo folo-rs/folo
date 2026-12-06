@@ -104,10 +104,10 @@
 //! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
 //! finish. The first submission to claim the failure resumes the original panic payload; later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
-//! `Scheduler::spawn*` variant shares this claim. Dropping the pool propagates a `PoolStopped`
-//! callback or hook-destructor panic after completing required hook cleanup; it does not rethrow an
-//! earlier worker or submission cause. A task panic remains a task result and does not poison the
-//! pool.
+//! `Scheduler::spawn*` variant shares this claim. Dropping the pool continues normal cleanup
+//! poisoning for queued tasks, initialization state and bound policies. `PoolStopped` panics also
+//! poison even during destruction. Destruction does not rethrow an earlier worker or submission
+//! cause. Task panics remain task results and do not poison the pool.
 //!
 //! # Inspecting a pool
 //!

@@ -105,11 +105,12 @@ Task wrappers separately catch user-task panics, keeping them out of the infrast
 boundary. Workers check the pool-wide stop flag before task execution, rather than waiting
 for the group signal scan to reach their group.
 
-Hook and observer callback panics enter the same infrastructure boundary. A group-start
+Panics from called hooks and observer methods enter the same infrastructure boundary. A group-start
 coordination guard completes `GroupAdded` state even when notification unwinds. Worker exit
 accounting uses a separate RAII guard so a `WorkerLeaving` failure cannot leave the shutdown
 waiter stranded. Terminal result and cancellation guards preserve joined channel delivery before
-the worker publishes the callback or destructor failure.
+the worker publishes a called callback failure; destructor failure follows its owning cleanup
+boundary.
 
 The first infrastructure failure records its original payload and closes admission as a single
 decision with respect to submissions. Do this before tracing, dropping captures or waking code
@@ -137,8 +138,12 @@ queue lock. A group created by a retained scheduler after clean shutdown is term
 cannot start workers or retain work. Poisoned pools reject group creation entirely.
 Draining pops tasks under the queue lock and destroys them outside it; reentrant callbacks
 observe the terminal pool state. A cleanup panic can itself be the first cause of poisoning.
-Contain cleanup failures so shutdown still drains other work, waits for participating workers
-and does not unwind out of `Pool::drop()`, including during an outer unwind. Dispose of an
+Contain queue-cleanup failures so shutdown still drains other work and waits for participating
+workers, including when pool destruction is already unwinding. Queued capture and initializer
+destruction retain their established infrastructure-poison behavior rather than turning into an
+unrelated shutdown outcome. Bound-policy destruction also poisons, but it occurs only when the
+last scheduler and pool owner release the shared inner owner, so a retained scheduler cannot
+claim that failure. Dispose of an
 unclaimed payload outside locks when the last owner goes away; guard against its destructor
 panicking without recursively invoking a failing diagnostic subscriber or destructor.
 Exceptional payload disposal has a finite attempt budget. A destructor can always produce
@@ -147,10 +152,11 @@ running an unbounded chain. Ordinary terminating chains still release their capt
 Clean shutdown permits retained schedulers to cancel submissions normally. Poisoning
 takes precedence over shutdown, permanently rejecting every submission with a panic.
 
-Hook release during `Pool::drop` is the exception to converting every cleanup panic into retained
-state. The shutdown boundary claims a `PoolStopped` callback or final hook-destructor payload
-before diagnostics can let another submission see it, releases remaining hook slots, and then
-propagates that owned panic.
+During hook release, `PoolStopped` callback failure follows the ordinary infrastructure boundary
+and remains pool poison even during an outer unwind. Final hook-destructor failure follows its
+registration cleanup boundary: it is propagated and claimed when shutdown is not already
+unwinding, while an existing unwind preserves Rust's natural double-panic behavior. The shutdown
+release guard still detaches all remaining registrations.
 
 ## Mutation-test termination
 

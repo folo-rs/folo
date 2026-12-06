@@ -17,10 +17,10 @@ use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
 use crate::worker_policy::WorkerGroupId;
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, PoolRuntime, TaskAdmissionTracking,
-    TaskResult, VicinalTask, WorkerGroupState, cancel_joined_task, init_task, wrap_task,
-    wrap_task_and_forget, wrap_task_and_forget_with_hooks, wrap_task_and_forget_with_observer,
-    wrap_task_with_hooks, wrap_task_with_observer,
+    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PanicFailures, PoolInner, PoolRuntime,
+    TaskAdmissionTracking, TaskResult, VicinalTask, WorkerGroupState, cancel_joined_task,
+    init_task, wrap_task, wrap_task_and_forget, wrap_task_and_forget_with_hooks,
+    wrap_task_and_forget_with_observer, wrap_task_with_hooks, wrap_task_with_observer,
 };
 
 /// A handle for spawning tasks on a [`Pool`][crate::Pool].
@@ -678,22 +678,20 @@ impl<O: TaskObserver> Debug for ObservedTaskBuilder<'_, O> {
 
 impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
     fn drop(&mut self) {
-        if let Some(observer) = self.observer.take() {
+        if let Some(observer) = self.observer.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                self.scheduler.inner.runtime.run_observation_finished(
+                    InlineTaskObserver::new(observer),
+                    TaskObserverEnd::NotAdmitted,
+                );
+            }))
+        {
             if thread::panicking() {
-                // Dropping an abandoned builder during another unwind must preserve double panic.
-                self.scheduler.inner.runtime.run_observation_finished(
-                    InlineTaskObserver::new(observer),
-                    TaskObserverEnd::NotAdmitted,
-                );
-                return;
-            }
-
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                self.scheduler.inner.runtime.run_observation_finished(
-                    InlineTaskObserver::new(observer),
-                    TaskObserverEnd::NotAdmitted,
-                );
-            })) {
+                self.scheduler
+                    .inner
+                    .runtime
+                    .fail(PanicFailures::new(payload));
+            } else {
                 self.scheduler
                     .inner
                     .runtime

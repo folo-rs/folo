@@ -50,8 +50,12 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// An infrastructure failure stops and permanently poisons the entire pool. The first scheduler
 /// submission to claim it resumes the original panic payload; subsequent submissions
 /// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
-/// available after the pool owner is dropped. Pool destruction reports cleanup failures but never
-/// propagates their panics.
+/// available after the pool owner is dropped. Queued task and initializer cleanup continue to
+/// poison through shutdown, and a retained scheduler can claim that cause. Bound-policy
+/// cleanup occurs only when the last pool handle, including every scheduler, releases its
+/// shared owner, so no retained scheduler can claim a policy-destructor failure.
+/// Hook and observer callback and destructor behavior follows the contracts on their
+/// registration and observation APIs.
 ///
 /// To ensure all tasks complete, await their join handles before dropping the pool.
 ///
@@ -297,11 +301,12 @@ impl PoolBuilder {
     /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
     /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
     ///
-    /// A callback or callback-capture destructor panic is an infrastructure failure that poisons
-    /// the pool through the owning lifecycle boundary. Shutdown
-    /// detaches the registration after [`LifecycleEvent::PoolStopped`] is delivered, or when
-    /// [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it alive; captures retained
-    /// by an in-flight or reserved delivery are destroyed when that delivery finishes.
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
+    /// the registration after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
+    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
+    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
+    /// propagate.
     ///
     /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work submitted to its new
     /// group. A callback running on a worker must not synchronously shut down its own pool.
@@ -321,12 +326,12 @@ impl PoolBuilder {
     /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
     /// task event callbacks and clears any previously configured task hook.
     ///
-    /// A callback or callback-capture destructor panic is an infrastructure failure that poisons
-    /// the pool through the owning submission or worker boundary. Shutdown detaches the
-    /// registration after [`LifecycleEvent::PoolStopped`]
-    /// is delivered, or when [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it
-    /// alive; captures retained by an in-flight or reserved delivery are destroyed when that
-    /// delivery finishes.
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
+    /// the registration after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
+    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
+    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
+    /// propagate.
     ///
     /// By default, no task hook is configured. Repeated calls replace the callback and mask.
     #[must_use]

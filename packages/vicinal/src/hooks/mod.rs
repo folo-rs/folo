@@ -1,9 +1,9 @@
 //! Lifecycle hooks for observing pool, worker, and task transitions.
 //!
 //! Configure hooks on [`PoolBuilder`](crate::PoolBuilder) before building a pool.
-//! Hook failures are infrastructure failures. Callback and capture-destructor panics poison the
-//! pool through the invoking lifecycle boundary. A second panic during unwinding follows Rust's
-//! normal double-panic behavior; Vicinal does not suppress it.
+//! Panics from called hook callbacks are infrastructure failures and poison the pool through the
+//! invoking lifecycle boundary. Capture destruction follows its cleanup boundary rather than
+//! being treated as a callback invocation.
 
 mod lifecycle;
 mod observer;

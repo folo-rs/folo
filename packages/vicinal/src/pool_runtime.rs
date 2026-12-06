@@ -9,12 +9,11 @@ use std::panic::panic_any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, Result as ThreadResult};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::Result as ThreadResult;
 
 use events_once::EventLake;
 use tracing::error;
@@ -175,12 +174,6 @@ impl PoolRuntime {
         observer: O,
         outcome: TaskObserverEnd,
     ) {
-        if thread::panicking() {
-            // Preserve a naturally occurring double panic from the consuming observer call.
-            observer.finished(&self.pool_name, outcome);
-            return;
-        }
-
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             observer.finished(&self.pool_name, outcome);
         })) {
@@ -362,7 +355,7 @@ impl PoolRuntime {
     /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) -> bool {
         let failures = unwrap_hook_failures(failures);
-        let (message, lifecycle_hook) = {
+        let (message, mut lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             if !matches!(*failure, FailureState::Vacant) {
                 drop(failure);
@@ -378,19 +371,15 @@ impl PoolRuntime {
             (message, lifecycle_hook)
         };
 
-        if thread::panicking() {
-            // A recursive `PoolPoisoned` failure during another unwind must remain a double panic.
-            self.finish_failure_publication(self.complete_failure(&message, lifecycle_hook), false);
-        } else {
-            match catch_unwind(AssertUnwindSafe(|| {
-                self.complete_failure(&message, lifecycle_hook)
-            })) {
-                Ok(cleanup) => self.finish_failure_publication(cleanup, false),
-                Err(payload) => {
-                    self.finish_failure_publication(Some(PanicFailures::new(payload)), true);
-                }
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.complete_failure(&message, lifecycle_hook.as_mut())
+        })) {
+            Ok(cleanup) => self.finish_failure_publication(cleanup, false),
+            Err(payload) => {
+                self.finish_failure_publication(Some(PanicFailures::new(payload)), true);
             }
         }
+        drop(lifecycle_hook);
         true
     }
 
@@ -448,7 +437,7 @@ impl PoolRuntime {
             Err(payload) => payload,
         };
         let payload = unwrap_hook_payload(payload);
-        let (mut failures, message, lifecycle_hook) = {
+        let (mut failures, message, mut lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
@@ -482,7 +471,7 @@ impl PoolRuntime {
 
         if let Some(message) = message {
             match catch_unwind(AssertUnwindSafe(|| {
-                self.complete_failure(&message, lifecycle_hook)
+                self.complete_failure(&message, lifecycle_hook.as_mut())
             })) {
                 Ok(Some(cleanup)) => append_reported_cleanup(&mut failures, cleanup),
                 Ok(None) => {}
@@ -490,6 +479,7 @@ impl PoolRuntime {
                     failures = PanicFailures::new(payload).promote_before(failures);
                 }
             }
+            drop(lifecycle_hook);
         }
 
         Some(failures)
@@ -498,7 +488,7 @@ impl PoolRuntime {
     /// Claims a shutdown cleanup panic so reentrant submission cannot steal its payload.
     pub(crate) fn fail_for_shutdown(&self, payload: Box<dyn Any + Send>) -> PanicFailures {
         let payload = unwrap_hook_payload(payload);
-        let (mut failures, message, lifecycle_hook) = {
+        let (mut failures, message, mut lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
@@ -524,7 +514,7 @@ impl PoolRuntime {
 
         if let Some(message) = message {
             match catch_unwind(AssertUnwindSafe(|| {
-                self.complete_failure(&message, lifecycle_hook)
+                self.complete_failure(&message, lifecycle_hook.as_mut())
             })) {
                 Ok(Some(cleanup)) => append_reported_cleanup(&mut failures, cleanup),
                 Ok(None) => {}
@@ -532,6 +522,7 @@ impl PoolRuntime {
                     failures = PanicFailures::new(payload).promote_before(failures);
                 }
             }
+            drop(lifecycle_hook);
         }
 
         failures
@@ -576,7 +567,7 @@ impl PoolRuntime {
     fn complete_failure(
         &self,
         message: &str,
-        lifecycle_hook: Option<RetainedLifecycleHook<'_>>,
+        lifecycle_hook: Option<&mut RetainedLifecycleHook<'_>>,
     ) -> Option<PanicFailures> {
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
@@ -782,12 +773,9 @@ fn drain_queue(
             return;
         };
 
-        if thread::panicking() {
-            // Dropping a queued task during another unwind must preserve natural double panics.
-            drop(task);
-        } else {
-            record_failure(catch_unwind(AssertUnwindSafe(|| drop(task))));
-        }
+        // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
+        // invoked while another destructor is unwinding.
+        record_failure(catch_unwind(AssertUnwindSafe(|| drop(task))));
     }
 }
 
