@@ -31,8 +31,10 @@ a setter replace the previously configured callback (last setter wins).
   that group report `WorkerReady`. When a policy adds a group during selection, the callback
   runs after selection returns, so selection must return before waiting for the group's
   `WorkerReady`. Other additions can invoke the callback before `add` returns, so policies must
-  not hold locks that prevent reentrant submission. The callback must not wait for work
-  submitted to the new group.
+  not hold locks that prevent reentrant submission. The callback must not wait for work or
+  `WorkerReady` events from any group whose `GroupAdded` callback has not completed, including
+  its own. It must not wait for its group's workers to initialize or for initialization of
+  workers reserved during binding.
 * `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
   `PoolBuilder::thread_init` succeed and before the worker executes tasks. For workers
   reserved during `WorkerPolicy::bind`, `WorkerReady` completes before `PoolBuilder::build()`
