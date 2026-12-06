@@ -51,7 +51,10 @@ pub(crate) fn worker_loop_with(
 
                 !runtime.is_shutdown()
             },
-            |failures| runtime.fail(failures),
+            |failures| {
+                let published = runtime.fail(failures);
+                (published, published)
+            },
         );
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -61,9 +64,12 @@ pub(crate) fn worker_loop_with(
                 }
                 return published;
             }
-            Err(WorkerTaskFailure::Cancellation(cleanup)) => {
-                let handling_failure = runtime.stopped_for_failure();
-                return runtime.fail_task_cleanup(cleanup, handling_failure) || handling_failure;
+            Err(WorkerTaskFailure::Cancellation {
+                cleanup,
+                handling_selected_failure,
+            }) => {
+                return runtime.fail_task_cleanup(cleanup, handling_selected_failure)
+                    || handling_selected_failure;
             }
         };
 
@@ -207,7 +213,7 @@ mod tests {
                     );
                     true
                 },
-                |_| panic!("the test task has no infrastructure failure"),
+                |_| -> (bool, bool) { panic!("the test task has no infrastructure failure") },
             )
             .unwrap();
 
@@ -258,7 +264,7 @@ mod tests {
             .run_one_iteration_with(
                 Some(&runtime),
                 || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
-                |_| panic!("clean shutdown must not poison this test runtime"),
+                |_| -> (bool, bool) { panic!("clean shutdown must not poison this test runtime") },
             )
             .unwrap();
 

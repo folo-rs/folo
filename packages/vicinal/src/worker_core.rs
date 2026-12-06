@@ -35,7 +35,7 @@ impl<'a> WorkerCore<'a> {
 
     #[cfg(test)]
     pub(crate) fn run_one_iteration(&self) -> IterationResult {
-        self.run_one_iteration_with(None, || true, |_| {})
+        self.run_one_iteration_with(None, || true, |_| ((), false))
             .unwrap_or(IterationResult::Shutdown)
     }
 
@@ -47,7 +47,7 @@ impl<'a> WorkerCore<'a> {
         &self,
         cleanup_runtime: Option<&PoolRuntime>,
         before_task: impl FnOnce() -> bool,
-        stop_pool: impl FnOnce(PanicFailures) -> P,
+        stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
         // We first check with Relaxed to minimize overhead, as this will be called often.
         if self.shutdown_flag.load(Ordering::Relaxed) {
@@ -97,7 +97,10 @@ pub(crate) enum WorkerTaskFailure<P> {
     /// The caller's publication result and any panic raised by disposing of that same task.
     Execution(P, Option<PanicFailures>),
     /// Shutdown prevented execution. Its cause determines whether cancellation was cleanup.
-    Cancellation(PanicFailures),
+    Cancellation {
+        cleanup: PanicFailures,
+        handling_selected_failure: bool,
+    },
 }
 
 /// Keeps preparation/execution infrastructure and capture destruction in separate
@@ -108,7 +111,7 @@ fn execute_task<P>(
     mut task: ErasedTaskHandle,
     cleanup_runtime: Option<&PoolRuntime>,
     before_task: impl FnOnce() -> bool,
-    stop_pool: impl FnOnce(PanicFailures) -> P,
+    stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
 ) -> Result<bool, WorkerTaskFailure<P>> {
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if before_task() {
@@ -119,14 +122,29 @@ fn execute_task<P>(
         }
     })) {
         Ok(true) => Ok(true),
-        Ok(false) => panic::catch_unwind(AssertUnwindSafe(|| drop(task)))
-            .map(|()| false)
-            .map_err(|payload| WorkerTaskFailure::Cancellation(PanicFailures::new(payload))),
+        Ok(false) => {
+            let handling_selected_failure =
+                cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
+            let cleanup_runtime = cleanup_runtime.filter(|_| handling_selected_failure);
+            let cleanup = discard_task_after_failure(cleanup_runtime, task);
+            match cleanup {
+                Some(cleanup) => Err(WorkerTaskFailure::Cancellation {
+                    cleanup,
+                    handling_selected_failure,
+                }),
+                None => Ok(false),
+            }
+        }
         Err(payload) => {
             // Retain the original and stop admission before a dequeued capture destructor can
             // re-enter submission. Keep its cleanup paired with this publication, not with
             // whichever unrelated worker happened to publish first.
-            let publication = stop_pool(PanicFailures::new(payload));
+            let (publication, selected_failure) = stop_pool(PanicFailures::new(payload));
+            // A clean stop can become visible before a running callback publishes the pool's
+            // first failure. Winning publication and retained poison, rather than the original
+            // stop reason, determine ownership of this dequeued task's cleanup.
+            let cleanup_runtime =
+                cleanup_runtime.filter(|runtime| selected_failure && runtime.is_poisoned());
             Err(WorkerTaskFailure::Execution(
                 publication,
                 discard_task_after_failure(cleanup_runtime, task),
@@ -138,6 +156,7 @@ fn execute_task<P>(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::panic::panic_any;
     use std::pin::Pin;
     use std::sync::atomic::AtomicU32;
 
@@ -222,7 +241,7 @@ mod tests {
                         drop(regular.try_lock().unwrap());
                         false
                     },
-                    |_| panic!("clean shutdown must not poison the pool"),
+                    |_| -> ((), bool) { panic!("clean shutdown must not poison the pool") },
                 )
                 .unwrap(),
                 IterationResult::Shutdown
@@ -230,6 +249,168 @@ mod tests {
             assert_eq!(COUNTER.load(Ordering::Relaxed), 0);
             assert!(pool.is_empty());
         }
+    }
+
+    #[test]
+    fn cancellation_reports_cleanup_ownership_of_selected_failure() {
+        let urgent = Mutex::new(VecDeque::new());
+        let regular = Mutex::new(VecDeque::new());
+        let shutdown = AtomicBool::new(false);
+        let pool = MultiPool::new();
+        let runtime = PoolRuntime::new(
+            0,
+            "selected-cancellation".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let scoped = std::sync::Arc::new(AtomicBool::new(false));
+        regular.lock().unwrap().push_back(alloc_task(
+            &pool,
+            OnDrop(Some(Box::new({
+                let runtime = std::sync::Arc::clone(&runtime);
+                let scoped = std::sync::Arc::clone(&scoped);
+                move || {
+                    scoped.store(
+                        crate::cleaning_task_after_failure(&runtime),
+                        Ordering::Release,
+                    );
+                    panic_any("cancellation callback failure");
+                }
+            }))),
+        ));
+        assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
+        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+
+        let failure = core
+            .run_one_iteration_with(
+                Some(&runtime),
+                || false,
+                |_| -> ((), bool) { panic!("the task does not execute after shutdown") },
+            )
+            .unwrap_err();
+        let WorkerTaskFailure::Cancellation {
+            cleanup,
+            handling_selected_failure,
+        } = failure
+        else {
+            panic!("cancellation cleanup owns its scope classification");
+        };
+
+        assert!(handling_selected_failure);
+        assert!(scoped.load(Ordering::Acquire));
+        assert_eq!(
+            cleanup.primary().downcast_ref::<&str>(),
+            Some(&"cancellation callback failure")
+        );
+    }
+
+    #[test]
+    fn selected_execution_failure_precedes_clean_stop_reason_for_cleanup() {
+        let urgent = Mutex::new(VecDeque::new());
+        let regular = Mutex::new(VecDeque::new());
+        let shutdown = AtomicBool::new(false);
+        let pool = MultiPool::new();
+        let runtime = PoolRuntime::new(
+            0,
+            "clean-stop-before-failure".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let scoped = std::sync::Arc::new(AtomicBool::new(false));
+        regular.lock().unwrap().push_back(alloc_task(
+            &pool,
+            OnDrop(Some(Box::new({
+                let runtime = std::sync::Arc::clone(&runtime);
+                let scoped = std::sync::Arc::clone(&scoped);
+                move || {
+                    scoped.store(
+                        crate::cleaning_task_after_failure(&runtime),
+                        Ordering::Release,
+                    );
+                }
+            }))),
+        ));
+        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+
+        let failure = core
+            .run_one_iteration_with(
+                Some(&runtime),
+                || {
+                    runtime.stop_workers();
+                    panic_any("callback failure after clean stop")
+                },
+                |failures| {
+                    let selected = runtime.fail(failures);
+                    (selected, selected)
+                },
+            )
+            .unwrap_err();
+        let WorkerTaskFailure::Execution(true, None) = failure else {
+            panic!("the running callback publishes and owns the first failure");
+        };
+
+        assert!(runtime.is_shutdown());
+        assert!(runtime.is_poisoned());
+        assert!(scoped.load(Ordering::Acquire));
+        assert_eq!(
+            runtime
+                .take_failure()
+                .unwrap()
+                .primary()
+                .downcast_ref::<&str>(),
+            Some(&"callback failure after clean stop")
+        );
+    }
+
+    #[test]
+    fn secondary_execution_failure_cleans_dequeued_task_without_selected_scope() {
+        let urgent = Mutex::new(VecDeque::new());
+        let regular = Mutex::new(VecDeque::new());
+        let shutdown = AtomicBool::new(false);
+        let pool = MultiPool::new();
+        let runtime = PoolRuntime::new(
+            0,
+            "secondary-execution".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let scoped = std::sync::Arc::new(AtomicBool::new(false));
+        regular.lock().unwrap().push_back(alloc_task(
+            &pool,
+            OnDrop(Some(Box::new({
+                let runtime = std::sync::Arc::clone(&runtime);
+                let scoped = std::sync::Arc::clone(&scoped);
+                move || {
+                    scoped.store(
+                        crate::cleaning_task_after_failure(&runtime),
+                        Ordering::Release,
+                    );
+                }
+            }))),
+        ));
+        assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
+        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+
+        let failure = core
+            .run_one_iteration_with(
+                Some(&runtime),
+                || panic_any("independent worker failure"),
+                |failures| (runtime.fail(failures), false),
+            )
+            .unwrap_err();
+        let WorkerTaskFailure::Execution(false, None) = failure else {
+            panic!("a secondary worker failure does not own the selected cleanup scope");
+        };
+
+        assert!(!scoped.load(Ordering::Acquire));
+        assert_eq!(
+            runtime
+                .take_failure()
+                .unwrap()
+                .primary()
+                .downcast_ref::<&str>(),
+            Some(&"selected failure")
+        );
     }
 
     /// Retains the preparation panic before the task capture's secondary destruction.
@@ -246,7 +427,7 @@ mod tests {
         for queue in [&urgent, &regular] {
             queue.lock().unwrap().push_back(alloc_task(
                 &pool,
-                OnDrop(Some(Box::new(|| panic::panic_any(PanickingPayload)))),
+                OnDrop(Some(Box::new(|| panic_any(PanickingPayload)))),
             ));
             let core = WorkerCore::new(&urgent, &regular, &shutdown);
 
@@ -256,9 +437,9 @@ mod tests {
                     || {
                         drop(urgent.try_lock().unwrap());
                         drop(regular.try_lock().unwrap());
-                        panic::panic_any(AffinityFailure);
+                        panic_any(AffinityFailure);
                     },
-                    PanicFailures::into_primary,
+                    |failures| (failures.into_primary(), true),
                 )
                 .unwrap_err();
             let WorkerTaskFailure::Execution(payload, Some(cleanup)) = failure else {
@@ -275,7 +456,7 @@ mod tests {
     #[test]
     fn task_preparation_failure_contains_panicking_capture() {
         let pool = MultiPool::new();
-        let capture = OnDrop(Some(Box::new(|| panic::panic_any(PanickingPayload))));
+        let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
         let wrapped = wrap_task_and_forget(
             move || drop(capture),
             CLOCK.with_borrow_mut(fast_time::Clock::now),
@@ -283,7 +464,14 @@ mod tests {
         let task = alloc_task(&pool, wrapped);
 
         let failure = CLOCK
-            .with_borrow_mut(|_| execute_task(task, None, || true, PanicFailures::into_primary))
+            .with_borrow_mut(|_| {
+                execute_task(
+                    task,
+                    None,
+                    || true,
+                    |failures| (failures.into_primary(), true),
+                )
+            })
             .unwrap_err();
         let WorkerTaskFailure::Execution(payload, Some(cleanup)) = failure else {
             panic!("the failed metric leaves its task capture for cleanup");
