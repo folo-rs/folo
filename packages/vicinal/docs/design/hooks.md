@@ -62,7 +62,7 @@ their task and worker metadata associated with the same pool and group.
 * `TaskEvent::Admitted { task }` — emitted on the submitting thread after queue admission.
   Ordering relative to `Started` on the worker thread is not serialized.
 * `TaskEvent::Started { task, worker }` — emitted on the worker thread before the task closure
-  executes.
+  executes. If observer startup fails, `Cancelled` can follow without running the closure.
 * `TaskEvent::Finished { task, worker, outcome }` — emitted on the worker thread after the
   task closure finishes (`TaskOutcome::Returned` or `TaskOutcome::Panicked`) and before a
   `JoinHandle` receives its result.

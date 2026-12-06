@@ -31,7 +31,10 @@ pub enum TaskEvent<'a> {
         task: TaskInfo<'a>,
     },
 
-    /// A worker began executing the task.
+    /// A worker began preparing the task for execution.
+    ///
+    /// If the task observer fails to start, this event can be followed by
+    /// [`TaskEvent::Cancelled`] without running the task closure.
     ///
     /// ```compile_fail
     /// use vicinal::hooks::{TaskEvent, TaskInfo, WorkerEvent};
@@ -67,7 +70,7 @@ pub enum TaskEvent<'a> {
         outcome: TaskOutcome,
     },
 
-    /// An admitted task was cancelled before execution began.
+    /// An admitted task was cancelled before its closure began executing.
     Cancelled {
         /// Metadata for the cancelled task.
         task: TaskInfo<'a>,
@@ -88,13 +91,13 @@ impl TaskEvents {
     /// Task was admitted into a worker group's queue.
     pub const ADMITTED: Self = Self(1 << 0);
 
-    /// Worker began executing the task closure.
+    /// Worker began preparing the task for execution.
     pub const STARTED: Self = Self(1 << 1);
 
     /// Worker finished executing the task closure (returned or panicked).
     pub const FINISHED: Self = Self(1 << 2);
 
-    /// Admitted task was cancelled before a worker started executing it.
+    /// Admitted task was cancelled before its closure began executing.
     pub const CANCELLED: Self = Self(1 << 3);
 
     /// All terminal task events ([`Self::FINISHED`] and [`Self::CANCELLED`]).

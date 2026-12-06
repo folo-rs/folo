@@ -75,6 +75,15 @@ exclude_re = [
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::reserve_binding_worker -> bool with false$',
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: delete ! in PoolRuntime::reserve_binding_worker$',
 
+    # Omitting binding completion keeps workers at the binding barrier. Direct state assertions can
+    # fail, but other eager startup tests still wait forever with mutation watchdogs disabled.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::end_worker_binding with \(\)$',
+
+    # Omitting GroupAdded delivery or completion leaves readiness waiters asleep. Other unit tests
+    # can observe the missing callback, but eager worker tests still wait forever with mutation
+    # watchdogs disabled.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::(notify_group_added|finish_group_added_notification) with \(\)$',
+
     # Without the exit accounting, teardown waits for participation that was never released.
     "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitGuard<'_>>::drop with \\(\\)$",
     "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitAccounting<'_>>::drop with \\(\\)$",

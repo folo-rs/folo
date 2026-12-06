@@ -70,16 +70,29 @@ enum HookWorkerScale {
 #[derive(Debug)]
 struct HookScalingPolicy {
     scale: HookWorkerScale,
+    /// Identifies the processor occupied by the benchmark's submitting thread.
+    producer: ProcessorSet,
 }
 
 impl WorkerPolicy for HookScalingPolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         let available = context.hardware().processors();
+        let producer_processor_id = self
+            .producer
+            .iter()
+            .next()
+            .expect("the producer processor set contains one processor")
+            .id();
         let (workers, first_processor_index) = match self.scale {
-            // The benchmark producer is pinned to the first available processor. Move the
-            // single-worker control off that processor when possible; a one-processor host
-            // has no alternative and therefore intentionally shares it.
-            HookWorkerScale::One => (1, if available.len() > 1 { 1 } else { 0 }),
+            // Keep the single worker off the actual producer selection when the
+            // hardware provides another processor. A one-processor host must share it.
+            HookWorkerScale::One => (
+                1,
+                available
+                    .iter()
+                    .position(|processor| processor.id() != producer_processor_id)
+                    .unwrap_or(0),
+            ),
             HookWorkerScale::EveryProcessor => (available.len(), 0),
         };
         let mut groups = Vec::with_capacity(workers);
@@ -182,7 +195,7 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
-    task_hook_scaling(criterion, hardware);
+    task_hook_scaling(criterion, hardware, &one_processor);
 
     // The sessions emit their summaries and JSON after every group has completed.
 }
@@ -812,7 +825,11 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
 /// cases, reporting the elapsed-time equivalent of average work per worker: equal values
 /// therefore indicate ideal scaling rather than allowing aggregate throughput to conceal
 /// a per-worker slowdown.
-fn task_hook_scaling(criterion: &mut Criterion, hardware: &SystemHardware) {
+fn task_hook_scaling(
+    criterion: &mut Criterion,
+    hardware: &SystemHardware,
+    producer: &ProcessorSet,
+) {
     let available_processors = hardware.processors().len();
     let mut group = criterion.benchmark_group("vicinal/spawn/task_hooks");
 
@@ -840,7 +857,10 @@ fn task_hook_scaling(criterion: &mut Criterion, hardware: &SystemHardware) {
         group.bench_function(name, |b| {
             let pool = Pool::builder()
                 .hardware(hardware.clone())
-                .worker_policy(HookScalingPolicy { scale })
+                .worker_policy(HookScalingPolicy {
+                    scale,
+                    producer: producer.clone(),
+                })
                 .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, {
                     let finished = Arc::clone(&finished);
                     move |event| {
