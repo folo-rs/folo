@@ -346,6 +346,10 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::thread;
 
+    use many_cpus::SystemHardware;
+    use many_cpus::fake::HardwareBuilder;
+    use new_zealand::nz;
+
     use super::*;
     use crate::Pool;
 
@@ -485,7 +489,13 @@ mod tests {
             }
         }
 
-        let pool = Pool::new();
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .build()
+            .unwrap();
         let scheduler = pool.scheduler();
         let runtime = Arc::clone(&pool.inner.runtime);
         assert!(runtime.fail(PanicFailures::new(Box::new(
