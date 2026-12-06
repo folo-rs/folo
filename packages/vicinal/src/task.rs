@@ -281,6 +281,7 @@ impl<B: ObservedBody> PendingTerminal<B> {
     fn finish(mut self, observer_failure: Option<PanicFailures>) {
         self.finished = true;
 
+        let observer_publication = reserve_callback_failure(&self.runtime, observer_failure);
         let hook_failure = self.task_hook.as_ref().and_then(|hook| {
             panic::catch_unwind(AssertUnwindSafe(|| {
                 hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
@@ -288,8 +289,8 @@ impl<B: ObservedBody> PendingTerminal<B> {
             .err()
             .map(PanicFailures::new)
         });
-        let callback_failure = combine_callback_failures(hook_failure, observer_failure);
-        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
+        let deferred_callback =
+            finish_callback_failure(&self.runtime, observer_publication, hook_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -408,6 +409,7 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
     fn finish(mut self, observer_failure: Option<PanicFailures>) {
         self.finished = true;
 
+        let observer_publication = reserve_callback_failure(&self.runtime, observer_failure);
         let hook_failure = self.task_hook.as_ref().and_then(|hook| {
             panic::catch_unwind(AssertUnwindSafe(|| {
                 hook.notify_cancelled(self.group_id, self.priority, B::KIND);
@@ -415,8 +417,8 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
             .err()
             .map(PanicFailures::new)
         });
-        let callback_failure = combine_callback_failures(hook_failure, observer_failure);
-        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
+        let deferred_callback =
+            finish_callback_failure(&self.runtime, observer_publication, hook_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -501,6 +503,52 @@ fn combine_callback_failures(
         (Some(hook), Some(observer)) => Some(hook.promote_before(observer)),
         (Some(hook), None) => Some(hook),
         (None, observer) => observer,
+    }
+}
+
+enum CallbackFailureReservation<'a> {
+    None,
+    Deferred(PanicFailures),
+    Reserved(crate::pool_runtime::ReservedCallbackFailure<'a>),
+    Secondary(PanicFailures),
+}
+
+fn reserve_callback_failure(
+    runtime: &PoolRuntime,
+    observer_failure: Option<PanicFailures>,
+) -> CallbackFailureReservation<'_> {
+    let Some(observer_failure) = observer_failure else {
+        return CallbackFailureReservation::None;
+    };
+
+    if cleaning_task_after_failure(runtime) {
+        return CallbackFailureReservation::Deferred(observer_failure);
+    }
+
+    match runtime.reserve_callback_failure(observer_failure) {
+        Ok(reservation) => CallbackFailureReservation::Reserved(reservation),
+        Err(observer_failure) => CallbackFailureReservation::Secondary(observer_failure),
+    }
+}
+
+fn finish_callback_failure(
+    runtime: &PoolRuntime,
+    observer_publication: CallbackFailureReservation<'_>,
+    hook_failure: Option<PanicFailures>,
+) -> Option<PanicFailures> {
+    match observer_publication {
+        CallbackFailureReservation::None => publish_callback_failure(runtime, hook_failure),
+        CallbackFailureReservation::Deferred(observer_failure) => {
+            combine_callback_failures(hook_failure, Some(observer_failure))
+        }
+        CallbackFailureReservation::Reserved(reservation) => {
+            reservation.finish(hook_failure);
+            None
+        }
+        CallbackFailureReservation::Secondary(observer_failure) => publish_callback_failure(
+            runtime,
+            combine_callback_failures(hook_failure, Some(observer_failure)),
+        ),
     }
 }
 

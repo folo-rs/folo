@@ -976,6 +976,67 @@ fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
 }
 
 #[test]
+fn observer_panic_closes_admission_before_finished_hook_reentry() {
+    struct PanickingObserver;
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Returned);
+            panic!("finished observer panic");
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let scheduler_slot = Arc::new(Mutex::new(None::<Scheduler>));
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let reentrant_payload = Arc::new(Mutex::new(None::<&'static str>));
+        let processors = SystemHardware::current().processors();
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .eager(processors)
+            .on_task(TaskEvents::FINISHED, {
+                let scheduler_slot = Arc::clone(&scheduler_slot);
+                let hook_ran = Arc::clone(&hook_ran);
+                let reentrant_payload = Arc::clone(&reentrant_payload);
+                move |_| {
+                    hook_ran.store(true, Ordering::Release);
+                    let scheduler = scheduler_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("the test installs the scheduler before submitting the task")
+                        .clone();
+                    let payload =
+                        catch_unwind(AssertUnwindSafe(|| scheduler.spawn_and_forget(|| {})))
+                            .unwrap_err();
+                    *reentrant_payload.lock().unwrap() = payload.downcast_ref::<&str>().copied();
+                    panic!("finished hook panic");
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        scheduler_slot.lock().unwrap().replace(scheduler.clone());
+        let handle = scheduler.task().observe(PanickingObserver).spawn(|| 7);
+
+        assert_eq!(block_on(handle).unwrap(), 7);
+        assert!(hook_ran.load(Ordering::Acquire));
+        assert_eq!(
+            *reentrant_payload.lock().unwrap(),
+            Some("worker pool is poisoned")
+        );
+        drop(pool);
+
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
+    });
+}
+
+#[test]
 fn terminal_callback_failure_precedes_synchronous_result_waker_reentry() {
     struct ReentrantWake {
         scheduler: Scheduler,

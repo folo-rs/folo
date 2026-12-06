@@ -430,6 +430,30 @@ impl PoolRuntime {
         true
     }
 
+    /// Reserves the first callback failure without completing publication.
+    ///
+    /// The caller has invoked a terminal callback and must run any remaining terminal hook while
+    /// admission is already closed. Failure publication remains incomplete so reentrant
+    /// submissions reject without waiting or taking the reserved panic.
+    pub(crate) fn reserve_callback_failure(
+        &self,
+        failures: PanicFailures,
+    ) -> Result<ReservedCallbackFailure<'_>, PanicFailures> {
+        let failures = unwrap_hook_failures(failures);
+        let mut failure = self.failure.lock().expect(NEVER_POISONED);
+        if !matches!(*failure, FailureState::Vacant) {
+            return Err(failures);
+        }
+
+        let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
+        *failure = FailureState::Publishing(failures);
+        self.poisoned.store(true, Ordering::Release);
+        Ok(ReservedCallbackFailure {
+            runtime: self,
+            lifecycle_hook,
+        })
+    }
+
     /// Reports a hook failure from cleanup of the first fault. Once a submission owns the
     /// primary payload it cannot be replaced, but the cleanup failure is still reported.
     pub(crate) fn fail_cleanup_hook(&self, failures: PanicFailures) -> bool {
@@ -783,6 +807,44 @@ enum FailureState {
     Retained(PanicFailures),
     Publishing(PanicFailures),
     Unavailable,
+}
+
+/// Owns lifecycle-hook delivery between callback-failure reservation and publication.
+pub(crate) struct ReservedCallbackFailure<'a> {
+    runtime: &'a PoolRuntime,
+    lifecycle_hook: Option<RetainedLifecycleHook<'a>>,
+}
+
+impl ReservedCallbackFailure<'_> {
+    /// Promotes a later terminal callback panic and completes failure publication.
+    pub(crate) fn finish(mut self, later_failure: Option<PanicFailures>) {
+        if let Some(failures) = later_failure {
+            let promoted = self.runtime.fail_cleanup_hook(failures);
+            assert!(
+                promoted,
+                "a reserved publishing callback failure remains owned until publication"
+            );
+        }
+
+        let message = {
+            let failure = self.runtime.failure.lock().expect(NEVER_POISONED);
+            let FailureState::Publishing(failures) = &*failure else {
+                unreachable!("a reserved callback failure remains publishing until this finish");
+            };
+            extract_panic_message(failures.primary())
+        };
+
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.runtime
+                .complete_failure(&message, self.lifecycle_hook.as_mut())
+        })) {
+            Ok(cleanup) => self.runtime.finish_failure_publication(cleanup, false),
+            Err(payload) => self
+                .runtime
+                .finish_failure_publication(Some(PanicFailures::new(payload)), true),
+        }
+        drop(self.lifecycle_hook.take());
+    }
 }
 
 impl FailureState {
