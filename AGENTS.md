@@ -303,7 +303,7 @@ Callgrind file with its Criterion counterpart.
 ### [docs/error-handling.md](docs/error-handling.md)
 
 The `unwrap()` / `expect()` rules in both test and production code, checked
-arithmetic, `Drop`-time invariant checks with `thread::panicking()` guards,
+arithmetic, `Drop`-time invariant checks with natural double-panic behavior,
 the `NonZero<usize>` preference for non-zero numeric parameters, and how `ohno`
 error boundaries use private condition leaves and public aggregates for semantic
 library operations, foreign errors for mechanism-only boundaries, and

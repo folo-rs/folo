@@ -1,8 +1,9 @@
 //! Per-task stateful observer trait and execution bridges.
 
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::any::Any;
+use std::panic::resume_unwind;
 
-use crate::hooks::{TaskOutcome, WorkerEvent, contain_hook_panic};
+use crate::hooks::{TaskOutcome, WorkerEvent};
 
 /// Per-task observer supplied by the submitting caller and moved to the executing worker.
 ///
@@ -19,14 +20,11 @@ use crate::hooks::{TaskOutcome, WorkerEvent, contain_hook_panic};
 /// (borrowing from `&self`) or `tracing::span::EnteredSpan`.
 ///
 /// Every observer passed to the task builder receives [`finished`](Self::finished) exactly once,
-/// whether the task runs, is cancelled, or is rejected before admission. Panics raised by
-/// [`started`](Self::started), dropping [`Guard`](Self::Guard), [`finished`](Self::finished), or
-/// dropping the observer are caught, logged via [`tracing`], and discarded when they reach
-/// Vicinal's panic boundary without poisoning the pool. A second panic during unwinding—for
-/// example, a panicking observer destructor while [`finished`](Self::finished) is unwinding—uses
-/// Rust's normal double-panic behavior and can terminate the process. Vicinal does not suppress
-/// that panic. Dropping the observed task builder without spawning also reports
-/// [`TaskObserverEnd::NotAdmitted`].
+/// whether the task runs, is cancelled, or is rejected before admission. Every panic from an
+/// observer method or from dropping its observer or guard is an infrastructure failure that
+/// poisons the pool. A second panic during unwinding uses Rust's normal double-panic behavior
+/// and can terminate the process. Dropping the observed task builder without spawning also
+/// reports [`TaskObserverEnd::NotAdmitted`].
 pub trait TaskObserver: Send + 'static {
     /// Worker-local guard held on the worker thread while the task closure executes.
     ///
@@ -100,28 +98,16 @@ impl<O> InlineTaskObserver<O> {
 }
 
 impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
-    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
+    fn run_started(&mut self, _pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
         // Keep `guard` on the worker stack across `body()` so `!Send` and borrowing guards
         // (`O::Guard<'_>`) require no extra heap allocation and always drop on the worker thread.
-        let guard = contain_hook_panic(pool_name, "TaskObserver::started", || {
-            TaskObserver::started(&mut self.observer, worker)
-        });
-        // User task panics are converted to outcomes inside the task body. This boundary handles
-        // infrastructure panics in body preparation while keeping observer guard teardown within
-        // the same panic containment contract.
-        let body_result = catch_unwind(AssertUnwindSafe(body));
-        contain_hook_panic(pool_name, "TaskObserver::Guard::drop", || {
-            drop(guard);
-        });
-        if let Err(payload) = body_result {
-            resume_unwind(payload);
-        }
+        let guard = TaskObserver::started(&mut self.observer, worker);
+        body();
+        drop(guard);
     }
 
-    fn finished(self, pool_name: &str, outcome: TaskObserverEnd) {
-        contain_hook_panic(pool_name, "TaskObserver::finished", || {
-            TaskObserver::finished(self.observer, outcome);
-        });
+    fn finished(self, _pool_name: &str, outcome: TaskObserverEnd) {
+        TaskObserver::finished(self.observer, outcome);
     }
 }
 
@@ -134,6 +120,24 @@ impl TaskExecutionObserver for NoTaskObserver {
     }
 
     fn finished(self, _pool_name: &str, _outcome: TaskObserverEnd) {}
+}
+
+/// Identifies an observer failure at submission cleanup and panic-ownership boundaries.
+pub(crate) struct TaskObserverPanic(Box<dyn Any + Send>);
+
+impl TaskObserverPanic {
+    pub(crate) fn new(payload: Box<dyn Any + Send>) -> Self {
+        Self(payload)
+    }
+
+    pub(crate) fn into_payload(self) -> Box<dyn Any + Send> {
+        self.0
+    }
+}
+
+/// Wraps an observer panic without crossing the natural double-panic path.
+pub(crate) fn wrap_observer_panic(payload: Box<dyn Any + Send>) -> ! {
+    resume_unwind(Box::new(TaskObserverPanic::new(payload)));
 }
 
 #[cfg(test)]
@@ -153,7 +157,7 @@ mod tests {
     assert_impl_all!(TaskObserverEnd: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 
     #[test]
-    fn infrastructure_panic_keeps_guard_drop_contained() {
+    fn guard_double_panic_keeps_natural_behavior() {
         struct PanickingGuard;
 
         impl Drop for PanickingGuard {
@@ -192,13 +196,11 @@ mod tests {
             .id(),
         );
 
+        // This direct assertion cannot observe an aborting double panic in the test process.
+        // The single guard-destructor panic remains the directly testable precedence behavior.
         assert_panics_with(
-            || {
-                observer.run_started("test", worker, &mut || {
-                    panic!("infrastructure body panic");
-                });
-            },
-            |message| assert!(message.contains("infrastructure body panic")),
+            || observer.run_started("test", worker, &mut || {}),
+            |message| assert!(message.contains("guard cleanup panic")),
         );
         assert!(observer.observer.started.load(Ordering::Relaxed));
     }

@@ -105,6 +105,12 @@ Task wrappers separately catch user-task panics, keeping them out of the infrast
 boundary. Workers check the pool-wide stop flag before task execution, rather than waiting
 for the group signal scan to reach their group.
 
+Hook and observer callback panics enter the same infrastructure boundary. A group-start
+coordination guard completes `GroupAdded` state even when notification unwinds. Worker exit
+accounting uses a separate RAII guard so a `WorkerLeaving` failure cannot leave the shutdown
+waiter stranded. Terminal result and cancellation guards preserve joined channel delivery before
+the worker publishes the callback or destructor failure.
+
 The first infrastructure failure records its original payload and closes admission as a single
 decision with respect to submissions. Do this before tracing, dropping captures or waking code
 that can re-enter the pool. Keep a diagnostic description independent of payload ownership,
@@ -133,6 +139,11 @@ another panicking payload, so cleanup deliberately forgets any terminal remainde
 running an unbounded chain. Ordinary terminating chains still release their captures.
 Clean shutdown permits retained schedulers to cancel submissions normally. Poisoning
 takes precedence over shutdown, permanently rejecting every submission with a panic.
+
+Hook release during `Pool::drop` is the exception to converting every cleanup panic into retained
+state. The shutdown boundary claims a `PoolStopped` callback or final hook-destructor payload
+before diagnostics can let another submission see it, releases remaining hook slots, and then
+propagates that owned panic.
 
 ## Mutation-test termination
 

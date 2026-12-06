@@ -232,11 +232,141 @@ where
 trait ObservedBody: Send + 'static {
     const KIND: TaskKind;
     /// Post-hook completion payload (e.g., result channel delivery for joined tasks).
-    type Completion;
+    type Completion: Send;
 
     fn run(self) -> (TaskOutcome, Self::Completion);
     fn finish(completion: Self::Completion);
     fn cancel(self);
+}
+
+/// Ensures completed joined results or fire-and-forget panic reporting survive terminal hooks.
+struct PendingCompletion<B: ObservedBody> {
+    completion: Option<B::Completion>,
+}
+
+/// Keeps post-observer hook delivery and result completion attached after body execution.
+struct PendingTerminal<B: ObservedBody> {
+    completion: Option<PendingCompletion<B>>,
+    task_hook: Option<TaskHookSnapshot>,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+    outcome: TaskOutcome,
+}
+
+impl<B: ObservedBody> PendingTerminal<B> {
+    fn new(
+        completion: B::Completion,
+        task_hook: Option<TaskHookSnapshot>,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        outcome: TaskOutcome,
+    ) -> Self {
+        Self {
+            completion: Some(PendingCompletion::new(completion)),
+            task_hook,
+            group_id,
+            priority,
+            outcome,
+        }
+    }
+
+    fn finish(self) {
+        drop(self);
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingTerminal<B> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.task_hook.take() {
+            hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
+        }
+        if let Some(completion) = self.completion.take() {
+            completion.finish();
+        }
+    }
+}
+
+impl<B: ObservedBody> PendingCompletion<B> {
+    fn new(completion: B::Completion) -> Self {
+        Self {
+            completion: Some(completion),
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(completion) = self.completion.take() {
+            B::finish(completion);
+        }
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingCompletion<B> {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            B::finish(completion);
+        }
+    }
+}
+
+/// Ensures cancellation reaches the body even when a terminal observer or hook panics.
+struct PendingCancellation<B: ObservedBody> {
+    body: Option<B>,
+}
+
+/// Runs outer cancellation observation and result cancellation after the observer fails.
+struct PendingAdmittedCancellation<B: ObservedBody> {
+    _body: PendingCancellation<B>,
+    task_hook: Option<TaskHookSnapshot>,
+    group_id: WorkerGroupId,
+    priority: TaskPriority,
+}
+
+impl<B: ObservedBody> PendingAdmittedCancellation<B> {
+    fn new(
+        body: B,
+        task_hook: Option<TaskHookSnapshot>,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+    ) -> Self {
+        Self {
+            _body: PendingCancellation::new(body),
+            task_hook,
+            group_id,
+            priority,
+        }
+    }
+
+    fn finish(self) {
+        drop(self);
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.task_hook.take() {
+            hook.notify_cancelled(self.group_id, self.priority, B::KIND);
+        }
+    }
+}
+
+impl<B: ObservedBody> PendingCancellation<B> {
+    fn new(body: B) -> Self {
+        Self { body: Some(body) }
+    }
+
+    fn cancel(mut self) {
+        if let Some(body) = self.body.take() {
+            body.cancel();
+        }
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingCancellation<B> {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take() {
+            body.cancel();
+        }
+    }
 }
 
 /// Joined task body whose result is delivered only after terminal task hooks finish.
@@ -327,6 +457,11 @@ struct ObservedTask<B: ObservedBody, O: TaskExecutionObserver> {
     priority: TaskPriority,
     // Concrete observation state remains inline in the pool's task storage.
     observer: Option<O>,
+    // Records an executed body's outcome so unwinding from later infrastructure failure can still
+    // deliver the observer's terminal disposition.
+    execution_outcome: Option<TaskOutcome>,
+    // Retains terminal hook and completion through observer teardown failures.
+    terminal: Option<PendingTerminal<B>>,
     // Flat task callback and event mask captured before admission so worker-side dispatch never
     // revisits the shared hook registry.
     task_hook: Option<TaskHookSnapshot>,
@@ -364,7 +499,16 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
                 .body
                 .take()
                 .expect("body was checked to be present before execution");
-            result_slot = Some(body.run());
+            let (outcome, completion) = body.run();
+            *this.execution_outcome = Some(outcome);
+            *this.terminal = Some(PendingTerminal::new(
+                completion,
+                this.task_hook.take(),
+                *this.group_id,
+                *this.priority,
+                outcome,
+            ));
+            result_slot = Some(outcome);
 
             // Contain any panic in execution-time metric recording so the observer guard,
             // terminal hooks, and result delivery still complete before propagating.
@@ -381,8 +525,12 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
             execute_body();
         }
 
-        let (outcome, completion) =
+        let outcome =
             result_slot.expect("execute_body runs once whether or not an observer is attached");
+        let terminal = this
+            .terminal
+            .take()
+            .expect("completed body retains terminal delivery");
 
         // LIFO teardown: observer guard already dropped, then `observer.finished()` inner,
         // then flat `on_task(Finished)` outer.
@@ -390,11 +538,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
             this.runtime
                 .run_observation_finished(observer, TaskObserverEnd::from(outcome));
         }
-        if let Some(hook) = this.task_hook.as_ref() {
-            hook.notify_finished(*this.group_id, *this.priority, B::KIND, outcome);
-        }
-
-        B::finish(completion);
+        terminal.finish();
 
         if let Err(payload) = metric_result {
             panic::resume_unwind(payload);
@@ -414,16 +558,30 @@ impl<B: ObservedBody, O: TaskExecutionObserver> TaskAdmissionTracking for Observ
 impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
+        let terminal = this.terminal.take();
+        if this.body.is_none()
+            && let (Some(observer), Some(outcome)) =
+                (this.observer.take(), this.execution_outcome.take())
+        {
+            this.runtime
+                .run_observation_finished(observer, TaskObserverEnd::from(outcome));
+        }
+        drop(terminal);
         if let Some(body) = this.body.take() {
             if *this.admitted {
+                let body = PendingAdmittedCancellation::new(
+                    body,
+                    this.task_hook.take(),
+                    *this.group_id,
+                    *this.priority,
+                );
                 if let Some(observer) = this.observer.take() {
                     this.runtime
                         .run_observation_finished(observer, TaskObserverEnd::Cancelled);
                 }
-                if let Some(hook) = this.task_hook.take() {
-                    hook.notify_cancelled(*this.group_id, *this.priority, B::KIND);
-                }
+                body.finish();
             } else {
+                let body = PendingCancellation::<B>::new(body);
                 if let Some(observer) = this.observer.take() {
                     this.runtime
                         .run_observation_finished(observer, TaskObserverEnd::NotAdmitted);
@@ -433,8 +591,8 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                 if let Some(hook) = this.task_hook.take() {
                     drop(hook);
                 }
+                body.cancel();
             }
-            body.cancel();
         }
         if let Some(hook) = this.task_hook.take() {
             drop(hook);
@@ -463,6 +621,8 @@ where
         group_id,
         priority,
         observer: Some(NoTaskObserver),
+        execution_outcome: None,
+        terminal: None,
         task_hook,
         admitted: false,
     }
@@ -487,6 +647,8 @@ where
         group_id,
         priority,
         observer: Some(NoTaskObserver),
+        execution_outcome: None,
+        terminal: None,
         task_hook,
         admitted: false,
     }
@@ -520,6 +682,8 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
+        execution_outcome: None,
+        terminal: None,
         task_hook,
         admitted: false,
     }
@@ -546,6 +710,8 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
+        execution_outcome: None,
+        terminal: None,
         task_hook,
         admitted: false,
     }

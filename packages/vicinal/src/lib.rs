@@ -104,8 +104,10 @@
 //! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
 //! finish. The first submission to claim the failure resumes the original panic payload; later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
-//! `Scheduler::spawn*` variant shares this claim. Dropping the pool does not propagate either the
-//! original or cleanup panics. A task panic remains a task result and does not poison the pool.
+//! `Scheduler::spawn*` variant shares this claim. Dropping the pool propagates a `PoolStopped`
+//! callback or hook-destructor panic after completing required hook cleanup; it does not rethrow an
+//! earlier worker or submission cause. A task panic remains a task result and does not poison the
+//! pool.
 //!
 //! # Inspecting a pool
 //!
@@ -131,10 +133,9 @@
 //! - [`Scheduler::task`] and [`TaskBuilder::observe`] attach a caller-provided
 //!   [`hooks::TaskObserver`] to one task so its metadata can be shared directly with the body.
 //!
-//! Hooks are strictly observational: hook panics that reach Vicinal's containment boundary
-//! are logged and discarded without poisoning the pool. Ordinary submissions without
-//! execution-side task hooks or per-task observers incur no extra per-task allocation or
-//! wrapping cost.
+//! Hook and observer failures are infrastructure failures and poison the pool. Ordinary
+//! submissions without execution-side task hooks or per-task observers incur no extra per-task
+//! allocation or wrapping cost.
 //!
 //! # Choosing a processor set
 //!

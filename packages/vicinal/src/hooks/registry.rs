@@ -1,19 +1,16 @@
-//! Hook storage, fast-path dispatch, panic containment, and callback release.
+//! Hook storage, fast-path dispatch, infrastructure failure routing, and callback release.
 
 use std::any::type_name;
 use std::fmt::{self, Debug, Formatter};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-
-use tracing::error;
+use std::thread;
 
 use crate::hooks::{
     GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskEvent, TaskEvents, TaskHook,
     TaskInfo, TaskKind, TaskOutcome, TaskPriority, WorkerEvent,
 };
-use crate::pool_inner::POOL_LOG_TARGET;
-use crate::task_panic::{PanicFailures, extract_panic_message};
 use crate::worker_policy::WorkerGroupId;
 
 /// Shared runtime hook registry owned by [`PoolRuntime`](crate::pool_runtime::PoolRuntime).
@@ -171,15 +168,19 @@ impl PoolHooks {
     /// Detaches all stored hook callbacks so idle handles do not keep captures alive after stop.
     ///
     /// Called after `PoolStopped` has been emitted or when pool construction fails.
-    /// Any panic raised by dropping a hook callback is contained and logged.
-    pub(crate) fn release(&self, pool_name: &str) {
+    /// A callback destructor panic propagates through the current release boundary.
+    pub(crate) fn release(&self, _pool_name: &str) {
         // Relaxed suffices because the mutexes synchronize any concurrent reader that saw the
         // non-empty flag before this store.
         self.has_lifecycle.store(false, Ordering::Relaxed);
         self.task_event_mask.store(0, Ordering::Relaxed);
 
-        release_slot(&self.lifecycle, pool_name, "drop lifecycle hook");
-        release_slot(&self.task, pool_name, "drop task hook");
+        // Detach both registrations before dropping either. If the first destructor panics, the
+        // second has still left its slot and drops naturally during unwind.
+        let lifecycle = take_slot(&self.lifecycle);
+        let task = take_slot(&self.task);
+        drop(lifecycle);
+        drop(task);
     }
 
     /// Clones the task hook if `flag` is currently enabled in the subscription mask.
@@ -221,8 +222,8 @@ impl Debug for PoolHooks {
 /// Per-task callback and event filter retained outside the shared hook registry.
 ///
 /// A task acquires one snapshot during submission and reuses it for every selected worker-side
-/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. The
-/// destructor supplies panic containment if preparation unwinds before transfer to the task.
+/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. Its
+/// retained callback destructor remains on the task's infrastructure failure boundary.
 pub(crate) struct TaskHookSnapshot {
     events: TaskEvents,
     hook: Option<TaskHook>,
@@ -286,7 +287,7 @@ impl TaskHookSnapshot {
 impl Drop for TaskHookSnapshot {
     fn drop(&mut self) {
         if let Some(hook) = self.hook.take() {
-            contain_hook_panic(&self.pool_name, "drop task hook", || drop(hook));
+            drop(hook);
         }
     }
 }
@@ -318,11 +319,10 @@ pub(crate) struct PoolHooksConfig {
     pub(crate) task: Option<TaskHookConfig>,
 }
 
-/// Retained task hook handle whose destructor contains panics on every exit path.
+/// Retained task hook handle released on every exit path.
 ///
 /// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
-/// this handle, dropping the last callback reference on rejection or early error return cannot
-/// escape containment and poison the pool.
+/// this handle, the final callback reference drops through the current infrastructure boundary.
 pub(crate) struct RetainedTaskHook<'a> {
     // Notification takes the callback; Drop releases it if delivery never happens.
     hook: Option<TaskHook>,
@@ -330,7 +330,7 @@ pub(crate) struct RetainedTaskHook<'a> {
 }
 
 impl RetainedTaskHook<'_> {
-    /// Emits `TaskEvent::Admitted` using this retained handle and drops it behind containment.
+    /// Emits `TaskEvent::Admitted` using this retained handle.
     pub(crate) fn notify_admitted(
         mut self,
         group_id: WorkerGroupId,
@@ -341,7 +341,7 @@ impl RetainedTaskHook<'_> {
             invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
                 task: TaskInfo::new(self.pool_name, group_id, priority, kind),
             });
-            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
+            drop(hook);
         }
     }
 }
@@ -349,12 +349,12 @@ impl RetainedTaskHook<'_> {
 impl Drop for RetainedTaskHook<'_> {
     fn drop(&mut self) {
         if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "drop task hook", || drop(hook));
+            drop(hook);
         }
     }
 }
 
-/// Retained lifecycle hook handle whose destructor contains panics on every exit path.
+/// Retained lifecycle hook handle released on every exit path.
 ///
 /// Allows `PoolRuntime::fail` and `PoolRuntime::fail_for_submission` to reserve delivery of
 /// `LifecycleEvent::PoolPoisoned` before publishing poison and running cleanup that may race
@@ -366,20 +366,17 @@ pub(crate) struct RetainedLifecycleHook<'a> {
 }
 
 impl RetainedLifecycleHook<'_> {
-    /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle and drops it behind
-    /// containment.
+    /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle.
     pub(crate) fn notify_pool_poisoned(self) {
         let pool_name = self.pool_name;
         self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
     }
 
-    /// Builds and delivers an event outside the registry lock and contains callback failures.
+    /// Builds and delivers an event outside the registry lock.
     fn notify<'a>(mut self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
         if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "on_lifecycle", || {
-                (hook.0)(build_event());
-            });
-            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+            (hook.0)(build_event());
+            drop(hook);
         }
     }
 }
@@ -387,69 +384,100 @@ impl RetainedLifecycleHook<'_> {
 impl Drop for RetainedLifecycleHook<'_> {
     fn drop(&mut self) {
         if let Some(hook) = self.hook.take() {
-            contain_hook_panic(self.pool_name, "drop lifecycle hook", || drop(hook));
+            drop(hook);
         }
     }
 }
 
-/// Detaches one callback slot under its lock and drops any detached handle outside the lock
-/// inside a panic boundary.
-fn release_slot<T>(slot: &Mutex<Option<T>>, pool_name: &str, hook_kind: &str) {
-    let detached = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(detached) = detached {
-        contain_hook_panic(pool_name, hook_kind, || drop(detached));
-    }
+/// Detaches one callback slot under its lock and drops the detached handle outside the lock.
+fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// Invokes a retained task hook without cloning or releasing its `Arc`.
 fn invoke_task_hook<'a>(
     hook: &TaskHook,
-    pool_name: &'a str,
+    _pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
-    contain_hook_panic(pool_name, "on_task", || {
+    if thread::panicking() {
         (hook.0)(build_event());
-    });
+        return;
+    }
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        (hook.0)(build_event());
+    })) {
+        std::panic::resume_unwind(Box::new(TaskHookPanic::new(payload)));
+    }
 }
 
-/// Runs a user-supplied hook callback behind a panic boundary, logging and discarding any panic.
-///
-/// Hook failures are strictly observational: they must never unwind into pool coordination,
-/// poison the pool, or alter task outcomes.
-pub(crate) fn contain_hook_panic<R>(
-    pool_name: &str,
-    hook_kind: &str,
-    callback: impl FnOnce() -> R,
-) -> Option<R> {
-    match catch_unwind(AssertUnwindSafe(callback)) {
-        Ok(value) => Some(value),
-        Err(payload) => {
-            let mut failures = PanicFailures::new(payload);
-            let message = extract_panic_message(failures.primary());
-            failures.record_diagnostic(|| {
-                error!(
-                    target: POOL_LOG_TARGET,
-                    pool_name,
-                    hook_kind,
-                    message,
-                    "pool hook panicked; ignoring failure"
-                );
-            });
-            drop(failures);
-            None
-        }
+/// Marks a task-hook panic so cleanup owners can expose its original payload.
+pub(crate) struct TaskHookPanic(Box<dyn std::any::Any + Send>);
+
+impl TaskHookPanic {
+    pub(crate) fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
+        Self(payload)
+    }
+
+    pub(crate) fn into_payload(self) -> Box<dyn std::any::Any + Send> {
+        self.0
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
     use super::*;
     use crate::PoolRuntime;
     use crate::worker_policy::WorkerGroups;
+
+    #[test]
+    fn release_detaches_both_slots_before_dropping_either() {
+        struct PanickingCapture(Arc<AtomicBool>);
+
+        impl Drop for PanickingCapture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("lifecycle hook destructor");
+            }
+        }
+
+        struct TaskCapture(Arc<AtomicBool>);
+
+        impl Drop for TaskCapture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let lifecycle_dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = Arc::new(AtomicBool::new(false));
+        let lifecycle_capture = PanickingCapture(Arc::clone(&lifecycle_dropped));
+        let task_capture = TaskCapture(Arc::clone(&task_dropped));
+        let hooks = PoolHooks::new(PoolHooksConfig {
+            lifecycle: Some(AssertUnwindSafe(Arc::new(move |_| {
+                _ = &lifecycle_capture;
+            }))),
+            task: TaskHookConfig::new(
+                TaskEvents::ALL,
+                AssertUnwindSafe(Arc::new(move |_| {
+                    _ = &task_capture;
+                })),
+            ),
+        });
+
+        let payload = catch_unwind(AssertUnwindSafe(|| hooks.release("test"))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"lifecycle hook destructor")
+        );
+        assert!(lifecycle_dropped.load(Ordering::Relaxed));
+        assert!(task_dropped.load(Ordering::Relaxed));
+    }
 
     /// Exercises concurrent hook dispatch and `release()` across threads under `--lib` Miri runs.
     #[test]

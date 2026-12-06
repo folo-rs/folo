@@ -10,6 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
+use std::thread;
 #[cfg(test)]
 use std::thread::{Builder, JoinHandle};
 
@@ -184,8 +185,43 @@ impl PoolInner {
         // Release `thread_init` before emitting `PoolStopped` and detaching lifecycle hooks so a
         // panicking initializer capture destructor still delivers `PoolPoisoned`.
         self.runtime.release_thread_init();
-        self.runtime.notify_pool_stopped();
-        self.runtime.release_hooks();
+        let hooks = ShutdownHookRelease::new(&self.runtime);
+        if thread::panicking() {
+            // Preserve a natural double panic while another destructor is already unwinding.
+            self.runtime.notify_pool_stopped();
+        } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime.notify_pool_stopped();
+        })) {
+            self.runtime.fail_for_shutdown(payload).resume();
+        }
+        drop(hooks);
+    }
+}
+
+/// Releases hook registrations if `PoolStopped` or its failure reporting unwinds.
+struct ShutdownHookRelease<'a> {
+    runtime: &'a PoolRuntime,
+}
+
+impl<'a> ShutdownHookRelease<'a> {
+    fn new(runtime: &'a PoolRuntime) -> Self {
+        Self { runtime }
+    }
+}
+
+impl Drop for ShutdownHookRelease<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            // Do not catch hook destruction during an active unwind.
+            self.runtime.release_hooks();
+            return;
+        }
+
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime.release_hooks();
+        })) {
+            self.runtime.fail_for_shutdown(payload).resume();
+        }
     }
 }
 
@@ -221,8 +257,12 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 // with no result boundary to propagate the retained payload.
 #[cfg_attr(test, mutants::skip)]
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
-    runtime.release_thread_init();
-    runtime.release_hooks();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_thread_init())) {
+        runtime.fail_for_shutdown(payload).resume();
+    }
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())) {
+        runtime.fail_for_shutdown(payload).resume();
+    }
     let failure = runtime.take_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }

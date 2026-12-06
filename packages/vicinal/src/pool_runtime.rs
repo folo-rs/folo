@@ -15,14 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::Result as ThreadResult;
+use std::thread::{self, Result as ThreadResult};
 
 use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
     PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskExecutionObserver,
-    TaskHookSnapshot, TaskObserverEnd, WorkerEvent,
+    TaskHookPanic, TaskHookSnapshot, TaskObserverEnd, TaskObserverPanic, WorkerEvent,
+    wrap_observer_panic,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -53,6 +54,10 @@ pub(crate) struct PoolRuntime {
     // Signals the fixture while a live reservation still holds the builder at the wait.
     #[cfg(test)]
     pub(crate) before_binding_wait: OnceLock<Sender<()>>,
+    #[cfg(test)]
+    // Pauses after reporting cleanup normalization and before atomically ending `Publishing`.
+    pub(crate) before_failure_publication_finish:
+        OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     failure: Mutex<FailureState>,
     pub(crate) result_channel_pool: EventLake,
 }
@@ -78,6 +83,8 @@ impl PoolRuntime {
             before_worker_wait: OnceLock::new(),
             #[cfg(test)]
             before_binding_wait: OnceLock::new(),
+            #[cfg(test)]
+            before_failure_publication_finish: OnceLock::new(),
             failure: Mutex::new(FailureState::Vacant),
             result_channel_pool: EventLake::new(),
         })
@@ -139,8 +146,7 @@ impl PoolRuntime {
         self.hooks.retain_task_hook_snapshot(&self.pool_name)
     }
 
-    /// Invokes `TaskObserver::started` behind panic containment, runs `body` while holding the
-    /// returned worker-local guard on the stack, and drops the guard behind panic containment.
+    /// Runs `TaskObserver::started` and holds its guard across `body` on the worker stack.
     pub(crate) fn run_observation_started<O: TaskExecutionObserver>(
         &self,
         observer: &mut O,
@@ -154,13 +160,23 @@ impl PoolRuntime {
         );
     }
 
-    /// Invokes the concrete observer's terminal callback behind panic containment.
+    /// Runs the consuming terminal callback and marks its panic for observer precedence.
     pub(crate) fn run_observation_finished<O: TaskExecutionObserver>(
         &self,
         observer: O,
         outcome: TaskObserverEnd,
     ) {
-        observer.finished(&self.pool_name, outcome);
+        if thread::panicking() {
+            // Preserve a naturally occurring double panic from the consuming observer call.
+            observer.finished(&self.pool_name, outcome);
+            return;
+        }
+
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            observer.finished(&self.pool_name, outcome);
+        })) {
+            wrap_observer_panic(payload);
+        }
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
@@ -326,6 +342,22 @@ impl PoolRuntime {
     ///
     /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     pub(crate) fn fail(&self, failures: PanicFailures) {
+        let hook_failure = is_hook_failure(failures.primary());
+        let failures = unwrap_hook_failures(failures);
+        if hook_failure {
+            let mut failure = self.failure.lock().expect(NEVER_POISONED);
+            match replace(&mut *failure, FailureState::Unavailable) {
+                FailureState::Publishing(earlier) => {
+                    *failure = FailureState::Publishing(failures.promote_before(earlier));
+                    return;
+                }
+                FailureState::Retained(earlier) => {
+                    *failure = FailureState::Retained(failures.promote_before(earlier));
+                    return;
+                }
+                previous => *failure = previous,
+            }
+        }
         let (message, lifecycle_hook, secondary) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             match &mut *failure {
@@ -335,13 +367,15 @@ impl PoolRuntime {
                     // cannot detach the hook in the window between poison publication and
                     // `complete_failure`.
                     let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
-                    *failure = FailureState::Retained(failures);
+                    *failure = FailureState::Publishing(failures);
                     // Publication and permanent admission rejection become one decision for
                     // submissions and reentrant cleanup. Tracing runs only after this release.
                     self.poisoned.store(true, Ordering::Release);
                     (Some(message), lifecycle_hook, None)
                 }
-                FailureState::Retained(_) => (None, None, Some(failures)),
+                FailureState::Retained(_) | FailureState::Publishing(_) => {
+                    (None, None, Some(failures))
+                }
                 FailureState::Unavailable => {
                     drop(failure);
                     (None, None, Some(failures))
@@ -358,8 +392,18 @@ impl PoolRuntime {
             return;
         };
 
-        if let Some(cleanup) = self.complete_failure(&message, lifecycle_hook) {
-            self.report_secondary_failure(cleanup);
+        if thread::panicking() {
+            // A recursive `PoolPoisoned` failure during another unwind must remain a double panic.
+            self.finish_failure_publication(self.complete_failure(&message, lifecycle_hook), false);
+        } else {
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.complete_failure(&message, lifecycle_hook)
+            })) {
+                Ok(cleanup) => self.finish_failure_publication(cleanup, false),
+                Err(payload) => {
+                    self.finish_failure_publication(Some(PanicFailures::new(payload)), true);
+                }
+            }
         }
     }
 
@@ -371,6 +415,8 @@ impl PoolRuntime {
         &self,
         payload: Box<dyn Any + Send>,
     ) -> Option<PanicFailures> {
+        let hook_failure = is_hook_panic(&payload);
+        let payload = unwrap_hook_payload(payload);
         let (mut failures, message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
@@ -385,8 +431,26 @@ impl PoolRuntime {
                     (failures, Some(message), lifecycle_hook)
                 }
                 FailureState::Retained(mut retained) => {
-                    retained.append(PanicFailures::new(payload));
+                    let later = PanicFailures::new(payload);
+                    retained = if hook_failure {
+                        later.promote_before(retained)
+                    } else {
+                        retained.append(later);
+                        retained
+                    };
                     (retained, None, None)
+                }
+                FailureState::Publishing(publishing) => {
+                    if hook_failure {
+                        *failure = FailureState::Publishing(
+                            PanicFailures::new(payload).promote_before(publishing),
+                        );
+                    } else {
+                        *failure = FailureState::Publishing(publishing);
+                        drop(failure);
+                        self.report_secondary_failure(PanicFailures::new(payload));
+                    }
+                    return None;
                 }
                 FailureState::Unavailable => {
                     drop(failure);
@@ -396,13 +460,95 @@ impl PoolRuntime {
             }
         };
 
-        if let Some(message) = message
-            && let Some(cleanup) = self.complete_failure(&message, lifecycle_hook)
-        {
-            failures.append(cleanup);
+        if let Some(message) = message {
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.complete_failure(&message, lifecycle_hook)
+            })) {
+                Ok(Some(cleanup)) => append_reported_cleanup(&mut failures, cleanup),
+                Ok(None) => {}
+                Err(payload) => {
+                    failures = PanicFailures::new(payload).promote_before(failures);
+                }
+            }
         }
 
         Some(failures)
+    }
+
+    /// Claims a shutdown cleanup panic so reentrant submission cannot steal its payload.
+    pub(crate) fn fail_for_shutdown(&self, payload: Box<dyn Any + Send>) -> PanicFailures {
+        let payload = unwrap_hook_payload(payload);
+        let (mut failures, message, lifecycle_hook) = {
+            let mut failure = self.failure.lock().expect(NEVER_POISONED);
+            let previous = replace(&mut *failure, FailureState::Unavailable);
+            match previous {
+                FailureState::Vacant => {
+                    let failures = PanicFailures::new(payload);
+                    let message = extract_panic_message(failures.primary());
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
+                    self.poisoned.store(true, Ordering::Release);
+                    (failures, Some(message), lifecycle_hook)
+                }
+
+                FailureState::Retained(earlier) => {
+                    *failure = FailureState::Retained(earlier);
+                    (PanicFailures::new(payload), None, None)
+                }
+                FailureState::Unavailable => (PanicFailures::new(payload), None, None),
+                FailureState::Publishing(publishing) => {
+                    *failure = FailureState::Publishing(publishing);
+                    (PanicFailures::new(payload), None, None)
+                }
+            }
+        };
+
+        if let Some(message) = message {
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.complete_failure(&message, lifecycle_hook)
+            })) {
+                Ok(Some(cleanup)) => append_reported_cleanup(&mut failures, cleanup),
+                Ok(None) => {}
+                Err(payload) => {
+                    failures = PanicFailures::new(payload).promote_before(failures);
+                }
+            }
+        }
+
+        failures
+    }
+
+    /// Publishes the primary failure after diagnostics and cleanup finish.
+    fn finish_failure_publication(&self, cleanup: Option<PanicFailures>, promote: bool) {
+        let cleanup = cleanup.map(|mut cleanup| {
+            let hook_failure = is_hook_failure(cleanup.primary());
+            if hook_failure {
+                let cleanup_primary = unwrap_hook_payload(cleanup.take_primary());
+                cleanup = cleanup.with_primary(cleanup_primary);
+            }
+            (cleanup, promote || hook_failure)
+        });
+        #[cfg(test)]
+        if let Some(before_finish) = self.before_failure_publication_finish.get() {
+            before_finish();
+        }
+
+        // Keep `Publishing` visible until normalized cleanup and the retained primary are merged
+        // in one ownership move. Normalization can drop user panic wrappers and must stay outside
+        // the mutex; merging only moves owned payload vectors and cannot invoke user destructors.
+        let mut failure = self.failure.lock().expect(NEVER_POISONED);
+        let FailureState::Publishing(mut retained) =
+            replace(&mut *failure, FailureState::Unavailable)
+        else {
+            unreachable!("the first failure remains publishing until reporting finishes");
+        };
+        if let Some((cleanup, promote)) = cleanup {
+            if promote {
+                retained = cleanup.promote_before(retained);
+            } else {
+                retained.append(cleanup);
+            }
+        }
+        *failure = FailureState::Retained(retained);
     }
 
     /// Reports first publication and drains queues without disposing of caught payloads.
@@ -426,16 +572,34 @@ impl PoolRuntime {
         .map(PanicFailures::new);
         self.drain_groups(|result| {
             if let Err(payload) = result {
+                let hook_failure = is_hook_panic(&payload);
+                let payload = if hook_failure {
+                    unwrap_hook_payload(payload)
+                } else {
+                    payload
+                };
                 let message = extract_panic_message(&payload);
-                let mut cleanup = PanicFailures::new(payload);
+                let primary: Box<dyn Any + Send> = if hook_failure {
+                    Box::new(TaskHookPanic::new(payload))
+                } else {
+                    payload
+                };
+                let mut cleanup = PanicFailures::new(primary);
                 cleanup.record_diagnostic(|| {
                     error!(message, "failure during worker pool cleanup");
                 });
-                PanicFailures::accumulate(&mut failures, cleanup);
+                failures = Some(match failures.take() {
+                    Some(earlier) if hook_failure => cleanup.promote_before(earlier),
+                    Some(mut earlier) => {
+                        earlier.append(cleanup);
+                        earlier
+                    }
+                    None => cleanup,
+                });
             }
         });
         // Emit `PoolPoisoned` after terminal state is published and queues are drained,
-        // outside all locks. Hook panics are contained internally and never poison recursively.
+        // outside all locks. The caller turns a callback panic into the promoted failure.
         if let Some(hook) = lifecycle_hook {
             hook.notify_pool_poisoned();
         }
@@ -476,12 +640,55 @@ impl PoolRuntime {
         let mut failure = self.failure.lock().expect(NEVER_POISONED);
         match replace(&mut *failure, FailureState::Unavailable) {
             FailureState::Retained(failures) => Some(failures),
+            FailureState::Publishing(publishing) => {
+                *failure = FailureState::Publishing(publishing);
+                None
+            }
             FailureState::Vacant => {
                 *failure = FailureState::Vacant;
                 None
             }
             FailureState::Unavailable => None,
         }
+    }
+}
+
+fn is_hook_panic(payload: &Box<dyn Any + Send>) -> bool {
+    payload.is::<TaskObserverPanic>() || payload.is::<TaskHookPanic>()
+}
+
+fn is_hook_failure(payload: &Box<dyn Any + Send>) -> bool {
+    is_hook_panic(payload)
+}
+
+fn unwrap_hook_payload(payload: Box<dyn Any + Send>) -> Box<dyn Any + Send> {
+    match payload.downcast::<TaskObserverPanic>() {
+        Ok(failure) => failure.into_payload(),
+        Err(payload) => match payload.downcast::<TaskHookPanic>() {
+            Ok(failure) => failure.into_payload(),
+            Err(payload) => payload,
+        },
+    }
+}
+
+fn unwrap_hook_failures(failures: PanicFailures) -> PanicFailures {
+    if is_hook_failure(failures.primary()) {
+        let payload = failures.into_primary();
+        let payload = unwrap_hook_payload(payload);
+        PanicFailures::new(payload)
+    } else {
+        failures
+    }
+}
+
+fn append_reported_cleanup(failures: &mut PanicFailures, mut cleanup: PanicFailures) {
+    if is_hook_failure(cleanup.primary()) {
+        let primary = unwrap_hook_payload(cleanup.take_primary());
+        let cleanup = cleanup.with_primary(primary);
+        let earlier = replace(failures, PanicFailures::new(Box::new(())));
+        *failures = cleanup.promote_before(earlier);
+    } else {
+        failures.append(cleanup);
     }
 }
 
@@ -501,6 +708,7 @@ struct RegisteredGroup {
 enum FailureState {
     Vacant,
     Retained(PanicFailures),
+    Publishing(PanicFailures),
     Unavailable,
 }
 
@@ -525,7 +733,12 @@ fn drain_queue(
             return;
         };
 
-        record_failure(catch_unwind(AssertUnwindSafe(|| drop(task))));
+        if thread::panicking() {
+            // Dropping a queued task during another unwind must preserve natural double panics.
+            drop(task);
+        } else {
+            record_failure(catch_unwind(AssertUnwindSafe(|| drop(task))));
+        }
     }
 }
 
@@ -547,6 +760,8 @@ mod tests {
     use std::any::Any;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use std::thread::spawn;
 
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
@@ -677,5 +892,56 @@ mod tests {
         drop(failures);
 
         assert!(unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn publishing_failure_keeps_ownership_during_cleanup_normalization() {
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        let (entered, arrival) = channel();
+        let (release, wait) = channel();
+        let wait = Mutex::new(wait);
+        runtime
+            .before_failure_publication_finish
+            .set(Box::new(move || {
+                entered.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }))
+            .unwrap_or_else(|_| panic!("the publication pause is installed once"));
+
+        let publisher = spawn({
+            let runtime = Arc::clone(&runtime);
+            move || runtime.fail(PanicFailures::new(Box::new("primary")))
+        });
+        arrival.recv().unwrap();
+        runtime.fail(PanicFailures::new(Box::new(TaskObserverPanic::new(
+            Box::new("observer cleanup"),
+        ))));
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+
+        let failure = runtime
+            .take_failure()
+            .expect("publishing remains claimable after merge");
+        assert_eq!(
+            failure.primary().downcast_ref::<&str>(),
+            Some(&"observer cleanup")
+        );
+    }
+
+    #[test]
+    fn shutdown_hook_panic_does_not_consume_retained_worker_failure() {
+        struct WorkerFailure;
+
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        runtime.fail(PanicFailures::new(Box::new(WorkerFailure)));
+
+        let shutdown = runtime.fail_for_shutdown(Box::new("shutdown hook failure"));
+        assert_eq!(
+            shutdown.primary().downcast_ref::<&str>(),
+            Some(&"shutdown hook failure")
+        );
+
+        let worker = runtime.take_failure().unwrap();
+        assert!(worker.primary().is::<WorkerFailure>());
     }
 }

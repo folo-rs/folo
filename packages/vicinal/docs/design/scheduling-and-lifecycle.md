@@ -45,8 +45,9 @@ owner from one of its worker callbacks. Capture a scheduler for follow-up submis
 
 ## Infrastructure failures
 
-A panic in policy selection, worker setup, initialization or a worker update poisons the whole
-pool. The pool stops accepting work, cancels queued tasks and lets already executing tasks
+A panic in policy selection, worker setup, initialization, a worker update, a hook callback or
+a task observer poisons the whole pool. The pool stops accepting work, cancels queued tasks and
+lets already executing tasks
 finish. Joined handles for cancelled tasks retain their bodies; they do not carry the failure
 that poisoned the pool. A panic in a task body is a task failure and does not poison the pool.
 
@@ -60,12 +61,14 @@ submission to claim the cause resumes the original panic; all other submissions 
 pool panic with a generic poisoned-pool message. This applies across scheduler clones, task
 priorities and fire-and-forget calls. A policy panic inside a submission can be reported by
 that call. A worker panic after a submission returns cannot retroactively fail the call.
-Later failures during cleanup or tracing do not replace the cause.
+Later unrelated failures during cleanup or tracing do not replace the cause. A hook or observer
+failure raised while handling a failure is promoted according to that failure boundary.
 
 Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
-take or rethrow the cause. A panic encountered while cleaning up the pool follows the same
-reporting rule; `Pool::drop()` does not propagate it. A retained scheduler can therefore
-report the cause after pool shutdown.
+take or rethrow an already-recorded cause. A `PoolStopped` callback or hook-registration
+destructor panic during that drop is owned by the shutdown boundary, poisons the pool and
+propagates after required hook cleanup finishes. A retained scheduler can report an earlier
+worker or submission cause after pool shutdown.
 If nobody ever claims the cause, the error event is its report; destruction is not a second
 reporting channel.
 

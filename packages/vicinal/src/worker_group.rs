@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -99,6 +100,11 @@ pub struct WorkerGroup {
 }
 
 impl WorkerGroup {
+    #[cfg(test)]
+    pub(crate) fn pool_is_poisoned(&self) -> bool {
+        self.runtime.is_poisoned()
+    }
+
     pub(crate) fn new(runtime: Arc<PoolRuntime>, registration: GroupRegistration) -> Self {
         let (id, state) = registration.into_parts();
         runtime.register_group(&state);
@@ -597,12 +603,38 @@ struct WorkerExitGuard<'a> {
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
+        let accounting = WorkerExitAccounting {
+            group: self.group,
+            phase: self.phase,
+            #[cfg(test)]
+            initialized: self.initialized,
+        };
         if self.phase == WorkerExitPhase::Ready {
             // Emit before `mark_worker_finished` / `end_worker` so shutdown barriers do not
             // unblock until every ready worker has reported leaving.
-            self.group.runtime.notify_worker_leaving(self.group.id);
+            if thread::panicking() {
+                // A second callback panic must remain a natural double panic.
+                self.group.runtime.notify_worker_leaving(self.group.id);
+            } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                self.group.runtime.notify_worker_leaving(self.group.id);
+            })) {
+                self.group.runtime.fail(PanicFailures::new(payload));
+            }
         }
+        drop(accounting);
+    }
+}
 
+/// Releases worker participation even when `WorkerLeaving` notification unwinds.
+struct WorkerExitAccounting<'a> {
+    group: &'a WorkerGroup,
+    phase: WorkerExitPhase,
+    #[cfg(test)]
+    initialized: bool,
+}
+
+impl Drop for WorkerExitAccounting<'_> {
+    fn drop(&mut self) {
         #[cfg(test)]
         if self.initialized {
             self.group
@@ -756,8 +788,20 @@ impl WorkerGroupState {
             }
             *state = GroupAddedState::Notifying;
         }
-        runtime.notify_group_added(id);
-        self.finish_group_added_notification();
+        let mut completion = GroupAddedCompletion::new(self);
+        if thread::panicking() {
+            runtime.notify_group_added(id);
+            completion.finish();
+            return;
+        }
+        match catch_unwind(AssertUnwindSafe(|| runtime.notify_group_added(id))) {
+            Ok(()) => completion.finish(),
+            Err(payload) => {
+                completion.abort();
+                runtime.fail(PanicFailures::new(payload));
+                panic!("worker group lifecycle notification failed");
+            }
+        }
     }
 
     /// Marks a deferred `GroupAdded` notification aborted without invoking the hook.
@@ -770,6 +814,17 @@ impl WorkerGroupState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if *state == GroupAddedState::Pending {
+            *state = GroupAddedState::Aborted;
+            self.group_added_changed.notify_all();
+        }
+    }
+
+    fn fail_group_added_notification(&self) {
+        let mut state = self
+            .group_added_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *state == GroupAddedState::Notifying {
             *state = GroupAddedState::Aborted;
             self.group_added_changed.notify_all();
         }
@@ -868,6 +923,39 @@ impl WorkerGroupState {
     pub(crate) fn mark_startup_failed_if_started(&self, poisoned: bool) {
         if poisoned {
             _ = self.startup.set(Err(()));
+        }
+    }
+}
+
+/// Completes worker startup coordination even when `GroupAdded` notification unwinds.
+struct GroupAddedCompletion<'a> {
+    state: &'a WorkerGroupState,
+    pending: bool,
+}
+
+impl<'a> GroupAddedCompletion<'a> {
+    fn new(state: &'a WorkerGroupState) -> Self {
+        Self {
+            state,
+            pending: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.pending = false;
+        self.state.finish_group_added_notification();
+    }
+
+    fn abort(&mut self) {
+        self.pending = false;
+        self.state.fail_group_added_notification();
+    }
+}
+
+impl Drop for GroupAddedCompletion<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.state.fail_group_added_notification();
         }
     }
 }

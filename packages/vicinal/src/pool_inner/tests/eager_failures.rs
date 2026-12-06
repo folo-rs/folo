@@ -473,6 +473,49 @@ fn binding_error_reports_initializer_cleanup_panic() {
 }
 
 #[test]
+fn failed_binding_hook_destructor_poisons_surviving_group() {
+    #[derive(Debug)]
+    struct GroupRetainingFailure {
+        group: Arc<Mutex<Option<WorkerGroup>>>,
+    }
+
+    impl WorkerPolicy for GroupRetainingFailure {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            *self.group.lock().unwrap() = Some(context.groups().add(""));
+            Err::<NeverBound, _>(BindError::new(IoError::other("injected binding failure")))
+        }
+    }
+
+    struct PanickingHookCapture;
+
+    impl Drop for PanickingHookCapture {
+        fn drop(&mut self) {
+            panic!("failed binding hook destructor");
+        }
+    }
+
+    let group = Arc::new(Mutex::new(None));
+    let capture = PanickingHookCapture;
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        _ = Pool::builder()
+            .worker_policy(GroupRetainingFailure {
+                group: Arc::clone(&group),
+            })
+            .on_lifecycle(move |_| {
+                _ = &capture;
+            })
+            .build();
+    }))
+    .unwrap_err();
+
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"failed binding hook destructor")
+    );
+    assert!(group.lock().unwrap().as_ref().unwrap().pool_is_poisoned());
+}
+
+#[test]
 fn worker_failure_survives_bound_policy_drop_panic() {
     let (dropped, policy_dropped) = channel();
     let builder = Pool::builder()

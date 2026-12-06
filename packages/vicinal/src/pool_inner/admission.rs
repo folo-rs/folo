@@ -1,5 +1,6 @@
 //! Submission ownership, policy selection and queue admission.
 
+use std::any::Any;
 #[cfg(test)]
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,6 +11,7 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use event_listener::IntoNotification;
 use tracing::trace;
 
+use crate::hooks::{TaskHookPanic, TaskObserverPanic};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolInner, WorkerGroupState,
@@ -38,6 +40,13 @@ pub(crate) struct SubmissionFailure {
 }
 
 impl SubmissionFailure {
+    pub(crate) fn from_failures(failures: Option<PanicFailures>) -> Self {
+        Self {
+            failures,
+            admitted: false,
+        }
+    }
+
     fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
         let mut failure = Self {
             failures,
@@ -64,6 +73,16 @@ impl SubmissionFailure {
     #[cfg_attr(test, mutants::skip)]
     fn append(&mut self, cleanup: Option<PanicFailures>) {
         if let Some(cleanup) = cleanup {
+            if is_hook_failure(cleanup.primary()) {
+                let payload = unwrap_hook_payload(cleanup.into_primary());
+                let cleanup = PanicFailures::new(payload);
+                self.failures = Some(match self.failures.take() {
+                    Some(earlier) => cleanup.promote_before(earlier),
+                    None => cleanup,
+                });
+                return;
+            }
+
             if let Some(failures) = &mut self.failures {
                 failures.append(cleanup);
             } else {
@@ -72,12 +91,40 @@ impl SubmissionFailure {
         }
     }
 
+    /// Promotes an observer or hook panic over the failure the submission already owns.
+    pub(crate) fn promote_panic(&mut self, payload: Box<dyn Any + Send>) {
+        let cleanup = PanicFailures::new(payload);
+        self.failures = Some(match self.failures.take() {
+            Some(earlier) => cleanup.promote_before(earlier),
+            None => cleanup,
+        });
+    }
+
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
     fn resume(self) -> ! {
         if let Some(failures) = self.failures {
+            if is_hook_failure(failures.primary()) {
+                let payload = unwrap_hook_payload(failures.into_primary());
+                std::panic::resume_unwind(payload);
+            }
+
             failures.resume();
         }
         panic!("worker pool is poisoned");
+    }
+}
+
+fn is_hook_failure(payload: &Box<dyn Any + Send>) -> bool {
+    payload.is::<TaskObserverPanic>() || payload.is::<TaskHookPanic>()
+}
+
+fn unwrap_hook_payload(payload: Box<dyn Any + Send>) -> Box<dyn Any + Send> {
+    match payload.downcast::<TaskObserverPanic>() {
+        Ok(failure) => failure.into_payload(),
+        Err(payload) => match payload.downcast::<TaskHookPanic>() {
+            Ok(failure) => failure.into_payload(),
+            Err(payload) => payload,
+        },
     }
 }
 

@@ -9,8 +9,8 @@ use crate::worker_policy::WorkerGroupId;
 
 /// Shared callback invoked for subscribed per-task lifecycle transitions.
 ///
-/// The callback is only invoked behind [`contain_hook_panic`](crate::hooks::registry::contain_hook_panic),
-/// so its captures do not need to be unwind-safe.
+/// Its captures need not be unwind-safe because Vicinal invokes the callback only at infrastructure
+/// failure boundaries.
 pub(crate) type TaskHook = AssertUnwindSafe<Arc<dyn Fn(TaskEvent<'_>) + Send + Sync>>;
 
 /// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).

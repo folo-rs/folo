@@ -43,7 +43,28 @@ impl PanicFailures {
         self.secondary.append(&mut later.secondary);
     }
 
+    /// Makes a failure raised during cleanup primary over the failure it handled.
+    pub(crate) fn promote_before(mut self, mut earlier: Self) -> Self {
+        self.secondary.extend(earlier.primary.take());
+        self.secondary.append(&mut earlier.secondary);
+        self
+    }
+
+    /// Moves the original panic out without dropping the remaining owned failures.
+    pub(crate) fn take_primary(&mut self) -> Box<dyn Any + Send> {
+        self.primary
+            .take()
+            .expect("a failure owner keeps its primary payload until extraction")
+    }
+
+    /// Reconstructs ownership around an already-extracted primary and retained secondaries.
+    pub(crate) fn with_primary(mut self, primary: Box<dyn Any + Send>) -> Self {
+        self.primary = Some(primary);
+        self
+    }
+
     /// Records failure at a boundary where cleanup may also succeed.
+    #[cfg(test)]
     pub(crate) fn accumulate(target: &mut Option<Self>, failures: Self) {
         if let Some(retained) = target {
             retained.append(failures);

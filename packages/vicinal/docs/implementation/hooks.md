@@ -25,9 +25,10 @@ dropping a cloned callback.
   selected post-admission events. `STARTED`, `FINISHED`, and `CANCELLED` reuse that retained
   callback without acquiring the registry mutex or changing the callback reference count. This
   also keeps delivery stable if concurrent shutdown detaches the registry while an observer is
-  finishing. The snapshot owns panic-contained release independently of transfer, so submission
-  preparation can unwind without exposing the callback destructor. The worker group's task pool
-  still allocates storage when the applicable layout has no reusable capacity.
+  finishing. The snapshot owns release independently of transfer, so submission preparation can
+  unwind without losing the retained reference. Destruction follows the task's infrastructure
+  failure boundary. The worker group's task pool still allocates storage when the applicable
+  layout has no reusable capacity.
 
 ## Admission tracking and deterministic happens-before
 
@@ -46,12 +47,11 @@ clean shutdown rejection.
 * On execution (`VicinalTask::call`), `ObservedTask` keeps `body` intact across scheduling-delay
   metric preparation so a panic before execution falls through to `PinnedDrop` cancellation. It
   then invokes `on_task(Started)` and delegates execution through the concrete
-  `TaskExecutionObserver`, which runs `observer.started(worker)` behind panic containment, holds
-  `O::Guard<'_>` on the worker stack while `body.run()` and execution-time metric observation
-  execute, and drops the guard behind panic containment before returning. Any execution-time
-  metric panic is held until after `observer.finished(Returned | Panicked)`, `on_task(Finished)`,
-  and `B::finish(completion)` complete. Callers awaiting `JoinHandle` therefore observe all
-  terminal hooks already completed.
+  `TaskExecutionObserver`, which runs `observer.started(worker)`, holds `O::Guard<'_>` on the
+  worker stack while `body.run()` and execution-time metric observation execute, and then releases
+  the guard. An observer or guard failure poisons the pool. `PendingCompletion` retains the joined
+  result or cancellation so terminal notification unwind cannot disconnect the result channel.
+  Any execution-time metric panic is held until after terminal observer and hook delivery.
 * On drop (`PinnedDrop::drop`), if `body` is still `Some`:
   * If `admitted` is true, `ObservedTask` invokes `observer.finished(Cancelled)` and
     `on_task(Cancelled)` before `body.cancel()` delivers `Err(TaskError::cancelled(...))`.
@@ -60,42 +60,47 @@ clean shutdown rejection.
     `TaskEvent::Cancelled`.
 
 Before routing, `PreparedObservedSubmission` owns both the body and observer. `PoolInner` claims
-or checks the pool's primary failure before disposing this preparation, so observer cleanup that
-reenters submission cannot replace that primary failure. Cleanup reports `NotAdmitted` exactly
-once and then releases the body. Joined clean-shutdown rejection rents its result channel first,
-then reports `NotAdmitted` before recovering the body into the cancellation error.
+or checks the pool's primary failure before disposing this preparation. Observer cleanup reports
+`NotAdmitted` exactly once and marks its panic for promotion over any failure the submission was
+already handling. Joined clean-shutdown rejection rents its result channel first, then reports
+`NotAdmitted` before recovering the body into the cancellation error.
 `ObservedTaskBuilder` similarly owns its pending observer until transfer and reports
-`NotAdmitted` from `Drop` when the caller abandons it. Its terminal callback and observer
-destructor run behind the same panic containment.
+`NotAdmitted` from `Drop` when the caller abandons it. Normal callback or destructor panics poison
+the runtime and then propagate to that caller.
 
-`TaskExecutionObserver` contains the observer guard's destructor after both normal body
-preparation and preparation unwinding. It catches an infrastructure panic while the guard is
-alive, contains guard teardown, and resumes the original panic. Normal task-body panics already
-become `TaskObserverEnd::Panicked` inside the observed body before this boundary.
+Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Observer
+methods, observer destructors and guard destructors instead remain infrastructure panics. If a
+guard fails after body execution, the wrapper records the body's outcome and still delivers
+`observer.finished(Returned | Panicked)` from task cleanup. A second panic during that unwind
+uses Rust's normal double-panic behavior.
 
-## Panic containment and callback release
+## Panic routing and callback release
 
 Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
 invoke them after releasing the mutex. `ObservedTask` instead captures one task-hook snapshot at
-submission and borrows its `Arc` for selected execution and cancellation events. Every callback
-invocation runs inside `contain_hook_panic`. Releasing a transient or task-retained `Arc` happens
-in a separate containment boundary outside registry and queue locks, so a panic in the callback
-body or its `Drop` is logged via `tracing::error!` and disposed of through `PanicFailures` without
-poisoning the pool.
+submission and borrows its `Arc` for selected execution and cancellation events. Callback bodies
+and final `Arc` releases run outside registry and queue locks. Their panics reach the owning
+submission, worker, construction or shutdown boundary, which publishes the payload as an
+infrastructure failure. `PoolPoisoned` reporting catches a callback panic only to promote it above
+the failure that caused recursive notification, then retains it for the next eligible claim.
+The runtime marks that failure `Publishing` until cleanup and notification finish, so reentrant
+submissions cannot take the payload partway through reporting.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
-their respective slot mutexes, dropping each taken callback outside the lock behind panic
-containment. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`,
+their respective slot mutexes, then drops each detached callback without a panic boundary around
+both slots. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`,
 `release_thread_init()` runs first so a panicking initializer destructor still emits
 `PoolPoisoned`, followed by `notify_pool_stopped()` and `release_hooks()`. On infrastructure
 failure, `PoolRuntime::fail` and `fail_for_submission` retain the lifecycle callback before
 publishing `poisoned = true` so concurrent shutdown cannot detach `PoolPoisoned` in between.
-On failed builds, `runtime_build_error()` calls `release_thread_init()` before
-`release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
+An RAII shutdown release guard completes hook detachment if `PoolStopped` unwinds. It claims
+shutdown-owned panic state before resuming, so a retained scheduler cannot steal that payload
+between notification and hook release. On failed builds, `runtime_build_error()` calls
+`release_thread_init()` before `release_hooks()`, and `PoolInner::drop()` acts as a final safety net.
 
-Panic containment applies when one panic unwinds to a Vicinal containment boundary. It does not
-convert a second panic during that unwind into a recoverable observer failure; Rust's normal
-double-panic behavior, including process termination, remains in effect.
+Vicinal catches infrastructure panics only to perform required ownership and synchronization
+cleanup before re-propagating or retaining them. It never suppresses a naturally occurring second
+panic; Rust's normal double-panic behavior remains in effect.
 
 ## Group registration and worker readiness
 

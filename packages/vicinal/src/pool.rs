@@ -14,7 +14,7 @@ use new_zealand::nz;
 use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
-use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
+use crate::{BuildError, GroupSample, PoolInner, Scheduler, inspect_groups};
 
 /// Experimentally determined as providing good throughput under
 /// heavy I/O primitive create/destroy workload.
@@ -148,16 +148,7 @@ impl Default for Pool {
 impl Drop for Pool {
     #[cfg_attr(test, mutants::skip)] // Removing shutdown strands sleeping workers.
     fn drop(&mut self) {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-            self.inner.shutdown_and_wait_for_workers();
-        })) {
-            self.inner.runtime.fail(PanicFailures::new(payload));
-            // The production shutdown path contains user cleanup panics. This second pass only
-            // guards internal cleanup invariants from unwinding out of the owner's destructor.
-            _ = catch_unwind(AssertUnwindSafe(|| {
-                self.inner.shutdown_and_wait_for_workers();
-            }));
-        }
+        self.inner.shutdown_and_wait_for_workers();
     }
 }
 
@@ -306,8 +297,8 @@ impl PoolBuilder {
     /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
     /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
     ///
-    /// Hooks are purely observational: a callback panic that reaches Vicinal's containment
-    /// boundary is logged via [`tracing`] and discarded without poisoning the pool. Shutdown
+    /// A callback or callback-capture destructor panic is an infrastructure failure that poisons
+    /// the pool through the owning lifecycle boundary. Shutdown
     /// detaches the registration after [`LifecycleEvent::PoolStopped`] is delivered, or when
     /// [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it alive; captures retained
     /// by an in-flight or reserved delivery are destroyed when that delivery finishes.
@@ -330,9 +321,9 @@ impl PoolBuilder {
     /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
     /// task event callbacks and clears any previously configured task hook.
     ///
-    /// Hooks are purely observational: a callback panic that reaches Vicinal's containment
-    /// boundary is logged via [`tracing`] and discarded without poisoning the pool or altering
-    /// task outcomes. Shutdown detaches the registration after [`LifecycleEvent::PoolStopped`]
+    /// A callback or callback-capture destructor panic is an infrastructure failure that poisons
+    /// the pool through the owning submission or worker boundary. Shutdown detaches the
+    /// registration after [`LifecycleEvent::PoolStopped`]
     /// is delivered, or when [`Self::build`] fails, so idle [`Scheduler`] clones do not keep it
     /// alive; captures retained by an in-flight or reserved delivery are destroyed when that
     /// delivery finishes.

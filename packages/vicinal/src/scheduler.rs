@@ -2,7 +2,9 @@
 
 use std::any::type_name;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::thread;
 
 use events_once::{PooledReceiver, PooledSender};
 use tracing::trace;
@@ -267,8 +269,8 @@ impl Scheduler {
             observer,
             task_hook,
         );
-        let submission = self.submit_joined_task(state, task, receiver, urgent);
-        observation.finish(&submission, |(_, outcome)| *outcome);
+        let mut submission = self.submit_joined_task(state, task, receiver, urgent);
+        observation.finish(&mut submission, |(_, outcome)| *outcome);
         let (handle, _) = submission?;
         Ok(handle)
     }
@@ -320,8 +322,8 @@ impl Scheduler {
             observer,
             task_hook,
         );
-        let submission = self.submit_fire_and_forget_task(state, task, urgent);
-        observation.finish(&submission, |outcome| *outcome);
+        let mut submission = self.submit_fire_and_forget_task(state, task, urgent);
+        observation.finish(&mut submission, |outcome| *outcome);
         _ = submission?;
         Ok(())
     }
@@ -361,7 +363,7 @@ impl Scheduler {
         let mut observation =
             PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
 
-        let submission = if observation.needs_wrapper() {
+        let mut submission = if observation.needs_wrapper() {
             let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_with_hooks(
                 task.take()
@@ -384,7 +386,7 @@ impl Scheduler {
             self.submit_joined_task(state, wrapped, receiver, urgent)
         };
 
-        observation.finish(&submission, |(_, outcome)| *outcome);
+        observation.finish(&mut submission, |(_, outcome)| *outcome);
 
         let (handle, _) = submission?;
         Ok(handle)
@@ -427,7 +429,7 @@ impl Scheduler {
             TaskKind::FireAndForget,
         );
 
-        let submission = if observation.needs_wrapper() {
+        let mut submission = if observation.needs_wrapper() {
             let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_and_forget_with_hooks(
                 task.take().expect(
@@ -450,7 +452,7 @@ impl Scheduler {
             self.submit_fire_and_forget_task(state, wrapped, urgent)
         };
 
-        observation.finish(&submission, |outcome| *outcome);
+        observation.finish(&mut submission, |outcome| *outcome);
 
         _ = submission?;
         Ok(())
@@ -677,10 +679,27 @@ impl<O: TaskObserver> Debug for ObservedTaskBuilder<'_, O> {
 impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
     fn drop(&mut self) {
         if let Some(observer) = self.observer.take() {
-            self.scheduler.inner.runtime.run_observation_finished(
-                InlineTaskObserver::new(observer),
-                TaskObserverEnd::NotAdmitted,
-            );
+            if thread::panicking() {
+                // Dropping an abandoned builder during another unwind must preserve double panic.
+                self.scheduler.inner.runtime.run_observation_finished(
+                    InlineTaskObserver::new(observer),
+                    TaskObserverEnd::NotAdmitted,
+                );
+                return;
+            }
+
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                self.scheduler.inner.runtime.run_observation_finished(
+                    InlineTaskObserver::new(observer),
+                    TaskObserverEnd::NotAdmitted,
+                );
+            })) {
+                self.scheduler
+                    .inner
+                    .runtime
+                    .fail_for_shutdown(payload)
+                    .resume();
+            }
         }
     }
 }
@@ -691,7 +710,7 @@ struct PreparedObservedSubmission<F, O: TaskObserver> {
     task: Option<F>,
     // Retained until the task wrapper can own it inline or reports `NotAdmitted`.
     observer: Option<O>,
-    // Runs panic-contained observer cleanup for every rejection path.
+    // Reports `NotAdmitted` and releases the concrete observer on every rejection path.
     runtime: Arc<PoolRuntime>,
 }
 
@@ -743,12 +762,13 @@ impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
     }
 
     fn finish_not_admitted(&mut self) {
-        if let Some(observer) = self.observer.take() {
-            self.runtime.run_observation_finished(
-                InlineTaskObserver::new(observer),
-                TaskObserverEnd::NotAdmitted,
-            );
-        }
+        let Some(observer) = self.observer.take() else {
+            return;
+        };
+        self.runtime.run_observation_finished(
+            InlineTaskObserver::new(observer),
+            TaskObserverEnd::NotAdmitted,
+        );
     }
 }
 
@@ -782,6 +802,7 @@ fn allocate_task<T: VicinalTask>(
 
 /// Per-submission hook state shared by joined and fire-and-forget admission paths.
 struct PreparedTaskHooks<'a> {
+    runtime: &'a PoolRuntime,
     group: WorkerGroupId,
     priority: TaskPriority,
     kind: TaskKind,
@@ -806,6 +827,7 @@ impl<'a> PreparedTaskHooks<'a> {
         let task_hook = runtime.retain_task_hook_snapshot();
 
         Self {
+            runtime,
             group,
             priority,
             kind,
@@ -827,7 +849,7 @@ impl<'a> PreparedTaskHooks<'a> {
     /// Delivers `TaskEvent::Admitted` according to the submission's admission disposition.
     fn finish<T>(
         self,
-        result: &Result<T, SubmissionFailure>,
+        result: &mut Result<T, SubmissionFailure>,
         outcome: impl FnOnce(&T) -> AdmissionOutcome,
     ) {
         let was_admitted = match result {
@@ -835,8 +857,19 @@ impl<'a> PreparedTaskHooks<'a> {
             Err(failure) => failure.was_admitted(),
         };
 
-        if was_admitted && let Some(hook) = self.admitted_hook {
-            hook.notify_admitted(self.group, self.priority, self.kind);
+        if was_admitted
+            && let Some(hook) = self.admitted_hook
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                hook.notify_admitted(self.group, self.priority, self.kind);
+            }))
+        {
+            match result {
+                Err(failure) => failure.promote_panic(payload),
+                Ok(_) => {
+                    let failures = self.runtime.fail_for_submission(payload);
+                    *result = Err(SubmissionFailure::from_failures(failures));
+                }
+            }
         }
     }
 }
