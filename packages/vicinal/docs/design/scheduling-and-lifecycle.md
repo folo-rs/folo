@@ -82,7 +82,9 @@ If nobody ever claims the cause, the error event is its report; destruction is n
 reporting channel.
 
 Construction is the exception: `PoolBuilder::build()` waits for workers reserved during
-binding to initialize or for their reservations to be cancelled. A binding or worker startup
+binding to initialize or for their reservations to be cancelled. Worker initialization and
+initial policy updates start only after binding returns successfully. A policy must return
+from binding without waiting for worker initialization or readiness. A binding or worker startup
 failure stops construction. The builder waits for participating workers to leave and returns
 `BuildError`, never a partial pool. If the operating system refuses to start an eager worker,
 the error identifies the group's locality and retains the original I/O error in its source chain.

@@ -1,7 +1,7 @@
 use std::io::Error as IoError;
-use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, spawn};
 
@@ -12,6 +12,7 @@ use ohno::ErrorExt;
 use testing::with_watchdog;
 
 use crate::build_error::BuildPanicked;
+use crate::hooks::LifecycleEvent;
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, Worker, WorkerGroup, WorkerGroupId, WorkerGroups,
     WorkerPolicy,
@@ -22,14 +23,6 @@ use crate::{BuiltInWorkerPolicy, EagerProcessorHardwareMismatch, Pool};
 struct BindingFailure;
 /// Distinguishes a policy destructor panic from the binding error returned first.
 struct PolicyDropFailure;
-
-/// Distinguishes the expected binding signal from an unexpected worker return.
-#[derive(Debug, Eq, PartialEq)]
-enum BindingEvent {
-    Ready,
-    Failed,
-    Returned,
-}
 
 /// Reports an ordinary binding error, optionally superseded by a policy destructor panic.
 #[derive(Debug)]
@@ -51,50 +44,46 @@ impl WorkerPolicy for FailingBindingPolicy {
     }
 }
 
-/// Keeps an initialized worker participating until the controller releases cleanup.
+/// Keeps a registered worker participating until the controller releases cleanup.
 #[derive(Debug)]
 struct BindingWorker {
     started: Sender<(WorkerGroup, JoinHandle<()>)>,
     build_events: Sender<BuildEvent>,
     release: Receiver<()>,
+    updates: Arc<AtomicUsize>,
 }
 
 impl BindingWorker {
     fn start(self, group: WorkerGroup) {
-        let (events, progress) = channel();
-        let release = Mutex::new(Some(self.release));
-        assert!(
-            group
-                .state()
-                .before_wait
-                .set(Box::new({
-                    let events = events.clone();
-                    move |_, _| {
-                        // Ordinary binding failure resolves readiness before waiting for
-                        // participation. Parking in the initializer would block that first wait.
-                        if let Some(release) = release.lock().unwrap().take() {
-                            events.send(BindingEvent::Ready).unwrap();
-                            _ = release.recv();
-                        }
-                    }
-                }))
-                .is_ok()
-        );
+        let (waiting, progress) = channel();
+        group.observe_worker_binding_wait(waiting.clone());
         group.observe_worker_wait(self.build_events, BuildEvent::Waiting);
-        let worker = group.add_worker();
+        let cleanup = BindingWorkerCleanup {
+            release: self.release,
+            waiting: waiting.clone(),
+        };
+        let worker = group.add_worker().on_update(move || {
+            _ = &cleanup;
+            _ = waiting.send(());
+            self.updates.fetch_add(1, Ordering::Relaxed);
+        });
         self.started
-            .send((
-                group,
-                spawn(move || {
-                    let result = catch_unwind(|| worker.run());
-                    _ = events.send(BindingEvent::Returned);
-                    result.unwrap();
-                }),
-            ))
+            .send((group, spawn(move || worker.run())))
             .unwrap();
-        // An early worker return also releases binding; the controller rejects a build
-        // that returns without observing live participation.
-        _ = progress.recv().unwrap();
+        progress.recv().unwrap();
+    }
+}
+
+/// Keeps worker participation active while its unused callback is destroyed.
+struct BindingWorkerCleanup {
+    release: Receiver<()>,
+    waiting: Sender<()>,
+}
+
+impl Drop for BindingWorkerCleanup {
+    fn drop(&mut self) {
+        _ = self.waiting.send(());
+        _ = self.release.recv();
     }
 }
 
@@ -171,23 +160,25 @@ impl Drop for PanickingBoundDropPolicy {
 #[derive(Debug)]
 struct StartupFailurePolicy {
     worker_observer: Arc<Mutex<Option<WorkerGroup>>>,
-    ready: Mutex<Option<(Sender<BindingEvent>, Receiver<BindingEvent>)>>,
 }
 
 impl WorkerPolicy for StartupFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         let group = context.groups().add("");
         *self.worker_observer.lock().unwrap() = Some(group.clone());
-        let (returned, ready) = {
-            let mut ready = self.ready.lock().unwrap();
-            ready.take().unwrap()
-        };
-        let worker = group.add_worker();
+        let (waiting, ready) = channel();
+        group.observe_worker_binding_wait(waiting.clone());
+        let worker = group.add_worker().on_update({
+            let waiting = waiting.clone();
+            move || {
+                _ = waiting.send(());
+            }
+        });
         _ = spawn(move || {
             worker.run();
-            _ = returned.send(BindingEvent::Returned);
+            _ = waiting.send(());
         });
-        assert_eq!(ready.recv().unwrap(), BindingEvent::Ready);
+        ready.recv().unwrap();
         panic_any(BindingFailure);
         #[allow(
             unreachable_code,
@@ -203,30 +194,15 @@ impl BoundPolicy for StartupFailurePolicy {
     }
 }
 
-/// Starts a failing worker, observes published failure, then returns from binding.
+/// Starts a worker whose initializer fails after binding.
 #[derive(Debug)]
 struct ReturningFailurePolicy;
 
 impl WorkerPolicy for ReturningFailurePolicy {
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
         let group = context.groups().add("");
-        let (events, failure) = channel();
-        assert!(
-            group
-                .state()
-                .before_failure_exit
-                .set(Box::new({
-                    let events = events.clone();
-                    move || events.send(BindingEvent::Failed).unwrap()
-                }))
-                .is_ok()
-        );
         let worker = group.add_worker();
-        _ = spawn(move || {
-            worker.run();
-            _ = events.send(BindingEvent::Returned);
-        });
-        assert_eq!(failure.recv().unwrap(), BindingEvent::Failed);
+        _ = spawn(move || worker.run());
         Ok(self)
     }
 }
@@ -314,7 +290,7 @@ impl BoundPolicy for ObservedBoundPolicy {
 fn policy_binding_failure_stops_started_workers() {
     with_watchdog(|| {
         let observer = Arc::new(Mutex::new(None));
-        let (ready, worker_ready) = channel();
+        let initialized = Arc::new(AtomicUsize::new(0));
         let error = Pool::builder()
             .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
                 nz!(1),
@@ -322,9 +298,13 @@ fn policy_binding_failure_stops_started_workers() {
             )))
             .worker_policy(StartupFailurePolicy {
                 worker_observer: Arc::clone(&observer),
-                ready: Mutex::new(Some((ready.clone(), worker_ready))),
             })
-            .thread_init(move || ready.send(BindingEvent::Ready).unwrap())
+            .thread_init({
+                let initialized = Arc::clone(&initialized);
+                move || {
+                    initialized.fetch_add(1, Ordering::Relaxed);
+                }
+            })
             .build()
             .unwrap_err();
 
@@ -335,6 +315,7 @@ fn policy_binding_failure_stops_started_workers() {
             .take()
             .expect("binding retained the created group for observation");
         assert_eq!(group.worker_count(), 0);
+        assert_eq!(initialized.load(Ordering::Relaxed), 0);
     });
 }
 
@@ -348,13 +329,15 @@ fn ordinary_binding_error_waits_for_binding_workers() {
     assert_failed_binding_waits_for_workers(false);
 }
 
-/// Keeps one initialized worker in participation until construction reaches its cleanup wait.
+/// Keeps one registered worker in participation until construction reaches its cleanup wait.
 fn assert_failed_binding_waits_for_workers(panic_on_drop: bool) {
     with_watchdog(move || {
         let (release_worker, worker_release) = channel();
         let (events, build_events) = channel();
         let (started, worker_observer) = channel();
         let (dropped, policy_dropped) = channel();
+        let updates = Arc::new(AtomicUsize::new(0));
+        let worker_updates = Arc::clone(&updates);
         let construction = spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 Pool::builder()
@@ -367,6 +350,7 @@ fn assert_failed_binding_waits_for_workers(panic_on_drop: bool) {
                             started,
                             build_events: events.clone(),
                             release: worker_release,
+                            updates: worker_updates,
                         }),
                         dropped: panic_on_drop.then_some(dropped),
                     })
@@ -388,6 +372,7 @@ fn assert_failed_binding_waits_for_workers(panic_on_drop: bool) {
         let error = construction.unwrap().unwrap().unwrap_err();
         worker.unwrap();
         assert_eq!(group.worker_count(), 0);
+        assert_eq!(updates.load(Ordering::Relaxed), 0);
         if panic_on_drop {
             policy_dropped.recv().unwrap();
             assert!(error.find_source::<BuildPanicked>().is_some());
@@ -564,7 +549,7 @@ fn worker_failure_survives_initializer_drop_panic() {
 }
 
 #[test]
-fn construction_rejects_failure_published_before_bind_returns() {
+fn construction_rejects_initializer_failure_after_binding() {
     /// Distinguishes the worker initializer panic from construction or cleanup failures.
     struct InitializationFailure;
 
@@ -645,7 +630,6 @@ fn builder_rejects_foreign_eager_hardware_before_policy_binding() {
         .eager(foreign.all_processors())
         .worker_policy(StartupFailurePolicy {
             worker_observer: Arc::clone(&observer),
-            ready: Mutex::new(None),
         })
         .build()
         .unwrap_err();
@@ -682,6 +666,194 @@ fn builder_waits_for_every_custom_binding_worker() {
 
         assert_eq!(initialized.load(Ordering::Relaxed), 2);
         drop(pool);
+    });
+}
+
+/// Holds binding open while a reserved worker reaches the lifecycle barrier.
+#[derive(Debug)]
+struct GatedBindingPolicy {
+    worker_waiting: Sender<()>,
+    release_binding: Receiver<()>,
+    updates: Sender<()>,
+    builder_waiting: Sender<()>,
+    worker: Sender<JoinHandle<()>>,
+}
+
+impl WorkerPolicy for GatedBindingPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add("");
+        group.observe_worker_binding_wait(self.worker_waiting.clone());
+        group.observe_binding_wait(self.builder_waiting);
+        let waiting = self.worker_waiting;
+        let returned = waiting.clone();
+        let worker = group.add_worker().on_update(move || {
+            _ = waiting.send(());
+            _ = self.updates.send(());
+        });
+        self.worker
+            .send(spawn(move || {
+                let result = catch_unwind(|| worker.run());
+                _ = returned.send(());
+                if let Err(payload) = result {
+                    resume_unwind(payload);
+                }
+            }))
+            .unwrap();
+        _ = self.release_binding.recv();
+        Ok(BoundCustomPolicy { group: group.id() })
+    }
+}
+
+#[test]
+fn binding_defers_worker_setup_and_build_waits_for_initialization() {
+    with_watchdog(|| {
+        let (worker_waiting, worker_at_barrier) = channel();
+        let (release_binding, binding_release) = channel();
+        let (updates, update_events) = channel();
+        let (builder_waiting, builder_at_wait) = channel();
+        let (workers, worker) = channel();
+        let (events, progress) = channel();
+        let (release_initializer, initializer_release) = channel();
+        let (built, build_completion) = channel();
+        let initializer_release = Mutex::new(initializer_release);
+        let builder = spawn(move || {
+            let finished = builder_waiting.clone();
+            let initialized = events.clone();
+            let worker_finished = worker_waiting.clone();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Pool::builder()
+                    .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                        nz!(1),
+                        nz!(1),
+                    )))
+                    .worker_policy(GatedBindingPolicy {
+                        worker_waiting,
+                        release_binding: binding_release,
+                        updates,
+                        builder_waiting,
+                        worker: workers,
+                    })
+                    .thread_init(move || {
+                        _ = initialized.send(true);
+                        _ = initializer_release.lock().unwrap().recv();
+                    })
+                    .build()
+            }));
+            // Each blocking observation also sees unexpected construction completion or panic.
+            _ = worker_finished.send(());
+            _ = finished.send(());
+            _ = built.send(());
+            _ = events.send(false);
+            result
+        });
+
+        worker_at_barrier.recv().unwrap();
+        let update_before_binding = update_events.try_recv();
+        let event_before_binding = progress.try_recv();
+        _ = release_binding.send(());
+        builder_at_wait.recv().unwrap();
+        let event = event_before_binding
+            .as_ref()
+            .copied()
+            .or_else(|_| progress.recv());
+        let update = update_events.try_recv();
+        let completed_before_initializer = build_completion.try_recv().is_ok();
+        _ = release_initializer.send(());
+        let result = builder.join();
+        let result = result.map(|result| {
+            result.map(|result| {
+                result.map(|pool| {
+                    drop(pool);
+                })
+            })
+        });
+        let worker = worker.recv().map(JoinHandle::join);
+
+        result.unwrap().unwrap().unwrap();
+        worker.unwrap().unwrap();
+        assert_eq!(update_before_binding, Err(TryRecvError::Empty));
+        assert_eq!(event_before_binding, Err(TryRecvError::Empty));
+        update.unwrap();
+        assert_eq!(event, Ok(true));
+        assert!(!completed_before_initializer);
+    });
+}
+
+/// Poisons the runtime after a binding worker has entered the barrier.
+#[derive(Debug)]
+struct GroupAddedFailurePolicy {
+    worker: Sender<JoinHandle<()>>,
+    updates: Arc<AtomicUsize>,
+}
+
+impl WorkerPolicy for GroupAddedFailurePolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let group = context.groups().add("first");
+        let (waiting, arrived) = channel();
+        group.observe_worker_binding_wait(waiting.clone());
+        let returned = waiting.clone();
+        let updates = self.updates;
+        let worker = group.add_worker().on_update(move || {
+            _ = waiting.send(());
+            updates.fetch_add(1, Ordering::Relaxed);
+        });
+        self.worker
+            .send(spawn(move || {
+                let result = catch_unwind(|| worker.run());
+                _ = returned.send(());
+                if let Err(payload) = result {
+                    resume_unwind(payload);
+                }
+            }))
+            .unwrap();
+        arrived.recv().unwrap();
+        _ = context.groups().add("second");
+        Ok(BoundCustomPolicy { group: group.id() })
+    }
+}
+
+#[test]
+fn group_added_failure_during_binding_stops_waiting_workers() {
+    with_watchdog(|| {
+        let groups = Arc::new(AtomicUsize::new(0));
+        let initialized = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let (worker, handle) = channel();
+        let result = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(GroupAddedFailurePolicy {
+                worker,
+                updates: Arc::clone(&updates),
+            })
+            .on_lifecycle({
+                let groups = Arc::clone(&groups);
+                move |event| {
+                    if matches!(event, LifecycleEvent::GroupAdded(_))
+                        && groups.fetch_add(1, Ordering::Relaxed) == 1
+                    {
+                        panic!("group added canary");
+                    }
+                }
+            })
+            .thread_init({
+                let initialized = Arc::clone(&initialized);
+                move || {
+                    initialized.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .build();
+        // An unexpected successful build must shut down its worker before the join.
+        let result = result.map(drop);
+        let worker = handle.recv().map(JoinHandle::join);
+        let error = result.unwrap_err();
+        worker.unwrap().unwrap();
+        let panic = error.find_source::<BuildPanicked>().unwrap();
+        assert!(panic.to_string().contains("group added canary"));
+        assert_eq!(initialized.load(Ordering::Relaxed), 0);
+        assert_eq!(updates.load(Ordering::Relaxed), 0);
     });
 }
 

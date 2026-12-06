@@ -242,10 +242,9 @@ impl BoundPolicy for BoundGatedSetupPolicy {
     }
 }
 
-/// Reports an ordinary policy-specific binding failure after the worker enters initialization.
+/// Reports an ordinary policy-specific binding failure after starting a worker thread.
 #[derive(Debug)]
 struct FailingBindingPolicy {
-    initializer: Receiver<()>,
     exited: Sender<()>,
 }
 
@@ -256,8 +255,6 @@ impl WorkerPolicy for FailingBindingPolicy {
             worker.run();
             self.exited.send(()).unwrap();
         });
-        self.initializer.recv().unwrap();
-
         Err::<NeverBound, _>(BindError::new(IoError::other(
             "injected policy binding failure",
         )))
@@ -305,14 +302,12 @@ fn binding_failure_retains_policy_error_and_worker_exits() {
 
         let error = Pool::builder()
             .hardware(hardware)
-            .worker_policy(FailingBindingPolicy {
-                initializer: initializer_arrival,
-                exited,
-            })
+            .worker_policy(FailingBindingPolicy { exited })
             .thread_init(move || initializer_entered.send(()).unwrap())
             .build()
             .unwrap_err();
         worker_exited.recv().unwrap();
+        assert!(initializer_arrival.try_recv().is_err());
         let cause = error.source().unwrap().downcast_ref::<BindError>().unwrap();
         assert!(cause.find_source::<IoError>().is_some());
         _ = error.to_string();

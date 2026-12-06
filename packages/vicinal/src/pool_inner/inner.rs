@@ -75,8 +75,6 @@ impl PoolInner {
                 runtime.pool_name(),
             ))
         }));
-        runtime.end_worker_binding();
-
         let bound = match result {
             Ok(bound) => bound,
             Err(payload) => {
@@ -95,6 +93,7 @@ impl PoolInner {
                 return Err(error);
             }
         };
+        runtime.end_worker_binding();
         runtime.wait_for_binding_workers();
         // Custom binding can return after a participating worker independently records
         // a failure. Construction must propagate that published failure rather than returning
@@ -252,6 +251,7 @@ impl Drop for PoolInner {
 #[cfg_attr(test, mutants::skip)]
 fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.stop_workers();
+    runtime.end_worker_binding();
     runtime.wait_for_binding_workers();
     runtime.wait_for_workers();
 }

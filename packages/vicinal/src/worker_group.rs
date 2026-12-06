@@ -124,9 +124,9 @@ impl WorkerGroup {
     /// Observes how many workers currently participate in this group.
     ///
     /// Participation begins when a worker enters the pool lifecycle, so this includes workers
-    /// still running their initializer. It excludes [`Self::add_worker`] reservations that have not
-    /// reached [`Worker::run`][crate::worker_policy::Worker::run]. The value is an instantaneous
-    /// observation, not a capacity reservation.
+    /// waiting for policy binding or still running their initializer. It excludes
+    /// [`Self::add_worker`] reservations that have not reached [`Worker::run`]. The value is an
+    /// instantaneous observation, not a capacity reservation.
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
@@ -138,8 +138,9 @@ impl WorkerGroup {
     /// Reservation precedes thread creation. A worker reserved while
     /// [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind] runs
     /// contributes a reservation that [`Worker::run`] completes upon initialization.
-    /// Dropping the unrun worker cancels the reservation. Resolve every binding-time
-    /// reservation without waiting for pool construction to return.
+    /// Dropping the unrun worker cancels the reservation. Run or drop every binding-time
+    /// reservation without waiting for pool construction to return. Worker initialization
+    /// cannot begin until binding returns.
     #[inline]
     pub fn add_worker(&self) -> Worker {
         Worker::new(
@@ -164,6 +165,15 @@ impl WorkerGroup {
     #[cfg(test)]
     pub(crate) fn observe_binding_wait(&self, waiting: Sender<()>) {
         self.runtime.before_binding_wait.set(waiting).unwrap();
+    }
+
+    /// Signals that a worker reached the binding barrier.
+    #[cfg(test)]
+    pub(crate) fn observe_worker_binding_wait(&self, waiting: Sender<()>) {
+        self.runtime
+            .before_worker_binding_wait
+            .set(waiting)
+            .unwrap();
     }
 
     /// Signals that failed construction started waiting for a participating fixture worker.
@@ -234,13 +244,16 @@ impl WorkerGroup {
         mut exit: WorkerExitGuard<'_>,
     ) {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // This counter identifies workers in diagnostics; runtime participation publishes the
-            // worker-count handshake separately.
-            let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
-            // Startup tracing can re-enter submission. Participation is published first so
-            // reentrant shutdown observes this worker before the subscriber can drop its pool.
             self.mark_worker_participating();
             exit.phase = WorkerExitPhase::Participating;
+            if self.runtime.wait_for_worker_binding().is_break() {
+                return Ok(());
+            }
+
+            // This counter identifies workers in diagnostics; runtime participation publishes the
+            // worker-count handshake separately. Participation is published before startup
+            // tracing, which can re-enter submission or drop the pool.
+            let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             if let Some(before_startup_trace) = self.state.before_startup_trace.get() {
                 before_startup_trace();

@@ -54,6 +54,9 @@ pub(crate) struct PoolRuntime {
     // Signals the fixture while a live reservation still holds the builder at the wait.
     #[cfg(test)]
     pub(crate) before_binding_wait: OnceLock<Sender<()>>,
+    // Signals that a worker is registered and is about to wait for binding to finish.
+    #[cfg(test)]
+    pub(crate) before_worker_binding_wait: OnceLock<Sender<()>>,
     #[cfg(test)]
     // Lets a publishing policy thread finish once construction reaches the publication barrier.
     pub(crate) before_build_failure_wait: OnceLock<Sender<()>>,
@@ -91,6 +94,8 @@ impl PoolRuntime {
             before_worker_wait: OnceLock::new(),
             #[cfg(test)]
             before_binding_wait: OnceLock::new(),
+            #[cfg(test)]
+            before_worker_binding_wait: OnceLock::new(),
             #[cfg(test)]
             before_build_failure_wait: OnceLock::new(),
             #[cfg(test)]
@@ -264,16 +269,39 @@ impl PoolRuntime {
         self.workers_changed.notify_all();
     }
 
-    /// Stops assigning newly reserved workers to the completed binding phase.
+    /// Releases workers to initialize after binding has finished.
     pub(crate) fn end_worker_binding(&self) {
-        self.workers.lock().expect(NEVER_POISONED).binding = false;
+        let mut workers = self.workers.lock().expect(NEVER_POISONED);
+        workers.binding = false;
+        self.workers_changed.notify_all();
     }
 
-    /// Waits for binding-time worker reservations to resolve unless the pool is poisoned.
+    /// Holds registered workers until binding finishes or shutdown interrupts it.
+    // A mutated wait predicate can leave a registered worker asleep after the final binding or
+    // shutdown notification. No later event can distinguish that from a slow worker without
+    // using a timeout, and construction then waits indefinitely for its participation to end.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn wait_for_worker_binding(&self) -> ControlFlow<()> {
+        let mut workers = self.workers.lock().expect(NEVER_POISONED);
+        while workers.binding && !self.is_shutdown() {
+            #[cfg(test)]
+            if let Some(waiting) = self.before_worker_binding_wait.get() {
+                _ = waiting.send(());
+            }
+            workers = self.workers_changed.wait(workers).expect(NEVER_POISONED);
+        }
+        if self.is_shutdown() || self.is_poisoned() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Waits for binding-time worker reservations unless startup has stopped.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn wait_for_binding_workers(&self) {
         let mut workers = self.workers.lock().expect(NEVER_POISONED);
-        while workers.binding_workers != 0 && !self.is_poisoned() {
+        while workers.binding_workers != 0 && !self.is_shutdown() && !self.is_poisoned() {
             #[cfg(test)]
             if let Some(waiting) = self.before_binding_wait.get() {
                 // Holding the mutex ensures cancellation cannot overtake the wait.
@@ -354,7 +382,13 @@ impl PoolRuntime {
         // Publish the stop reason before waking any worker. Registration uses this same lock,
         // so every group either receives this signal or observes the stop during registration.
         let groups = self.groups.lock().expect(NEVER_POISONED);
-        _ = self.shutdown.set(reason);
+        {
+            // Serialize stop publication with the worker's predicate check and wait. Otherwise
+            // the notification could precede the wait and leave a binding worker stranded.
+            let _workers = self.workers.lock().expect(NEVER_POISONED);
+            _ = self.shutdown.set(reason);
+            self.workers_changed.notify_all();
+        }
 
         for group in groups.iter() {
             group.state.signal_shutdown();
@@ -366,7 +400,6 @@ impl PoolRuntime {
                     .mark_startup_failed_if_started(self.is_poisoned());
             }
         }
-        self.workers_changed.notify_all();
     }
 
     #[cfg(test)]

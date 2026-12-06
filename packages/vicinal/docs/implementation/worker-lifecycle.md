@@ -17,7 +17,7 @@ the admitted task and queue depth in that interval without treating the observat
 readiness or a reservation. Worker participation remains the separate metric exposed by the
 worker lifecycle handshake.
 
-`Worker::run()` enters pool participation, runs the optional policy update and the application's
+`Worker::run()` enters pool participation, waits for policy binding to return, runs the optional policy update and the application's
 initializer, emits `WorkerReady`, then enters the worker loop. Only construction waits for
 binding-time initialization or cancellation, whether or not the caller supplied an eager
 selection. Shutdown waits for participating workers to leave `run()`, not for their policy-owned
@@ -59,7 +59,14 @@ regions or one system mask according to the policy.
 Repeated entries never create additional worker groups. Group masks and shared
 membership are seeded before spawning; no synthetic task is allocated, counted or executed.
 
-Lazy and eager startup share `Worker::run()`. Eager binding first seeds every selected
+Lazy and eager startup share `Worker::run()`. Registered workers wait on the runtime's binding
+condition before invoking their initial update, tracing or initializer. The worker lifecycle
+mutex serializes that wait with binding completion and stop publication, preventing lost wakeups.
+Failed binding publishes stop before releasing the condition; waiting workers leave without
+initialization, and construction waits for their participation to end. No user callbacks run
+under this mutex.
+
+Eager binding first seeds every selected
 group's permitted processor set, then reserves and starts every selected worker. The builder
 closes the binding reservation phase after `WorkerPolicy::bind()` returns and waits for each
 reservation to reach the end of `thread_init()` (and `WorkerReady`) or be cancelled by dropping

@@ -372,6 +372,8 @@ impl PoolBuilder {
     /// settings. Before returning a pool, the builder waits for each worker reserved during
     /// binding to finish initialization or for its reservation to be cancelled by dropping the
     /// unrun [`Worker`][crate::worker_policy::Worker]. This applies regardless of [`Self::eager`].
+    /// Workers do not begin their initial update or initialization until binding returns
+    /// successfully.
     ///
     /// # Errors
     ///

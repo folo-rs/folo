@@ -72,9 +72,11 @@ pub trait WorkerPolicy: Debug + 'static {
     /// A policy can create initial groups and workers with
     /// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker] and may clone
     /// the supplied [`WorkerGroups`] to support later asynchronous group creation. The builder
-    /// waits for reserved workers to finish initialization before returning a pool. Dropping
-    /// an unrun worker cancels its reservation. The policy must resolve each reservation
-    /// without waiting for pool construction to return.
+    /// waits for reserved workers to finish initialization before returning a pool. A worker
+    /// cannot begin its update callback or initialization until binding returns successfully.
+    /// Dropping an unrun worker cancels its reservation. The policy must return from binding
+    /// without waiting for worker initialization or readiness, and must run or drop each
+    /// reservation without waiting for pool construction to return.
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError>
     where
         Self: Sized;
