@@ -18,6 +18,7 @@ use std::thread::{self, ThreadId};
 
 use futures::executor::block_on;
 use many_cpus::SystemHardware;
+use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use tracing::Span;
 use tracing::span::Entered;
@@ -1033,6 +1034,109 @@ fn observer_panic_closes_admission_before_finished_hook_reentry() {
 
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
+    });
+}
+
+#[test]
+fn observer_panic_stops_workers_before_blocked_finished_hook_returns() {
+    struct PanickingObserver {
+        finishing: Arc<AtomicBool>,
+    }
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Returned);
+            self.finishing.store(true, Ordering::Release);
+            panic!("finished observer panic");
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(1), nz!(1)));
+        let (first_started, first_start) = mpsc::channel();
+        let (release_first, wait_for_first) = mpsc::channel();
+        let (second_started, second_start) = mpsc::channel();
+        let (release_second, wait_for_second) = mpsc::channel();
+        let (hook_entered, hook_arrival) = mpsc::channel();
+        let (release_hook, wait_for_hook) = mpsc::channel();
+        let (worker_left, worker_departure) = mpsc::channel();
+        let wait_for_hook = Arc::new(Mutex::new(wait_for_hook));
+        let finishing = Arc::new(AtomicBool::new(false));
+        let hook_blocked = Arc::new(AtomicBool::new(false));
+        let queued_ran = Arc::new(AtomicBool::new(false));
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(WorkersPerSystem::new(nz!(2_u32)))
+            .eager(hardware.processors())
+            .on_lifecycle({
+                move |event| {
+                    if matches!(event, LifecycleEvent::WorkerLeaving(_)) {
+                        _ = worker_left.send(());
+                    }
+                }
+            })
+            .on_task(TaskEvents::FINISHED, {
+                let finishing = Arc::clone(&finishing);
+                let hook_blocked = Arc::clone(&hook_blocked);
+                let wait_for_hook = Arc::clone(&wait_for_hook);
+                move |_| {
+                    if finishing.load(Ordering::Acquire)
+                        && !hook_blocked.swap(true, Ordering::AcqRel)
+                    {
+                        hook_entered.send(()).unwrap();
+                        wait_for_hook.lock().unwrap().recv().unwrap();
+                        panic!("finished hook panic");
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        scheduler.spawn_and_forget({
+            move || {
+                first_started.send(()).unwrap();
+                wait_for_first.recv().unwrap();
+            }
+        });
+        first_start.recv().unwrap();
+        scheduler.spawn_and_forget({
+            move || {
+                second_started.send(()).unwrap();
+                wait_for_second.recv().unwrap();
+            }
+        });
+        second_start.recv().unwrap();
+
+        let finishing_task = scheduler
+            .task()
+            .observe(PanickingObserver {
+                finishing: Arc::clone(&finishing),
+            })
+            .spawn(|| 7);
+        let queued = scheduler.spawn({
+            let queued_ran = Arc::clone(&queued_ran);
+            move || {
+                queued_ran.store(true, Ordering::Release);
+            }
+        });
+
+        release_first.send(()).unwrap();
+        hook_arrival.recv().unwrap();
+
+        release_second.send(()).unwrap();
+        worker_departure.recv().unwrap();
+        assert!(!queued_ran.load(Ordering::Acquire));
+
+        release_hook.send(()).unwrap();
+        assert_eq!(block_on(finishing_task).unwrap(), 7);
+        assert!(block_on(queued).unwrap_err().is_cancel());
+        assert!(!queued_ran.load(Ordering::Acquire));
+        drop(pool);
     });
 }
 

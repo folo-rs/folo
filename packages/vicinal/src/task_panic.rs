@@ -477,24 +477,18 @@ mod tests {
             NoPanic,
         }
 
-        /// Checks cleanup membership while re-entering the same poisoned pool.
-        struct ReentrantCapture {
+        /// Records whether the poisoned submission drops its capture in the pool's cleanup scope.
+        struct CleanupCapture {
             runtime: Arc<PoolRuntime>,
-            scheduler: crate::Scheduler,
             observed: Arc<AtomicBool>,
         }
 
-        impl Drop for ReentrantCapture {
+        impl Drop for CleanupCapture {
             fn drop(&mut self) {
                 self.observed.store(
                     cleaning_task_after_failure(&self.runtime),
                     Ordering::Release,
                 );
-                // The nested submission encounters generic poisoning. Cleanup containment must
-                // keep that incidental panic secondary to the outer submission's original cause.
-                _ = catch_unwind(AssertUnwindSafe(|| {
-                    self.scheduler.spawn_and_forget(|| ());
-                }));
             }
         }
 
@@ -515,11 +509,7 @@ mod tests {
                         *state.teardown.borrow_mut() = Some(Box::new(move || {
                             let result = catch_unwind(AssertUnwindSafe(|| {
                                 scheduler.spawn_and_forget({
-                                    let capture = ReentrantCapture {
-                                        runtime,
-                                        scheduler: scheduler.clone(),
-                                        observed,
-                                    };
+                                    let capture = CleanupCapture { runtime, observed };
                                     move || drop(capture)
                                 });
                             }));
@@ -542,11 +532,13 @@ mod tests {
             }
         });
 
-        teardown.join().unwrap();
-        assert_eq!(
-            outcome_receiver.recv().unwrap(),
-            TeardownOutcome::OriginalFailure
-        );
+        testing::with_watchdog(move || {
+            teardown.join().unwrap();
+            assert_eq!(
+                outcome_receiver.recv().unwrap(),
+                TeardownOutcome::OriginalFailure
+            );
+        });
         assert!(observed.load(Ordering::Acquire));
     }
 

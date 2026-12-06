@@ -440,14 +440,22 @@ impl PoolRuntime {
         failures: PanicFailures,
     ) -> Result<ReservedCallbackFailure<'_>, PanicFailures> {
         let failures = unwrap_hook_failures(failures);
-        let mut failure = self.failure.lock().expect(NEVER_POISONED);
-        if !matches!(*failure, FailureState::Vacant) {
-            return Err(failures);
-        }
+        let lifecycle_hook = {
+            let mut failure = self.failure.lock().expect(NEVER_POISONED);
+            if !matches!(*failure, FailureState::Vacant) {
+                return Err(failures);
+            }
 
-        let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
-        *failure = FailureState::Publishing(failures);
-        self.poisoned.store(true, Ordering::Release);
+            let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
+            *failure = FailureState::Publishing(failures);
+            self.poisoned.store(true, Ordering::Release);
+            lifecycle_hook
+        };
+        // The terminal callback that reserved this failure still needs to finish running its
+        // remaining hooks. Stop workers now so another worker cannot take queued work while that
+        // callback is blocked.
+        self.signal_stop(StopReason::Failure);
+
         Ok(ReservedCallbackFailure {
             runtime: self,
             lifecycle_hook,
