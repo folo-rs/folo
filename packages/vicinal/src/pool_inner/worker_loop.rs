@@ -7,11 +7,14 @@ use event_listener::{Listener, listener};
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
+use crate::worker_core::WorkerTaskFailure;
 use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState};
 
 /// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
 ///
-/// Ref: docs/implementation.md, "Affinity and failure coordination".
+/// Returns whether leaving this loop is cleanup of the pool's primary failure.
+///
+/// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // A stripped or nonblocking worker loop can strand accepted work indefinitely.
 #[cfg_attr(test, mutants::skip)]
 pub(crate) fn worker_loop_with(
@@ -20,7 +23,7 @@ pub(crate) fn worker_loop_with(
     worker_index: u32,
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
-) {
+) -> bool {
     let core = WorkerCore::new(
         &state.urgent_queue,
         &state.regular_queue,
@@ -36,6 +39,7 @@ pub(crate) fn worker_loop_with(
         }
 
         let outcome = core.run_one_iteration_with(
+            Some(runtime),
             || {
                 if runtime.is_shutdown() {
                     return false;
@@ -47,10 +51,26 @@ pub(crate) fn worker_loop_with(
 
                 !runtime.is_shutdown()
             },
-            |failures| runtime.fail(failures),
+            |failures| {
+                let published = runtime.fail(failures);
+                (published, published)
+            },
         );
-        let Ok(outcome) = outcome else {
-            break;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(WorkerTaskFailure::Execution(published, cleanup)) => {
+                if let Some(cleanup) = cleanup {
+                    runtime.fail_task_cleanup(cleanup, published);
+                }
+                return published;
+            }
+            Err(WorkerTaskFailure::Cancellation {
+                cleanup,
+                handling_selected_failure,
+            }) => {
+                return runtime.fail_task_cleanup(cleanup, handling_selected_failure)
+                    || handling_selected_failure;
+            }
         };
 
         match outcome {
@@ -87,6 +107,7 @@ pub(crate) fn worker_loop_with(
             }
         }
     }
+    runtime.stopped_for_failure()
 }
 
 /// Applies a pending policy update and advances this worker's local cursor.
@@ -142,7 +163,7 @@ mod tests {
 
     #[test]
     fn update_published_during_post_dequeue_callback_precedes_task() {
-        let state = Arc::new(WorkerGroupState::new("updates"));
+        let state = Arc::new(WorkerGroupState::new("updates", false));
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
@@ -176,17 +197,23 @@ mod tests {
             &state.regular_queue,
             &state.shutdown_flag,
         );
-        let runtime = PoolRuntime::new(0, "updates".to_string(), None);
+        let runtime = PoolRuntime::new(
+            0,
+            "updates".to_string(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
 
         let outcome = core
             .run_one_iteration_with(
+                Some(&runtime),
                 || {
                     assert!(
                         refresh_update(&runtime, &state, &mut revision, &mut update).is_continue()
                     );
                     true
                 },
-                |_| panic!("the test task has no infrastructure failure"),
+                |_| -> (bool, bool) { panic!("the test task has no infrastructure failure") },
             )
             .unwrap();
 
@@ -196,8 +223,13 @@ mod tests {
 
     #[test]
     fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
-        let state = Arc::new(WorkerGroupState::new("shutdown-update"));
-        let runtime = PoolRuntime::new(0, "shutdown-update".to_string(), None);
+        let state = Arc::new(WorkerGroupState::new("shutdown-update", false));
+        let runtime = PoolRuntime::new(
+            0,
+            "shutdown-update".to_string(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -230,8 +262,9 @@ mod tests {
 
         let outcome = core
             .run_one_iteration_with(
+                Some(&runtime),
                 || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
-                |_| panic!("clean shutdown must not poison this test runtime"),
+                |_| -> (bool, bool) { panic!("clean shutdown must not poison this test runtime") },
             )
             .unwrap();
 

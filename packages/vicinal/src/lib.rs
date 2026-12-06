@@ -102,10 +102,13 @@
 //! Worker-infrastructure failures stop and permanently poison the entire pool. Vicinal emits an
 //! error event when the first failure occurs. Queued joined tasks return cancellation errors that
 //! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
-//! finish. The first submission to claim the failure resumes the original panic payload; later
+//! finish. If the original panic has not already propagated to its caller, the first submission
+//! encountering poisoning resumes it, even during failure cleanup or notification. Later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
-//! `Scheduler::spawn*` variant shares this claim. Dropping the pool does not propagate either the
-//! original or cleanup panics. A task panic remains a task result and does not poison the pool.
+//! `Scheduler::spawn*` variant shares this claim. Dropping the pool continues normal cleanup
+//! poisoning for queued tasks, initialization state and bound policies. `PoolStopped` panics also
+//! poison even during destruction. Destruction does not rethrow an earlier worker or submission
+//! cause. Task panics remain task results and do not poison the pool.
 //!
 //! # Inspecting a pool
 //!
@@ -120,6 +123,20 @@
 //!
 //! Inspections are observational. They do not start or manage workers, admit work or change
 //! poisoning and failure ownership.
+//!
+//! # Observing lifecycle and tasks
+//!
+//! Configure observational callbacks on [`PoolBuilder`] using the types in [`hooks`]:
+//!
+//! - [`PoolBuilder::on_lifecycle`] observes worker-group registration, worker readiness and exit,
+//!   pool poisoning, and pool stop.
+//! - [`PoolBuilder::on_task`] observes pool-wide task events filtered by [`hooks::TaskEvents`].
+//! - [`Scheduler::task`] and [`TaskBuilder::observe`] attach a caller-provided
+//!   [`hooks::TaskObserver`] to one task so its metadata can be shared directly with the body.
+//!
+//! Hook and observer failures are infrastructure failures and poison the pool. Ordinary
+//! submissions without execution-side task hooks or per-task observers incur no extra per-task
+//! allocation or wrapping cost.
 //!
 //! # Choosing a processor set
 //!
@@ -155,6 +172,7 @@ mod build_error;
 mod built_in_worker_policy;
 mod constants;
 mod group_id;
+pub mod hooks;
 mod inspection;
 mod join_handle;
 mod metrics;

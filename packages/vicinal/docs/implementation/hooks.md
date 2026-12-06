@@ -1,0 +1,130 @@
+# Lifecycle hooks
+
+Hook storage lives in `PoolHooks` on `PoolRuntime` under `src/hooks/`.
+
+## Storage and fast path
+
+`PoolHooks` keeps lock-free fast-path indicators (`has_lifecycle: AtomicBool` and
+`task_event_mask: AtomicU8`) alongside independent per-slot mutexes holding the optional `Arc`
+callbacks (`lifecycle` and `task`). Separate slot locks ensure that cloning or releasing one hook
+kind never contends with another, and Vicinal always releases the slot lock before invoking or
+dropping a cloned callback.
+
+* On every ordinary submission, `Scheduler` reads `task_event_mask` with `Ordering::Relaxed`. When
+  it is empty (the default), submission takes the standard `TaskWrapper` path with no extra task
+  allocation, mutex acquisition, or wrapper overhead.
+* When only `TaskEvents::ADMITTED` is enabled, submission still uses the standard task wrapper,
+  retains the `Arc` task callback before `enqueue_result`, and emits `TaskEvent::Admitted`
+  directly after admission succeeds so concurrent shutdown cannot detach the registration in
+  between.
+* A post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a caller-provided task
+  observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
+  stored inline with the body inside one heterogeneous slot allocated from the selected worker
+  group's `plurality::MultiPool`, preserving static dispatch. See [task storage] for the allocation
+  and reuse path. During submission, `ObservedTask` captures one `Arc` callback and the mask of
+  selected post-admission events. `STARTED`, `FINISHED`, and `CANCELLED` reuse that retained
+  callback without acquiring the registry mutex or changing the callback reference count. This
+  also keeps delivery stable if concurrent shutdown detaches the registry while an observer is
+  finishing. The snapshot owns release independently of transfer, so submission preparation can
+  unwind without losing the retained reference. Destruction follows the task's infrastructure
+  failure boundary. The worker group's task pool still allocates storage when the applicable
+  layout has no reusable capacity.
+
+## Admission tracking and deterministic happens-before
+
+`VicinalTask` exposes `mark_admitted(self: Pin<&mut Self>)` (default no-op).
+`TaskAdmissionTracking` records the concrete wrapper's requirement before type erasure, and
+`Scheduler` selects one of two monomorphized `enqueue_result` admission paths. Ordinary
+unobserved submissions therefore do not dispatch the virtual method or create an admission body
+per closure type, while submissions wrapped in `ObservedTask` call it under the queue mutex
+immediately before pushing the handle onto the queue. `enqueue_result` then returns
+`Ok(AdmissionOutcome::Admitted)` once admitted or `Ok(AdmissionOutcome::RejectedByShutdown)` on
+clean shutdown rejection.
+
+`ObservedTask<B, O>` uses `#[pin_project(PinnedDrop)]` and tracks `body: Option<B>` and
+`admitted: bool`:
+
+* On execution (`VicinalTask::call`), `ObservedTask` keeps `body` intact across scheduling-delay
+  metric preparation so a panic before execution falls through to `PinnedDrop` cancellation. It
+  then invokes `on_task(Started)` and delegates execution through the concrete
+  `TaskExecutionObserver`, which runs `observer.started(worker)`, holds `O::Guard<'_>` on the
+  worker stack while `body.run()` and execution-time metric observation execute, and then releases
+  the guard. An observer or guard failure poisons the pool. `PendingCompletion` retains the joined
+  result or cancellation so terminal notification unwind cannot disconnect the result channel.
+  Any execution-time metric panic is held until after terminal observer and hook delivery.
+* On drop (`PinnedDrop::drop`), if `body` is still `Some`:
+  * If `admitted` is true, `ObservedTask` invokes `observer.finished(Cancelled)` and
+    `on_task(Cancelled)` before `body.cancel()` delivers `Err(TaskError::cancelled(...))`.
+  * If `admitted` is false (e.g., admission rejected due to concurrent shutdown after observer
+    creation), `ObservedTask` invokes `observer.finished(NotAdmitted)` and does not emit
+    `TaskEvent::Cancelled`.
+
+Before routing, `PreparedObservedSubmission` owns both the body and observer. `PoolInner` claims
+or checks the pool's primary failure before disposing this preparation. Observer cleanup reports
+`NotAdmitted` exactly once; a later callback failure does not replace the claimed cause. Joined
+clean-shutdown rejection rents its result channel first, then reports
+`NotAdmitted` before recovering the body into the cancellation error.
+`ObservedTaskBuilder` similarly owns its pending observer until transfer and reports
+`NotAdmitted` from `Drop` when the caller abandons it. Outside an existing unwind, a first
+callback failure poisons the runtime and propagates directly to the drop caller. During an
+existing unwind, the runtime retains that first failure for a later submission instead. Later
+callback failures are discarded. Observer destructor panics remain subject to the task
+operation's established cleanup boundary rather than being treated as another called observer
+method.
+
+Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Panics from
+called observer methods remain infrastructure failures. Observer and guard destructor panics
+retain the cleanup boundary's established infrastructure behavior. If a guard fails after body
+execution, the wrapper records the body's outcome and still delivers `observer.finished(Returned | Panicked)`
+from task cleanup. A second panic during that unwind uses Rust's normal double-panic behavior.
+
+## Panic routing and callback release
+
+Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
+invoke them after releasing the mutex. `ObservedTask` instead captures one task-hook snapshot at
+submission and borrows its `Arc` for selected execution and cancellation events. Callback bodies
+and final `Arc` releases run outside registry and queue locks. A called callback panic reaches the
+owning submission, worker, construction or shutdown boundary, which publishes it as an
+infrastructure failure. Destructor panics instead follow that boundary's normal destruction
+behavior. Failures during `PoolPoisoned` notification and cleanup do not replace the first cause.
+The runtime allows submissions to claim that cause before notification finishes, including
+submissions made by the notification callback itself.
+
+`PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
+their respective slot mutexes, then drops each detached callback without a panic boundary around
+both slots. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`, a guard owns
+`notify_pool_stopped()` and `release_hooks()` while `release_thread_init()` runs before them.
+Called `PoolStopped` failures poison the pool, including while another shutdown action is
+unwinding. Final hook-capture destruction retains its existing release behavior: outside another
+unwind, shutdown claims and propagates it; during an outer unwind, its panic follows Rust's normal
+double-panic behavior. The guard still performs the remaining lifecycle cleanup. On infrastructure
+failure, `PoolRuntime::fail` and `fail_for_submission` retain the lifecycle callback before
+publishing `poisoned = true` so concurrent shutdown cannot detach `PoolPoisoned` in between.
+An RAII shutdown release guard completes hook detachment if another shutdown action unwinds.
+Failed construction releases `thread_init`, then releases hooks through the build-error boundary;
+`PoolInner::drop()` acts as a final safety net.
+
+Vicinal catches infrastructure panics only to perform required ownership and synchronization
+cleanup before re-propagating or retaining them. It never suppresses a naturally occurring second
+panic; Rust's normal double-panic behavior remains in effect.
+
+## Group registration and worker readiness
+
+Built-in and custom policies both register new groups through `WorkerGroups::add`. When a
+lifecycle hook is configured, `PoolInner::select_group` enters a `DeferredGroupAddedGuard`
+scope for the duration of `BoundPolicy::select_group`. A group added to the same registry
+defers its `GroupAdded` callback until the outermost selection for that registry returns
+normally, after policy-internal route locks and `OnceLock` initializers have published the
+route. An unwind aborts that scope's deferred delivery instead of invoking user code.
+Scopes normally use thread-local storage; when that storage is unavailable during thread
+teardown, the registry holds per-thread scopes until selection finishes. Both paths release
+their storage before invoking callbacks.
+Each group tracks completion of its `GroupAdded` notification with a condition variable;
+workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::signal_shutdown`
+wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without
+deadlock. Consequently, a selection that adds a group must return before waiting for that group's
+`WorkerReady`; waiting inside `select_group` cannot complete because the deferred callback itself
+does not run until the selection returns. Pools without a lifecycle hook bypass both the
+thread-local deferral scope and the worker gate.
+
+[task storage]: task-storage.md#task-storage

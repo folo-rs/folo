@@ -1,0 +1,62 @@
+# Benchmarks and diagnostics
+
+## Initialization benchmarks
+
+The Criterion `vicinal/initialization` group compares lazy and eager startup separately from
+steady-state dispatch. Both modes use the same fixed processor-local worker count and a caller
+pinned to the eager selection's single processor. The first submission therefore uses a group
+started during construction rather than starting another group. No application initialization
+callback runs, so the comparison isolates the library's startup costs.
+
+The `create` cases time `PoolBuilder::build()`, including eager worker readiness. Builder
+configuration and processor-selection cloning happen outside measurement. The `first_task` cases
+build a fresh pool and acquire its scheduler outside measurement, then time regular submission
+through successful join-handle completion using the same small CPU-only task as the dispatch
+benchmarks. No task has previously run on that pool, so both modes include first-use task storage
+and result-channel allocation; lazy submission also includes worker startup.
+
+Per-iteration batching keeps pool teardown and worker waits outside both measurements and finishes
+them before preparing another pool. Criterion warmup also uses fresh pools rather than warming
+the pool that a later iteration measures. These wall-clock comparisons include OS scheduling and
+worker creation, so `.cargo/bench_history.toml` excludes the entire group from automated analysis
+while retaining results for manual inspection. They have no Callgrind counterpart.
+
+## Inspection benchmarks
+
+The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and
+64 groups.
+Pool binding and output-buffer reservation remain outside measurement. Separate cases time
+group-membership capture, a fresh full numeric export and a full export including on-demand
+descriptions. The description case reuses a pre-sized buffer whose per-group capacity covers the
+longest fixed fixture row plus headroom for formatted identifiers and numeric fields. Every
+iteration consumes and drops its iterator.
+
+Each wall-clock batch also records the inspecting thread's processor time with `all_the_time`
+and allocated bytes and allocation count with `alloc_tracker`. All trackers use thread spans over
+that identical batch and the exact Criterion history identifier, keeping wall time and
+thread-local resource observations correlated without merging the wall-clock measurement with
+tracker teardown.
+
+## Logging coverage
+
+Pool lifecycle events use the pool implementation's tracing target, and task events use the
+task wrapper's target, including events emitted by their internal coordination and cleanup
+modules. Log filtering therefore follows the owning component rather than its helper layout.
+
+Ordinary unit and integration test executables initialize permanent silent formatting
+with `testing::init_tracing!()`. Existing private failure adapters can therefore exercise
+logging expressions and formatters without adding public test APIs. Tests share the
+enabled subscriber configuration without capturing or mixing their output.
+
+The dedicated `tracing_coverage` integration binary instead owns a capturing subscriber
+for its single test, allowing assertions about events emitted across worker threads.
+Its scenarios use the public pool and scheduler APIs with simulated hardware, including
+both locality policies, priorities, task panic payloads, retained schedulers and shutdown
+during an outer unwind.
+
+Failure-path logging needs no private failure adapter: dropping a disconnected task result
+can fail on its worker, poisoned rejection can encounter a panicking capture, and queued
+capture destruction can fail during shutdown. A blocked worker keeps those captures queued;
+another queued capture releases it during cleanup. Explicit signals establish execution
+and pool destruction waits for workers before output inspection. These scenarios exercise the
+production failure boundaries without relying on scheduling delays or exposing internals.

@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
+use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
-use crate::{BuildError, GroupSample, PanicFailures, PoolInner, Scheduler, inspect_groups};
+use crate::{BuildError, GroupSample, PoolInner, Scheduler, inspect_groups};
 
 /// Experimentally determined as providing good throughput under
 /// heavy I/O primitive create/destroy workload.
@@ -46,11 +47,16 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool. The first scheduler
-/// submission to claim it resumes the original panic payload; subsequent submissions
+/// An infrastructure failure stops and permanently poisons the entire pool. If the original
+/// panic has not already propagated to its caller, the first scheduler submission encountering
+/// poisoning resumes it, even during failure cleanup or notification. Subsequent submissions
 /// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
-/// available after the pool owner is dropped. Pool destruction reports cleanup failures but never
-/// propagates their panics.
+/// available after the pool owner is dropped. Queued task and initializer cleanup continue to
+/// poison through shutdown, and a retained scheduler can claim that cause. Bound-policy
+/// cleanup occurs only when the last pool handle, including every scheduler, releases its
+/// shared owner, so no retained scheduler can claim a policy-destructor failure.
+/// Hook and observer callback and destructor behavior follows the contracts on their
+/// registration and observation APIs.
 ///
 /// To ensure all tasks complete, await their join handles before dropping the pool.
 ///
@@ -147,16 +153,7 @@ impl Default for Pool {
 impl Drop for Pool {
     #[cfg_attr(test, mutants::skip)] // Removing shutdown strands sleeping workers.
     fn drop(&mut self) {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-            self.inner.shutdown_and_wait_for_workers();
-        })) {
-            self.inner.runtime.fail(PanicFailures::new(payload));
-            // The production shutdown path contains user cleanup panics. This second pass only
-            // guards internal cleanup invariants from unwinding out of the owner's destructor.
-            _ = catch_unwind(AssertUnwindSafe(|| {
-                self.inner.shutdown_and_wait_for_workers();
-            }));
-        }
+        self.inner.shutdown_and_wait_for_workers();
     }
 }
 
@@ -171,6 +168,7 @@ pub struct PoolBuilder {
     policy: Option<AssertUnwindSafe<Box<dyn WorkerPolicyBinding>>>,
     hardware: Option<SystemHardware>,
     thread_init: Option<ThreadInit>,
+    hooks: PoolHooksConfig,
     eager: Option<ProcessorSet>,
 }
 
@@ -181,6 +179,7 @@ impl PoolBuilder {
             policy: None,
             hardware: None,
             thread_init: None,
+            hooks: PoolHooksConfig::default(),
             eager: None,
         }
     }
@@ -298,6 +297,63 @@ impl PoolBuilder {
         self
     }
 
+    /// Sets a callback to observe pool and worker lifecycle transitions.
+    ///
+    /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
+    /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
+    ///
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
+    /// the registration after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
+    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
+    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
+    /// propagate.
+    ///
+    /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work submitted to its new
+    /// group. A [`LifecycleEvent::WorkerReady`] callback reached during eager pool construction
+    /// must not wait for that construction to return: the worker reports readiness before the
+    /// builder's initialization wait completes. A callback running on a worker must not
+    /// synchronously shut down its own pool.
+    ///
+    /// By default, no lifecycle hook is configured. Repeated calls replace the callback.
+    #[must_use]
+    pub fn on_lifecycle(
+        mut self,
+        callback: impl Fn(LifecycleEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.hooks.lifecycle = Some(AssertUnwindSafe(Arc::new(callback)));
+        self
+    }
+
+    /// Sets a callback to observe per-task lifecycle transitions matching `events`.
+    ///
+    /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
+    /// task event callbacks and clears any previously configured task hook.
+    ///
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
+    /// the registration after
+    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
+    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
+    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
+    /// propagate.
+    ///
+    /// By default, no task hook is configured. Repeated calls replace the callback and mask.
+    #[must_use]
+    pub fn on_task(
+        mut self,
+        events: TaskEvents,
+        callback: impl Fn(TaskEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.hooks.task = if events.is_empty() {
+            // An empty mask clears the registration without creating shared ownership.
+            drop(callback);
+            None
+        } else {
+            TaskHookConfig::new(events, AssertUnwindSafe(Arc::new(callback)))
+        };
+        self
+    }
+
     /// Sets the hardware instance used for topology and locality.
     ///
     /// Defaults to
@@ -331,6 +387,7 @@ impl PoolBuilder {
             policy,
             hardware,
             thread_init,
+            hooks,
             eager,
         } = self;
         // Deferring the default box avoids allocating it for custom or abandoned builders.
@@ -340,14 +397,26 @@ impl PoolBuilder {
         };
         let hardware = match hardware {
             Some(hardware) => hardware,
-            None => contain_build_setup(|| SystemHardware::current().clone())?,
+            None => match contain_build_setup(|| SystemHardware::current().clone()) {
+                Ok(hardware) => hardware,
+                Err(error) => {
+                    // Release non-hook build state before dropping hooks so a panicking hook
+                    // destructor cannot skip cleanup of the remaining build state.
+                    drop(name);
+                    drop(policy);
+                    drop(thread_init);
+                    drop(eager);
+                    drop(hooks);
+                    return Err(error);
+                }
+            },
         };
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let pool_name = name.unwrap_or_else(|| format!("vicinal-{pool_id}"));
 
         // Policy binding can start participating workers before the outer Pool exists.
         // PoolInner::new therefore owns binding failure cleanup through the runtime barrier.
-        // Ref: docs/implementation.md, "Eager construction".
+        // Ref: docs/implementation/worker-lifecycle.md, "Eager construction".
         Ok(Pool {
             inner: Arc::new(PoolInner::new(
                 pool_id,
@@ -355,6 +424,7 @@ impl PoolBuilder {
                 &hardware,
                 policy,
                 thread_init,
+                hooks,
                 eager.as_ref(),
             )?),
         })
@@ -369,6 +439,16 @@ impl fmt::Debug for PoolBuilder {
             .field("hardware", &self.hardware)
             .field("has_policy", &self.policy.is_some())
             .field("has_thread_init", &self.thread_init.is_some())
+            .field("has_lifecycle_hook", &self.hooks.lifecycle.is_some())
+            .field(
+                "task_events",
+                &self
+                    .hooks
+                    .task
+                    .as_ref()
+                    .map_or(TaskEvents::NONE, |config| config.events),
+            )
+            .field("has_task_hook", &self.hooks.task.is_some())
             .field("eager", &self.eager)
             .finish_non_exhaustive()
     }
@@ -382,7 +462,7 @@ fn contain_build_setup<T>(setup: impl FnOnce() -> T) -> Result<T, BuildError> {
 /// Shared configuration invoked only on workers, behind their pool-poisoning unwind boundary.
 ///
 /// The callback is never exposed through a builder or scheduler's unwind boundary, so its
-/// captures need not be unwind-safe. See docs/implementation.md, "Worker initialization".
+/// captures need not be unwind-safe. See docs/implementation/worker-lifecycle.md, "Worker initialization".
 pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 
 #[cfg(test)]

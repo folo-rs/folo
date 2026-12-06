@@ -44,7 +44,10 @@ exclude_re = [
     'packages/crp_workspace/src/manifest\.rs:\d+:\d+: replace \| with \^ in decode_git_reference',
 
     # Without failure publication, accepted tasks in another region never resolve.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail with \(\)$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail -> bool with (true|false)$',
+    # Missing stop signaling strands parked workers. Omitting the end of publication leaves
+    # construction asleep with no publisher left to complete its wait.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(signal_stop|finish_failure_publication) with \(\)$',
 
     # Shutdown must drop a queued capture before waiting for the worker it releases.
     # Skipping either drain strands that initializer; keep non-no-op mutations enabled.
@@ -74,6 +77,7 @@ exclude_re = [
 
     # Without the exit accounting, teardown waits for participation that was never released.
     "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitGuard<'_>>::drop with \\(\\)$",
+    "packages/vicinal/src/worker_group\\.rs:\\d+:\\d+: replace <impl Drop for WorkerExitAccounting<'_>>::drop with \\(\\)$",
 
     # Fixtures wait for signals sent by the initializer; omitting it leaves them blocked
     # with the mutation watchdog disabled. Keep other replacements enabled.

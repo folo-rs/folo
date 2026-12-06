@@ -3,6 +3,7 @@
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::mem::forget;
 use std::panic::{self, panic_any};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use futures::executor::block_on;
@@ -13,7 +14,139 @@ use tracing::subscriber::with_default;
 use tracing::{Event, Metadata, Subscriber};
 
 use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
+use crate::hooks::{LifecycleEvent, TaskEvents, TaskObserver, TaskObserverEnd, WorkerEvent};
 use crate::{PanicFailures, Pool, init_task};
+
+#[test]
+fn finished_hook_of_running_task_does_not_replace_independent_failure() {
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let (finished, observed) = mpsc::channel();
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_task(TaskEvents::FINISHED, move |_| {
+                finished.send(()).unwrap();
+                panic!("finished hook");
+            })
+            .build()
+            .unwrap();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        let scheduler = pool.scheduler();
+        scheduler.spawn_and_forget(move || {
+            // The task is already running when a separate boundary closes admission. Its
+            // normal Finished event is not part of cleanup of that failure.
+            runtime.fail(PanicFailures::new(Box::new("independent failure")));
+        });
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        observed.try_recv().unwrap();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"independent failure"));
+    });
+}
+
+#[test]
+fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
+    struct FailingCancellation;
+
+    impl TaskObserver for FailingCancellation {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::Cancelled);
+            panic!("cancellation observer");
+        }
+    }
+
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_task(TaskEvents::STARTED, |_| panic!("start failure"))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        scheduler
+            .task()
+            .observe(FailingCancellation)
+            .spawn_and_forget(move || {
+                // Missing the start failure must not leave the manual worker parked.
+                runtime.stop_workers();
+            });
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"start failure"));
+    });
+}
+
+#[test]
+fn worker_leaving_preserves_the_ready_failure_it_cleans_up() {
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let poisoned = AtomicBool::new(false);
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_lifecycle(move |event| match event {
+                LifecycleEvent::WorkerReady(_) => panic!("ready failure"),
+                LifecycleEvent::PoolPoisoned(_) => poisoned.store(true, Ordering::Relaxed),
+                LifecycleEvent::WorkerLeaving(_) => {
+                    // Both events run on this worker. A leaving panic must not pass this
+                    // test by becoming the first failure in the absence of the ready panic.
+                    assert!(poisoned.load(Ordering::Relaxed));
+                    panic!("leaving failure");
+                }
+                _ => {}
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        scheduler.spawn_and_forget(move || runtime.stop_workers());
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"ready failure"));
+    });
+}
+
+#[test]
+fn worker_leaving_follows_the_reason_the_worker_was_stopped() {
+    with_watchdog(|| {
+        for clean_stop_first in [false, true] {
+            let policy = TestPolicy::new(0);
+            let (leaving, observed) = mpsc::channel();
+            let pool = Pool::builder()
+                .hardware(hardware())
+                .worker_policy(policy.clone())
+                .on_lifecycle(move |event| {
+                    if matches!(event, LifecycleEvent::WorkerLeaving(_)) {
+                        leaving.send(()).unwrap();
+                        panic!("leaving failure");
+                    }
+                })
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+            let runtime = Arc::clone(&pool.inner.runtime);
+            scheduler.spawn_and_forget(move || {
+                // Both cases are poisoned when WorkerLeaving runs. Only a stop actually
+                // requested by failure publication makes the callback cleanup of that cause.
+                if clean_stop_first {
+                    runtime.stop_workers();
+                }
+                runtime.fail(PanicFailures::new(Box::new("original failure")));
+            });
+            policy.group().add_worker().run();
+            let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+            observed.try_recv().unwrap();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"original failure"));
+        }
+    });
+}
 
 /// Formats recorded values so tests exercise policy-supplied descriptions in diagnostics.
 struct FormattingSubscriber;
