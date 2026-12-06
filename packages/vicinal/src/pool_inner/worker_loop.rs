@@ -7,9 +7,12 @@ use event_listener::{Listener, listener};
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
+use crate::worker_core::WorkerTaskFailure;
 use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState};
 
 /// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
+///
+/// Returns whether leaving this loop is cleanup of the pool's primary failure.
 ///
 /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
 // A stripped or nonblocking worker loop can strand accepted work indefinitely.
@@ -20,7 +23,7 @@ pub(crate) fn worker_loop_with(
     worker_index: u32,
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
-) {
+) -> bool {
     let core = WorkerCore::new(
         &state.urgent_queue,
         &state.regular_queue,
@@ -49,8 +52,18 @@ pub(crate) fn worker_loop_with(
             },
             |failures| runtime.fail(failures),
         );
-        let Ok(outcome) = outcome else {
-            break;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(WorkerTaskFailure::Execution(published, cleanup)) => {
+                if let Some(cleanup) = cleanup {
+                    runtime.fail_task_cleanup(cleanup, published);
+                }
+                return published;
+            }
+            Err(WorkerTaskFailure::Cancellation(cleanup)) => {
+                let handling_failure = runtime.stopped_for_failure();
+                return runtime.fail_task_cleanup(cleanup, handling_failure) || handling_failure;
+            }
         };
 
         match outcome {
@@ -87,6 +100,7 @@ pub(crate) fn worker_loop_with(
             }
         }
     }
+    runtime.stopped_for_failure()
 }
 
 /// Applies a pending policy update and advances this worker's local cursor.

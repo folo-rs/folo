@@ -124,6 +124,13 @@ the poisoned state after transfer so every other submission rejects work without
 same payload again. Destruction does not compete for it: schedulers can outlive the pool.
 Secondary failures get separate diagnostics where possible, not ownership of the first cause.
 
+Keep a dequeued task's cleanup paired with the failure that stopped its execution. A terminal
+hook on a different task that finishes normally is not cleanup of that failure. For
+`WorkerLeaving`, distinguish a worker stopped by the primary failure from one leaving for an
+independent failure or clean shutdown. A later poison must not change why a worker stopped.
+Construction waits for failure reporting to finish even if the publisher is a policy thread
+that never ran a worker. Submissions never wait for reporting: a callback can itself submit.
+
 Shutdown closes admission, signals every registered group, drains queues and waits for
 participating workers. Enqueue checks the pool shutdown flag while holding its selected
 queue lock. A group created by a retained scheduler after clean shutdown is terminal and

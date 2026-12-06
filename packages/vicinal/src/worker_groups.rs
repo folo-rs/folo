@@ -565,18 +565,21 @@ impl<'a> Iterator for InitializedGroups<'a> {
 mod tests {
     use std::array::from_fn;
     use std::collections::HashSet;
-    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::thread;
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
+    use ohno::ErrorExt;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
     use testing::{assert_panics, with_watchdog};
 
     use super::*;
+    use crate::build_error::BuildPanicked;
     use crate::hooks::LifecycleEvent;
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
     use crate::{Pool, Scheduler};
@@ -598,6 +601,163 @@ mod tests {
     );
     assert_not_impl_any!(WorkerGroups: Copy);
     assert_not_impl_any!(WorkerGroup: Copy);
+
+    /// Observes admission exactly when an aborted gate first permits waiting workers to leave.
+    #[derive(Debug)]
+    struct AbortProbe {
+        policy_panics: bool,
+        observed: Sender<bool>,
+    }
+
+    impl WorkerPolicy for AbortProbe {
+        fn bind(self, _: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for AbortProbe {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            let group = groups.add("deferred");
+            let runtime = Arc::downgrade(&groups.inner.runtime);
+            let observed = self.observed.clone();
+            let policy_panics = self.policy_panics;
+            assert!(
+                group
+                    .state()
+                    .after_group_added_abort
+                    .set(Box::new(move || {
+                        let runtime = runtime.upgrade().unwrap();
+                        // A worker reentering after a policy panic must see rejection without
+                        // being able to claim the selecting submission's cause.
+                        observed
+                            .send(
+                                runtime.is_poisoned()
+                                    && (!policy_panics || runtime.take_failure().is_none()),
+                            )
+                            .unwrap();
+                    }))
+                    .is_ok()
+            );
+            assert!(!self.policy_panics, "policy failure");
+            group.id()
+        }
+    }
+
+    #[test]
+    fn group_abort_releases_workers_only_after_poisoning() {
+        for policy_panics in [true, false] {
+            let (observed, state) = channel();
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(AbortProbe {
+                    policy_panics,
+                    observed,
+                })
+                .on_lifecycle(|event| {
+                    assert!(
+                        !matches!(event, LifecycleEvent::GroupAdded(_)),
+                        "group failure"
+                    );
+                })
+                .build()
+                .unwrap();
+            let panic = catch_unwind(|| pool.scheduler().spawn_and_forget(|| ())).unwrap_err();
+            let cause = if policy_panics {
+                "policy failure"
+            } else {
+                "group failure"
+            };
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&cause));
+            assert!(
+                state.try_recv().unwrap(),
+                "a newly released worker must see poison"
+            );
+        }
+    }
+
+    /// Returns from binding as soon as a non-worker registration thread starts reporting poison.
+    #[derive(Debug)]
+    struct PublishingDuringBinding {
+        publishing: Mutex<Receiver<()>>,
+        publisher_returned: Sender<()>,
+        waiting: Sender<()>,
+        thread: Sender<thread::JoinHandle<()>>,
+    }
+
+    impl WorkerPolicy for PublishingDuringBinding {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            let groups = context.groups().clone();
+            groups
+                .inner
+                .runtime
+                .before_build_failure_wait
+                .set(self.waiting.clone())
+                .unwrap();
+            let returned = self.publisher_returned.clone();
+            self.thread
+                .send(thread::spawn(move || {
+                    _ = catch_unwind(|| groups.add("background registration"));
+                    // An unexpected normal return must also unblock the binding thread.
+                    _ = returned.send(());
+                }))
+                .unwrap();
+            self.publishing.lock().unwrap().recv().unwrap();
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for PublishingDuringBinding {
+        fn select_group(&self, _: &WorkerGroups) -> WorkerGroupId {
+            unreachable!("construction rejects the registration failure")
+        }
+    }
+
+    #[test]
+    fn builder_waits_for_nonworker_failure_publication() {
+        with_watchdog(|| {
+            let (entered, publishing) = channel();
+            let (waiting, release) = channel();
+            let (thread, handle) = channel();
+            let release = Mutex::new(release);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                Pool::builder()
+                    .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                        nz!(1),
+                        nz!(1),
+                    )))
+                    .worker_policy(PublishingDuringBinding {
+                        publishing: Mutex::new(publishing),
+                        publisher_returned: entered.clone(),
+                        waiting: waiting.clone(),
+                        thread,
+                    })
+                    .on_lifecycle(move |event| match event {
+                        LifecycleEvent::GroupAdded(_) => panic!("background registration failure"),
+                        LifecycleEvent::PoolPoisoned(_) => {
+                            entered.send(()).unwrap();
+                            release.lock().unwrap().recv().unwrap();
+                        }
+                        _ => {}
+                    })
+                    .build()
+            }));
+            // A broken builder may return or panic instead of waiting. Let the publisher
+            // finish in that case too, then check the actual construction outcome.
+            _ = waiting.send(());
+            handle.try_recv().unwrap().join().unwrap();
+            let error = result.unwrap().unwrap_err();
+            assert!(
+                error
+                    .find_source::<BuildPanicked>()
+                    .unwrap()
+                    .to_string()
+                    .contains("background registration failure")
+            );
+        });
+    }
 
     struct PanickingDescription;
 

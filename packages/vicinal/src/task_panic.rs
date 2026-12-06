@@ -63,16 +63,6 @@ impl PanicFailures {
         self
     }
 
-    /// Records failure at a boundary where cleanup may also succeed.
-    #[cfg(test)]
-    pub(crate) fn accumulate(target: &mut Option<Self>, failures: Self) {
-        if let Some(retained) = target {
-            retained.append(failures);
-        } else {
-            *target = Some(failures);
-        }
-    }
-
     /// Lets diagnostics fail independently of the remaining cleanup work.
     pub(crate) fn record_diagnostic(&mut self, diagnostic: impl FnOnce()) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(diagnostic)) {

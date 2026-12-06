@@ -217,6 +217,7 @@ impl WorkerGroup {
         let exit = WorkerExitGuard {
             group: self,
             phase: WorkerExitPhase::Registered,
+            handling_failure: false,
             #[cfg(test)]
             initialized: false,
         };
@@ -284,7 +285,7 @@ impl WorkerGroup {
                 self.observe_worker_initialized(binding_pending);
                 exit.initialized = true;
             }
-            worker_loop_with(
+            exit.handling_failure = worker_loop_with(
                 &self.runtime,
                 &self.state,
                 worker_index,
@@ -297,7 +298,7 @@ impl WorkerGroup {
         }));
 
         if let Err(failures) = result.map_err(PanicFailures::new).flatten() {
-            self.runtime.fail(failures);
+            exit.handling_failure |= self.runtime.fail(failures);
             #[cfg(test)]
             self.state.notify_initialization_failure();
             #[cfg(test)]
@@ -305,17 +306,18 @@ impl WorkerGroup {
                 before_exit();
             }
         }
-        self.discard_update(update);
+        exit.handling_failure |= self.discard_update(update);
     }
 
     /// Contains failure from dropping an update callback that the worker never executes or owns
     /// after leaving the worker loop.
-    fn discard_update(&self, update: Option<Box<dyn FnMut() + Send>>) {
+    fn discard_update(&self, update: Option<Box<dyn FnMut() + Send>>) -> bool {
         if let Some(update) = update
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(update)))
         {
-            self.runtime.fail(PanicFailures::new(payload));
+            return self.runtime.fail(PanicFailures::new(payload));
         }
+        false
     }
 
     // Lifecycle events are covered by the process-isolated tracing integration target; omitting
@@ -597,6 +599,8 @@ enum WorkerExitPhase {
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
     phase: WorkerExitPhase,
+    // WorkerLeaving is cleanup of the primary cause only if that cause stopped this worker.
+    handling_failure: bool,
     #[cfg(test)]
     initialized: bool,
 }
@@ -618,7 +622,12 @@ impl Drop for WorkerExitGuard<'_> {
             } else if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                 self.group.runtime.notify_worker_leaving(self.group.id);
             })) {
-                self.group.runtime.fail(PanicFailures::new(payload));
+                let failures = PanicFailures::new(payload);
+                if self.handling_failure {
+                    self.group.runtime.fail_cleanup_hook(failures);
+                } else {
+                    self.group.runtime.fail(failures);
+                }
             }
         }
         drop(accounting);
@@ -707,6 +716,10 @@ pub(crate) struct WorkerGroupState {
     group_added_state: Mutex<GroupAddedState>,
     group_added_changed: Condvar,
     #[cfg(test)]
+    // Observes what a worker can do immediately after an aborted gate releases it.
+    pub(crate) after_group_added_abort:
+        OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     // Test-only initializer-completion observations. Completion publishes Release while holding
     // initialization; the startup test acquires while holding that same mutex. Exit removal is
     // outside the mutex and publishes only a current-snapshot decrement, not a readiness wakeup.
@@ -757,6 +770,8 @@ impl WorkerGroupState {
             group_added_state: Mutex::new(initial_state),
             group_added_changed: Condvar::new(),
             #[cfg(test)]
+            after_group_added_abort: OnceLock::new(),
+            #[cfg(test)]
             initialized_workers: AtomicUsize::new(0),
             #[cfg(test)]
             startup: OnceLock::new(),
@@ -797,7 +812,8 @@ impl WorkerGroupState {
         match catch_unwind(AssertUnwindSafe(|| runtime.notify_group_added(id))) {
             Ok(()) => completion.finish(),
             Err(payload) => {
-                completion.abort();
+                // Shutdown wakes the waiting workers. Publish poison first so their exit
+                // diagnostics and update destructors cannot reenter an accepting scheduler.
                 runtime.fail(PanicFailures::new(payload));
                 panic!("worker group lifecycle notification failed");
             }
@@ -809,24 +825,24 @@ impl WorkerGroupState {
     /// Called when `BoundPolicy::select_group` unwinds so any worker spawned before the panic
     /// wakes and exits without emitting `WorkerReady` or `WorkerLeaving` for the unannounced group.
     pub(crate) fn abort_deferred_group_added(&self) {
-        let mut state = self
-            .group_added_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *state == GroupAddedState::Pending {
-            *state = GroupAddedState::Aborted;
-            self.group_added_changed.notify_all();
-        }
+        self.abort_group_added(GroupAddedState::Pending);
     }
 
-    fn fail_group_added_notification(&self) {
+    fn abort_group_added(&self, expected: GroupAddedState) {
         let mut state = self
             .group_added_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if *state == GroupAddedState::Notifying {
+        if *state == expected {
             *state = GroupAddedState::Aborted;
             self.group_added_changed.notify_all();
+            #[cfg(test)]
+            {
+                drop(state);
+                if let Some(observe) = self.after_group_added_abort.get() {
+                    observe();
+                }
+            }
         }
     }
 
@@ -945,17 +961,12 @@ impl<'a> GroupAddedCompletion<'a> {
         self.pending = false;
         self.state.finish_group_added_notification();
     }
-
-    fn abort(&mut self) {
-        self.pending = false;
-        self.state.fail_group_added_notification();
-    }
 }
 
 impl Drop for GroupAddedCompletion<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.state.fail_group_added_notification();
+            self.state.abort_group_added(GroupAddedState::Notifying);
         }
     }
 }

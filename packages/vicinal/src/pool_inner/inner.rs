@@ -150,15 +150,16 @@ impl PoolInner {
 
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
-        let defer = DeferredGroupAddedGuard::enter(&self.groups);
-        let group_id = self
+        let policy = self
             .policy
             .as_deref()
-            .expect("the bound policy remains owned until the last pool handle is destroyed")
-            .select_group(&self.groups);
-        if let Some(defer) = defer {
-            defer.finish();
-        }
+            .expect("the bound policy remains owned until the last pool handle is destroyed");
+        let Some(defer) = DeferredGroupAddedGuard::enter(&self.groups) else {
+            return policy.select_group(&self.groups);
+        };
+        let group_id = catch_unwind(AssertUnwindSafe(|| policy.select_group(&self.groups)))
+            .unwrap_or_else(|payload| self.runtime.propagate_selection_failure(payload));
+        defer.finish();
         group_id
     }
 
@@ -263,7 +264,7 @@ fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())) {
         runtime.fail_for_shutdown(payload).resume();
     }
-    let failure = runtime.take_failure();
+    let failure = runtime.take_build_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))
 }
 

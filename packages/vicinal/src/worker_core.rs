@@ -41,11 +41,11 @@ impl<'a> WorkerCore<'a> {
     /// outside the queue lock.
     // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn run_one_iteration_with(
+    pub(crate) fn run_one_iteration_with<P>(
         &self,
         before_task: impl FnOnce() -> bool,
-        stop_pool: impl FnMut(PanicFailures),
-    ) -> Result<IterationResult, ()> {
+        stop_pool: impl FnOnce(PanicFailures) -> P,
+    ) -> Result<IterationResult, WorkerTaskFailure<P>> {
         // We first check with Relaxed to minimize overhead, as this will be called often.
         if self.shutdown_flag.load(Ordering::Relaxed) {
             // Acquire ordering synchronizes with Release in signal_shutdown, ensuring we see
@@ -88,15 +88,24 @@ pub(crate) enum IterationResult {
     WaitingForWork,
 }
 
+/// Preserves which failure the worker was handling when it released a dequeued task.
+#[derive(Debug)]
+pub(crate) enum WorkerTaskFailure<P> {
+    /// The caller's publication result and any panic raised by disposing of that same task.
+    Execution(P, Option<PanicFailures>),
+    /// Shutdown prevented execution. Its cause determines whether cancellation was cleanup.
+    Cancellation(PanicFailures),
+}
+
 /// Keeps preparation/execution infrastructure and capture destruction in separate
 /// unwind boundaries.
 // Returning the wrong execution outcome can strand lifecycle tests after all workers exit.
 #[cfg_attr(test, mutants::skip)]
-fn execute_task(
+fn execute_task<P>(
     mut task: ErasedTaskHandle,
     before_task: impl FnOnce() -> bool,
-    mut stop_pool: impl FnMut(PanicFailures),
-) -> Result<bool, ()> {
+    stop_pool: impl FnOnce(PanicFailures) -> P,
+) -> Result<bool, WorkerTaskFailure<P>> {
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if before_task() {
             task.as_pin_mut().call();
@@ -105,15 +114,19 @@ fn execute_task(
             false
         }
     })) {
-        Ok(executed) => Ok(executed),
+        Ok(true) => Ok(true),
+        Ok(false) => panic::catch_unwind(AssertUnwindSafe(|| drop(task)))
+            .map(|()| false)
+            .map_err(|payload| WorkerTaskFailure::Cancellation(PanicFailures::new(payload))),
         Err(payload) => {
             // Retain the original and stop admission before a dequeued capture destructor can
-            // re-enter submission. The cleanup failure is a separate secondary publication.
-            stop_pool(PanicFailures::new(payload));
-            if let Some(cleanup) = discard_task_after_failure(task) {
-                stop_pool(cleanup);
-            }
-            Err(())
+            // re-enter submission. Keep its cleanup paired with this publication, not with
+            // whichever unrelated worker happened to publish first.
+            let publication = stop_pool(PanicFailures::new(payload));
+            Err(WorkerTaskFailure::Execution(
+                publication,
+                discard_task_after_failure(task),
+            ))
         }
     }
 }
@@ -232,19 +245,21 @@ mod tests {
             ));
             let core = WorkerCore::new(&urgent, &regular, &shutdown);
 
-            let mut failures = None;
-            core.run_one_iteration_with(
-                || {
-                    drop(urgent.try_lock().unwrap());
-                    drop(regular.try_lock().unwrap());
-                    panic::panic_any(AffinityFailure);
-                },
-                |failure| PanicFailures::accumulate(&mut failures, failure),
-            )
-            .unwrap_err();
-            let payload = failures.unwrap().into_primary();
-
+            let failure = core
+                .run_one_iteration_with(
+                    || {
+                        drop(urgent.try_lock().unwrap());
+                        drop(regular.try_lock().unwrap());
+                        panic::panic_any(AffinityFailure);
+                    },
+                    PanicFailures::into_primary,
+                )
+                .unwrap_err();
+            let WorkerTaskFailure::Execution(payload, Some(cleanup)) = failure else {
+                panic!("the worker reports the failed preparation and its capture cleanup");
+            };
             assert!(payload.is::<AffinityFailure>());
+            assert!(cleanup.primary().is::<PanickingPayload>());
             assert!(queue.lock().unwrap().is_empty());
             assert!(pool.is_empty());
         }
@@ -261,20 +276,14 @@ mod tests {
         );
         let task = alloc_task(&pool, wrapped);
 
-        let mut failures = None;
-        CLOCK
-            .with_borrow_mut(|_| {
-                execute_task(
-                    task,
-                    || true,
-                    |failure| {
-                        PanicFailures::accumulate(&mut failures, failure);
-                    },
-                )
-            })
+        let failure = CLOCK
+            .with_borrow_mut(|_| execute_task(task, || true, PanicFailures::into_primary))
             .unwrap_err();
-        let payload = failures.unwrap().into_primary();
+        let WorkerTaskFailure::Execution(payload, Some(cleanup)) = failure else {
+            panic!("the failed metric leaves its task capture for cleanup");
+        };
         assert!(!payload.is::<PanickingPayload>());
+        assert!(cleanup.primary().is::<PanickingPayload>());
 
         assert!(pool.is_empty());
     }

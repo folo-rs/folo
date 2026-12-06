@@ -498,6 +498,10 @@ fn failed_binding_hook_destructor_poisons_surviving_group() {
     let capture = PanickingHookCapture;
     let payload = catch_unwind(AssertUnwindSafe(|| {
         _ = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
             .worker_policy(GroupRetainingFailure {
                 group: Arc::clone(&group),
             })
