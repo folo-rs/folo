@@ -89,6 +89,10 @@ normal destruction behavior. Failures during `PoolPoisoned` notification and cle
 replace the first cause. The runtime allows submissions to claim that cause before notification
 finishes, including submissions made by the notification callback itself.
 
+Group-added delivery retains its callback until any callback failure has been published.
+Its final capture is then released under a separate failure boundary, so reentrant destruction
+cannot publish a later failure first.
+
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
 their respective slot mutexes, then drops each detached callback without a panic boundary around
 both slots. Pool hook release also detaches every group's observation `Arc` outside registry

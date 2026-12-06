@@ -131,13 +131,6 @@ impl PoolHooks {
         })
     }
 
-    /// Emits `LifecycleEvent::GroupAdded` if a lifecycle hook is installed.
-    pub(crate) fn notify_group_added(&self, pool_name: &str, group_id: WorkerGroupId) {
-        self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::GroupAdded(GroupEvent::new(pool_name, group_id))
-        });
-    }
-
     /// Emits `LifecycleEvent::WorkerReady` if a lifecycle hook is installed.
     pub(crate) fn notify_worker_ready(&self, pool_name: &str, group_id: WorkerGroupId) {
         self.notify_lifecycle(pool_name, || {
@@ -395,6 +388,12 @@ pub(crate) struct RetainedLifecycleHook<'a> {
 }
 
 impl RetainedLifecycleHook<'_> {
+    /// Emits `LifecycleEvent::GroupAdded` without releasing the retained callback.
+    pub(crate) fn notify_group_added(&self, group_id: WorkerGroupId) {
+        let pool_name = self.pool_name;
+        self.notify(|| LifecycleEvent::GroupAdded(GroupEvent::new(pool_name, group_id)));
+    }
+
     /// Emits `LifecycleEvent::PoolPoisoned` using this retained handle.
     pub(crate) fn notify_pool_poisoned(&self) {
         let pool_name = self.pool_name;

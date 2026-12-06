@@ -2937,6 +2937,100 @@ fn task_observer_panicking_guard_drop_poisons_after_terminal_delivery() {
 }
 
 #[test]
+fn group_added_failure_precedes_reentrant_capture_failure() {
+    #[derive(Debug)]
+    struct LazyGroupPolicy;
+
+    impl WorkerPolicy for LazyGroupPolicy {
+        fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(self)
+        }
+    }
+
+    impl BoundPolicy for LazyGroupPolicy {
+        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
+            groups.add("lazy-group").id()
+        }
+    }
+
+    struct GroupFailure;
+    struct ObserverFailure;
+    struct CaptureFailure;
+    struct PanickingObserver(Arc<AtomicBool>);
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, _outcome: TaskObserverEnd) {
+            self.0.store(true, Ordering::Relaxed);
+            panic_any(ObserverFailure);
+        }
+    }
+
+    struct ReentrantCapture {
+        scheduler: Arc<Mutex<Option<Scheduler>>>,
+        attempted: Arc<AtomicBool>,
+        observer_called: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReentrantCapture {
+        fn drop(&mut self) {
+            self.attempted.store(true, Ordering::Relaxed);
+            let scheduler = self.scheduler.lock().unwrap().clone().unwrap();
+            _ = catch_unwind(AssertUnwindSafe(|| {
+                drop(
+                    scheduler
+                        .task()
+                        .observe(PanickingObserver(Arc::clone(&self.observer_called))),
+                );
+            }));
+            panic_any(CaptureFailure);
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let pool_slot = Arc::new(Mutex::new(None::<Pool>));
+        let scheduler_slot = Arc::new(Mutex::new(None::<Scheduler>));
+        let attempted = Arc::new(AtomicBool::new(false));
+        let observer_called = Arc::new(AtomicBool::new(false));
+        let pool = Pool::builder()
+            .worker_policy(LazyGroupPolicy)
+            .on_lifecycle({
+                let pool_slot = Arc::clone(&pool_slot);
+                let capture = ReentrantCapture {
+                    scheduler: Arc::clone(&scheduler_slot),
+                    attempted: Arc::clone(&attempted),
+                    observer_called: Arc::clone(&observer_called),
+                };
+                move |event| {
+                    _ = &capture;
+                    if matches!(event, LifecycleEvent::GroupAdded(_)) {
+                        drop(pool_slot.lock().unwrap().take());
+                        panic_any(GroupFailure);
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        *scheduler_slot.lock().unwrap() = Some(scheduler.clone());
+        *pool_slot.lock().unwrap() = Some(pool);
+
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert!(attempted.load(Ordering::Relaxed));
+        assert!(observer_called.load(Ordering::Relaxed));
+        assert!(payload.is::<GroupFailure>());
+        let later = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            later.downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
+    });
+}
+
+#[test]
 fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
     testing::with_watchdog(|| {
         #[derive(Debug)]

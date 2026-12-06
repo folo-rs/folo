@@ -31,6 +31,7 @@ use tracing::{debug, error};
 
 #[cfg(test)]
 use crate::GroupId;
+use crate::hooks::RetainedLifecycleHook;
 use crate::pool_inner::{POOL_LOG_TARGET, worker_loop_with};
 use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
@@ -900,13 +901,25 @@ impl WorkerGroupState {
             *state = GroupAddedState::Notifying;
         }
         let mut completion = GroupAddedCompletion::new(self);
-        match catch_unwind(AssertUnwindSafe(|| runtime.notify_group_added(id))) {
-            Ok(()) => completion.finish(),
-            Err(payload) => {
-                // Shutdown wakes the waiting workers. Publish poison first so their exit
-                // diagnostics and update destructors cannot reenter an accepting scheduler.
-                runtime.fail(PanicFailures::new(payload));
+        let hook = runtime.retain_group_added_hook();
+        let callback = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(hook) = &hook {
+                hook.notify_group_added(id);
             }
+        }));
+        let callback_failed = callback.is_err();
+        if let Err(payload) = callback {
+            // Publish before releasing the callback: its last capture may reenter the pool
+            // and publish a later failure. Shutdown also wakes waiting workers.
+            runtime.fail(PanicFailures::new(payload));
+        }
+        let release_failure = hook.and_then(RetainedLifecycleHook::release);
+        let release_failed = release_failure.is_some();
+        if let Some(payload) = release_failure {
+            runtime.fail(PanicFailures::new(payload));
+        }
+        if !callback_failed && !release_failed {
+            completion.finish();
         }
     }
 

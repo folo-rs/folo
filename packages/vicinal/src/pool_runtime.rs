@@ -139,8 +139,9 @@ impl PoolRuntime {
         }
     }
 
-    pub(crate) fn notify_group_added(&self, group_id: WorkerGroupId) {
-        self.hooks.notify_group_added(&self.pool_name, group_id);
+    /// Keeps the group notification callback alive until its failure is published.
+    pub(crate) fn retain_group_added_hook(&self) -> Option<RetainedLifecycleHook<'_>> {
+        self.hooks.retain_lifecycle_hook(&self.pool_name)
     }
 
     pub(crate) fn notify_worker_ready(&self, group_id: WorkerGroupId) {
