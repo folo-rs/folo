@@ -399,13 +399,28 @@ fn reentrant_pool_poisoned_panic_does_not_interrupt_shutdown_cleanup() {
             }
         }
 
+        struct PanickingAbandonedObserver;
+
+        impl TaskObserver for PanickingAbandonedObserver {
+            type Guard<'a> = ();
+
+            fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+            fn finished(self, outcome: TaskObserverEnd) {
+                assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+                panic!("later observer panic");
+            }
+        }
+
         let scheduler_slot: Arc<Mutex<Option<Scheduler>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicUsize::new(0));
+        let secondary_finished = Arc::new(AtomicBool::new(false));
         let pool = Pool::builder()
             .worker_policy(NoWorkerPolicy)
             .on_lifecycle({
                 let scheduler_slot = Arc::clone(&scheduler_slot);
                 let stopped = Arc::clone(&stopped);
+                let secondary_finished = Arc::clone(&secondary_finished);
                 move |event| match event {
                     LifecycleEvent::PoolPoisoned(_) => {
                         let scheduler = scheduler_slot
@@ -414,8 +429,13 @@ fn reentrant_pool_poisoned_panic_does_not_interrupt_shutdown_cleanup() {
                             .as_ref()
                             .expect("the fixture installs a scheduler before shutdown")
                             .clone();
+                        drop(scheduler.task().observe(PanickingAbandonedObserver));
+                        secondary_finished.store(true, Ordering::Release);
                         let reentrant = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ())));
-                        _ = reentrant.unwrap_err();
+                        assert_eq!(
+                            reentrant.unwrap_err().downcast_ref::<&str>(),
+                            Some(&"queued observer cleanup panic")
+                        );
                         panic!("pool poisoned callback panic");
                     }
                     LifecycleEvent::PoolStopped(_) => {
@@ -436,13 +456,14 @@ fn reentrant_pool_poisoned_panic_does_not_interrupt_shutdown_cleanup() {
         drop(pool);
 
         assert_eq!(stopped.load(Ordering::Relaxed), 1);
+        assert!(secondary_finished.load(Ordering::Acquire));
         let payload = catch_unwind(AssertUnwindSafe(|| {
             scheduler.spawn(|| ());
         }))
         .unwrap_err();
         assert_eq!(
             payload.downcast_ref::<&str>(),
-            Some(&"pool poisoned callback panic")
+            Some(&"worker pool is poisoned")
         );
     });
 }
@@ -922,7 +943,7 @@ fn cancelled_observer_and_task_hook_panics_finish_normal_cleanup() {
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(
             payload.downcast_ref::<&str>(),
-            Some(&"cancelled hook panic")
+            Some(&"cancelled observer panic")
         );
     });
 }
@@ -972,7 +993,10 @@ fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
         assert_eq!(*calls.lock().unwrap(), ["observer", "hook"]);
         drop(pool);
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"finished observer panic")
+        );
     });
 }
 
@@ -1028,12 +1052,15 @@ fn observer_panic_closes_admission_before_finished_hook_reentry() {
         assert!(hook_ran.load(Ordering::Acquire));
         assert_eq!(
             *reentrant_payload.lock().unwrap(),
-            Some("worker pool is poisoned")
+            Some("finished observer panic")
         );
         drop(pool);
 
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
     });
 }
 
@@ -1673,7 +1700,16 @@ fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
         payload.downcast_ref::<&str>(),
         Some(&"observer callback panic")
     );
+    let payload = catch_unwind(AssertUnwindSafe(|| pool.scheduler().spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"worker pool is poisoned")
+    );
 
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .build()
+        .unwrap();
     let payload = catch_unwind(AssertUnwindSafe(|| {
         drop(pool.scheduler().task().observe(DestructorPanicObserver {
             calls: Arc::clone(&destructor_calls),
@@ -1688,6 +1724,129 @@ fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
     assert_eq!(callback_calls.load(Ordering::Relaxed), 1);
     assert_eq!(destructor_calls.load(Ordering::Relaxed), 1);
     assert!(pool.is_poisoned());
+}
+
+#[test]
+fn abandoned_task_builder_claims_callback_panic_before_reentrant_notification() {
+    struct PanickingObserver;
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            panic!("observer callback panic");
+        }
+    }
+
+    testing::with_watchdog(|| {
+        let scheduler_slot = Arc::new(Mutex::new(None::<Scheduler>));
+        let reentrant_payload = Arc::new(Mutex::new(None::<Box<dyn Any + Send>>));
+        let pool = Pool::builder()
+            .worker_policy(NoWorkerPolicy)
+            .on_lifecycle({
+                let scheduler_slot = Arc::clone(&scheduler_slot);
+                let reentrant_payload = Arc::clone(&reentrant_payload);
+                move |event| {
+                    if matches!(event, LifecycleEvent::PoolPoisoned(_)) {
+                        let scheduler = scheduler_slot.lock().unwrap().as_ref().unwrap().clone();
+                        let payload =
+                            catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+                        *reentrant_payload.lock().unwrap() = Some(payload);
+                        panic!("poison notification panic");
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        *scheduler_slot.lock().unwrap() = Some(scheduler.clone());
+
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            drop(scheduler.task().observe(PanickingObserver));
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"observer callback panic")
+        );
+        assert_eq!(
+            reentrant_payload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
+    });
+}
+
+#[test]
+fn abandoned_task_builder_callback_does_not_replace_an_earlier_failure() {
+    struct DroppedFailure(Arc<AtomicUsize>);
+
+    impl Drop for DroppedFailure {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct PanickingObserver {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl TaskObserver for PanickingObserver {
+        type Guard<'a> = ();
+
+        fn started(&mut self, _worker: WorkerEvent<'_>) {}
+
+        fn finished(self, outcome: TaskObserverEnd) {
+            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            panic_any(DroppedFailure(Arc::clone(&self.drops)));
+        }
+    }
+
+    for outer_unwind in [false, true] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::builder()
+            .worker_policy(NoWorkerPolicy)
+            .on_task(TaskEvents::CANCELLED, |_| panic!("earlier cancellation"))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        scheduler.spawn_and_forget(|| ());
+        drop(pool);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let builder = scheduler.task().observe(PanickingObserver {
+                drops: Arc::clone(&drops),
+            });
+            assert!(!outer_unwind, "outer unwind");
+            drop(builder);
+        }));
+        if outer_unwind {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"outer unwind")
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"earlier cancellation")
+        );
+    }
 }
 
 #[test]
@@ -1723,6 +1882,11 @@ fn abandoned_task_builder_callback_poisons_during_outer_unwind() {
     assert_eq!(
         payload.downcast_ref::<&str>(),
         Some(&"abandoned observer during outer unwind")
+    );
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"worker pool is poisoned")
     );
 }
 
@@ -2483,7 +2647,7 @@ fn task_observer_started_and_finished_panics_poison_pool() {
         .unwrap_err();
         assert_eq!(
             payload.downcast_ref::<&str>(),
-            Some(&"observer finished panic")
+            Some(&"observer started panic")
         );
         assert_eq!(started_calls.load(Ordering::Relaxed), 1);
         assert_eq!(finished_calls.load(Ordering::Relaxed), 1);
@@ -3069,7 +3233,7 @@ fn post_admission_trace_panic_delivers_admitted_and_cancelled_without_workers() 
     });
     assert_eq!(
         panic_result.unwrap_err().downcast_ref::<&str>(),
-        Some(&"cancellation observer panic")
+        Some(&"description display boom")
     );
     assert!(pool.is_poisoned());
     drop(pool);

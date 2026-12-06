@@ -55,8 +55,9 @@ use crate::{
 /// The pool becomes permanently poisoned: every subsequent submission panics synchronously,
 /// including through retained schedulers after the pool is dropped.
 ///
-/// The failure site emits an error event immediately. The first submission to claim the retained
-/// failure resumes the original panic payload; later submissions panic with a generic message.
+/// The failure site emits an error event immediately. If the original panic has not already
+/// propagated to its caller, the first submission encountering poisoning resumes it, including
+/// during failure cleanup or notification. Later submissions panic with a generic message.
 /// This exactly-once claim remains available after the pool owner is dropped. A worker-side
 /// failure can therefore occur after the triggering submission returns without changing that
 /// call's result. Task panics retain their separate joined/fire-and-forget behavior and do not
@@ -687,16 +688,22 @@ impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
             }))
         {
             if thread::panicking() {
+                // Preserve the outer unwind while making this failure available to a submission.
                 self.scheduler
                     .inner
                     .runtime
                     .fail(PanicFailures::new(payload));
             } else {
-                self.scheduler
+                // This caller can receive a first panic, so reserve it before reporting can
+                // reenter the pool. A later callback failure cannot replace an existing cause.
+                if let Some(failures) = self
+                    .scheduler
                     .inner
                     .runtime
-                    .fail_for_shutdown(payload)
-                    .resume();
+                    .fail_for_direct_callback(payload)
+                {
+                    failures.resume();
+                }
             }
         }
     }
@@ -859,7 +866,7 @@ impl<'a> PreparedTaskHooks<'a> {
             let mut delivery = hook.notify_admitted(self.group, self.priority, self.kind);
             if let Some(payload) = delivery.callback.take() {
                 match result {
-                    Err(failure) => failure.promote_panic(payload),
+                    Err(_) => SubmissionFailure::discard_panic(payload),
                     Ok(_) => {
                         let failures = self.runtime.fail_for_submission(payload);
                         replace_submission(
@@ -872,8 +879,8 @@ impl<'a> PreparedTaskHooks<'a> {
             }
             if let Some(payload) = delivery.release() {
                 let cleanup = submission_cleanup_failure(payload);
-                if let Err(failure) = result {
-                    failure.append(Some(cleanup));
+                if result.is_err() {
+                    SubmissionFailure::discard_cleanup(Some(cleanup));
                 } else {
                     let failures = self.runtime.fail_for_submission(cleanup.into_primary());
                     replace_submission(
@@ -890,8 +897,8 @@ impl<'a> PreparedTaskHooks<'a> {
             && let Some(payload) = hook.release()
         {
             let cleanup = submission_cleanup_failure(payload);
-            if let Err(failure) = result {
-                failure.append(Some(cleanup));
+            if result.is_err() {
+                SubmissionFailure::discard_cleanup(Some(cleanup));
             } else {
                 let failures = self.runtime.fail_for_submission(cleanup.into_primary());
                 replace_submission(
@@ -906,8 +913,8 @@ impl<'a> PreparedTaskHooks<'a> {
             && let Some(payload) = catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
         {
             let cleanup = submission_cleanup_failure(payload);
-            if let Err(failure) = result {
-                failure.append(Some(cleanup));
+            if result.is_err() {
+                SubmissionFailure::discard_cleanup(Some(cleanup));
             } else {
                 let failures = self.runtime.fail_for_submission(cleanup.into_primary());
                 replace_submission(
@@ -941,9 +948,8 @@ fn replace_submission<T>(
     let displaced = std::mem::replace(result, Err(failure));
     if let Ok(displaced) = displaced
         && let Some(cleanup) = crate::discard_task_after_failure(Some(runtime), displaced)
-        && let Err(failure) = result
     {
-        failure.append(Some(cleanup));
+        SubmissionFailure::discard_cleanup(Some(cleanup));
     }
 }
 

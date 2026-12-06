@@ -25,7 +25,9 @@ use crate::hooks::{TaskOutcome, WorkerEvent};
 /// infrastructure-failure boundary at the invoking task operation. A second incidental panic
 /// during unwinding uses Rust's normal double-panic behavior and can terminate the process.
 /// Dropping the observed task builder without spawning also reports
-/// [`TaskObserverEnd::NotAdmitted`].
+/// [`TaskObserverEnd::NotAdmitted`]. If that callback causes the first pool failure outside an
+/// existing unwind, the drop propagates its panic. During an existing unwind, the pool records
+/// the first failure instead. Later callback failures do not replace the first failure.
 pub trait TaskObserver: Send + 'static {
     /// Worker-local guard held on the worker thread while the task closure executes.
     ///

@@ -152,13 +152,6 @@ impl PanicFailures {
         self.secondary.append(&mut later.secondary);
     }
 
-    /// Makes a failure raised during cleanup primary over the failure it handled.
-    pub(crate) fn promote_before(mut self, mut earlier: Self) -> Self {
-        self.secondary.extend(earlier.primary.take());
-        self.secondary.append(&mut earlier.secondary);
-        self
-    }
-
     /// Moves the original panic out without dropping the remaining owned failures.
     pub(crate) fn take_primary(&mut self) -> Box<dyn Any + Send> {
         self.primary

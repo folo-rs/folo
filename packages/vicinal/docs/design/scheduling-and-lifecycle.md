@@ -56,13 +56,17 @@ pool, even if nobody submits another task. With tracing enabled, the application
 the pool and see the panic message when the payload carries one. Recording the event does not
 consume the original panic payload.
 
-After construction, only `Scheduler::spawn*` reports that payload to the caller. The first
-submission to claim the cause resumes the original panic; all other submissions to the poisoned
-pool panic with a generic poisoned-pool message. This applies across scheduler clones, task
-priorities and fire-and-forget calls. A policy panic inside a submission can be reported by
-that call. A worker panic after a submission returns cannot retroactively fail the call.
-Later unrelated failures during cleanup or tracing do not replace the cause. A called hook or
-observer failure raised while handling a failure is promoted according to that failure boundary.
+Some operations propagate a detected panic directly to their caller. Otherwise, the first
+submission encountering the poisoned state resumes the original panic, including during failure
+cleanup or notification. Once the original panic has been reported, submissions to the poisoned
+pool panic with a generic message. This applies across scheduler clones, task priorities and
+fire-and-forget calls. A worker panic after a submission returns cannot retroactively fail the
+call. Later failures during cleanup, callbacks or tracing do not replace the first cause.
+
+Dropping an observed task builder invokes its observer. If that callback causes the first pool
+failure outside an existing unwind, the drop propagates its panic. During an existing unwind,
+the pool retains the first failure without deliberately starting another unwind. A callback
+failure after poisoning is dropped.
 
 Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
 take or rethrow an already-recorded cause. A `PoolStopped` callback panic during that drop poisons

@@ -226,7 +226,7 @@ impl Drop for ShutdownHookRelease<'_> {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             self.runtime.release_hooks();
         })) {
-            self.runtime.fail_for_shutdown(payload).resume();
+            self.runtime.fail_for_direct_propagation(payload).resume();
         }
     }
 }
@@ -265,7 +265,7 @@ fn finish_failed_binding(runtime: &PoolRuntime) {
 fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
     runtime.release_thread_init();
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())) {
-        runtime.fail_for_shutdown(payload).resume();
+        runtime.fail_for_direct_propagation(payload).resume();
     }
     let failure = runtime.take_build_failure();
     failure.map(|failures| BuildError::from_panic(failures.into_primary()))

@@ -61,13 +61,16 @@ clean shutdown rejection.
 
 Before routing, `PreparedObservedSubmission` owns both the body and observer. `PoolInner` claims
 or checks the pool's primary failure before disposing this preparation. Observer cleanup reports
-`NotAdmitted` exactly once and marks its panic for promotion over any failure the submission was
-already handling. Joined clean-shutdown rejection rents its result channel first, then reports
+`NotAdmitted` exactly once; a later callback failure does not replace the claimed cause. Joined
+clean-shutdown rejection rents its result channel first, then reports
 `NotAdmitted` before recovering the body into the cancellation error.
 `ObservedTaskBuilder` similarly owns its pending observer until transfer and reports
-`NotAdmitted` from `Drop` when the caller abandons it. Called callback panics poison the runtime and
-then propagate to that caller. Observer destructor panics remain subject to the task operation's
-established cleanup boundary rather than being treated as another called observer method.
+`NotAdmitted` from `Drop` when the caller abandons it. Outside an existing unwind, a first
+callback failure poisons the runtime and propagates directly to the drop caller. During an
+existing unwind, the runtime retains that first failure for a later submission instead. Later
+callback failures are discarded. Observer destructor panics remain subject to the task
+operation's established cleanup boundary rather than being treated as another called observer
+method.
 
 Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Panics from
 called observer methods remain infrastructure failures. Observer and guard destructor panics
@@ -83,10 +86,9 @@ submission and borrows its `Arc` for selected execution and cancellation events.
 and final `Arc` releases run outside registry and queue locks. A called callback panic reaches the
 owning submission, worker, construction or shutdown boundary, which publishes it as an
 infrastructure failure. Destructor panics instead follow that boundary's normal destruction
-behavior. `PoolPoisoned` reporting catches a callback panic only to promote it above
-the failure that caused recursive notification, then retains it for the next eligible claim.
-The runtime marks that failure `Publishing` until cleanup and notification finish, so reentrant
-submissions cannot take the payload partway through reporting.
+behavior. Failures during `PoolPoisoned` notification and cleanup do not replace the first cause.
+The runtime allows submissions to claim that cause before notification finishes, including
+submissions made by the notification callback itself.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
 their respective slot mutexes, then drops each detached callback without a panic boundary around

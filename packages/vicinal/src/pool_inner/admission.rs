@@ -48,11 +48,11 @@ impl SubmissionFailure {
     }
 
     fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
-        let mut failure = Self {
+        let failure = Self {
             failures,
             admitted: false,
         };
-        failure.append(cleanup);
+        Self::discard_cleanup(cleanup);
         failure
     }
 
@@ -67,37 +67,14 @@ impl SubmissionFailure {
         self.admitted
     }
 
-    /// Retains cleanup failures behind an already-claimed primary panic.
-    // Immediate disposal still contains cleanup panics and preserves the claimed primary.
-    // The public contract does not promise the relative release order of secondary payloads.
-    #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn append(&mut self, cleanup: Option<PanicFailures>) {
-        if let Some(cleanup) = cleanup {
-            if is_hook_failure(cleanup.primary()) {
-                let payload = unwrap_hook_payload(cleanup.into_primary());
-                let cleanup = PanicFailures::new(payload);
-                self.failures = Some(match self.failures.take() {
-                    Some(earlier) => cleanup.promote_before(earlier),
-                    None => cleanup,
-                });
-                return;
-            }
-
-            if let Some(failures) = &mut self.failures {
-                failures.append(cleanup);
-            } else {
-                drop(cleanup);
-            }
-        }
+    /// Discards cleanup failures without changing the already-selected pool cause.
+    pub(crate) fn discard_cleanup(cleanup: Option<PanicFailures>) {
+        drop(cleanup);
     }
 
-    /// Promotes an observer or hook panic over the failure the submission already owns.
-    pub(crate) fn promote_panic(&mut self, payload: Box<dyn Any + Send>) {
-        let cleanup = PanicFailures::new(payload);
-        self.failures = Some(match self.failures.take() {
-            Some(earlier) => cleanup.promote_before(earlier),
-            None => cleanup,
-        });
+    /// Discards a later callback failure without changing the submission's claim.
+    pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
+        Self::discard_cleanup(Some(PanicFailures::new(payload)));
     }
 
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
@@ -170,8 +147,8 @@ impl PoolInner {
         match result {
             Ok(result) => match result {
                 Ok(result) => Ok(result),
-                Err(mut failure) => {
-                    failure.append(
+                Err(failure) => {
+                    SubmissionFailure::discard_cleanup(
                         task.and_then(|task| discard_task_after_failure(Some(&self.runtime), task)),
                     );
                     Err(failure)

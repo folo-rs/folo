@@ -47,8 +47,9 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool. The first scheduler
-/// submission to claim it resumes the original panic payload; subsequent submissions
+/// An infrastructure failure stops and permanently poisons the entire pool. If the original
+/// panic has not already propagated to its caller, the first scheduler submission encountering
+/// poisoning resumes it, even during failure cleanup or notification. Subsequent submissions
 /// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
 /// available after the pool owner is dropped. Queued task and initializer cleanup continue to
 /// poison through shutdown, and a retained scheduler can claim that cause. Bound-policy

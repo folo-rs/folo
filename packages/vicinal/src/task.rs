@@ -500,7 +500,10 @@ fn combine_callback_failures(
     observer_failure: Option<PanicFailures>,
 ) -> Option<PanicFailures> {
     match (hook_failure, observer_failure) {
-        (Some(hook), Some(observer)) => Some(hook.promote_before(observer)),
+        (Some(hook), Some(observer)) => {
+            drop(hook);
+            Some(observer)
+        }
         (Some(hook), None) => Some(hook),
         (None, observer) => observer,
     }
@@ -1372,7 +1375,7 @@ mod tests {
         _ = runtime.fail_task_cleanup(cleanup, true);
         assert_eq!(
             extract_panic_message(runtime.take_failure().unwrap().primary()),
-            "deferred terminal observer"
+            "original worker failure"
         );
     }
 

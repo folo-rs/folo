@@ -46,7 +46,7 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
 }
 
 #[test]
-fn observer_cancelling_dequeued_task_supersedes_its_start_failure() {
+fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
     struct FailingCancellation;
 
     impl TaskObserver for FailingCancellation {
@@ -79,12 +79,12 @@ fn observer_cancelling_dequeued_task_supersedes_its_start_failure() {
             });
         policy.group().add_worker().run();
         let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"cancellation observer"));
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"start failure"));
     });
 }
 
 #[test]
-fn worker_leaving_supersedes_the_ready_failure_it_cleans_up() {
+fn worker_leaving_preserves_the_ready_failure_it_cleans_up() {
     with_watchdog(|| {
         let policy = TestPolicy::new(0);
         let poisoned = AtomicBool::new(false);
@@ -109,7 +109,7 @@ fn worker_leaving_supersedes_the_ready_failure_it_cleans_up() {
         scheduler.spawn_and_forget(move || runtime.stop_workers());
         policy.group().add_worker().run();
         let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"leaving failure"));
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"ready failure"));
     });
 }
 
@@ -143,12 +143,7 @@ fn worker_leaving_follows_the_reason_the_worker_was_stopped() {
             policy.group().add_worker().run();
             let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
             observed.try_recv().unwrap();
-            let expected = if clean_stop_first {
-                "original failure"
-            } else {
-                "leaving failure"
-            };
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&expected));
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"original failure"));
         }
     });
 }

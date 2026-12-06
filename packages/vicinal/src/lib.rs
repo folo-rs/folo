@@ -102,7 +102,8 @@
 //! Worker-infrastructure failures stop and permanently poison the entire pool. Vicinal emits an
 //! error event when the first failure occurs. Queued joined tasks return cancellation errors that
 //! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
-//! finish. The first submission to claim the failure resumes the original panic payload; later
+//! finish. If the original panic has not already propagated to its caller, the first submission
+//! encountering poisoning resumes it, even during failure cleanup or notification. Later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
 //! `Scheduler::spawn*` variant shares this claim. Dropping the pool continues normal cleanup
 //! poisoning for queued tasks, initialization state and bound policies. `PoolStopped` panics also

@@ -119,16 +119,14 @@ release the failure lock, then emit the error event at the failure site. That wa
 does not require another API call, and a subscriber cannot deadlock the pool or replace its
 cause. Use the panic message when available; arbitrary Rust panic payloads need not be printable.
 
-Once a pool exists, only a submission can take the original payload, exactly once across all
-schedulers. A submission that detects its own policy failure can claim it immediately. Retain
-the poisoned state after transfer so every other submission rejects work without reporting the
-same payload again. Destruction does not compete for it: schedulers can outlive the pool.
-Secondary failures get separate diagnostics where possible, not ownership of the first cause.
+Once a pool exists, a boundary that can directly propagate its own failure claims it before
+running callbacks that could reenter. Otherwise, a submission can take the original payload
+exactly once across all schedulers, including while failure cleanup or notification is still
+running. Retain the poisoned state after transfer so every other submission rejects work without
+reporting the same payload again. Pool destruction does not claim an already-recorded cause:
+schedulers can outlive the pool. Secondary failures get separate diagnostics where possible,
+not ownership of the first cause.
 
-Keep a dequeued task's cleanup paired with the failure that stopped its execution. A terminal
-hook on a different task that finishes normally is not cleanup of that failure. For
-`WorkerLeaving`, distinguish a worker stopped by the primary failure from one leaving for an
-independent failure or clean shutdown. A later poison must not change why a worker stopped.
 Construction waits for failure reporting to finish even if the publisher is a policy thread
 that never ran a worker. Submissions never wait for reporting: a callback can itself submit.
 
