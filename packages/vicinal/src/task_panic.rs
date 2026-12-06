@@ -1,17 +1,51 @@
 //! Panic payload ownership and bounded disposal during task and pool cleanup.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use tracing::error;
 
-use crate::TASK_LOG_TARGET;
+use crate::hooks::{TaskHookPanic, TaskObserverPanic};
+use crate::{PoolRuntime, TASK_LOG_TARGET};
 
 // Ordinary payload chains require at most a few attempts. This finite budget prevents a
 // deliberately recursive destructor from turning terminal cleanup into an unbounded panic loop.
 const PANIC_DISPOSAL_ATTEMPTS: usize = 8;
+
+thread_local! {
+    static CLEANING_TASK_AFTER_FAILURE: RefCell<Vec<*const PoolRuntime>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn cleaning_task_after_failure(runtime: &PoolRuntime) -> bool {
+    // The shared-reference borrow ends before any callback can re-enter task cleanup.
+    CLEANING_TASK_AFTER_FAILURE
+        .with_borrow(|scopes| scopes.iter().any(|active| std::ptr::eq(*active, runtime)))
+}
+
+struct TaskFailureCleanupRestore;
+
+impl Drop for TaskFailureCleanupRestore {
+    fn drop(&mut self) {
+        CLEANING_TASK_AFTER_FAILURE.with_borrow_mut(|scopes| {
+            scopes
+                .pop()
+                .expect("each cleanup scope guard removes the scope it pushed");
+        });
+    }
+}
+
+pub(crate) fn with_task_failure_cleanup<T>(runtime: &PoolRuntime, action: impl FnOnce() -> T) -> T {
+    // Do not retain the RefCell borrow while invoking cleanup-owned user destructors.
+    CLEANING_TASK_AFTER_FAILURE.with_borrow_mut(|scopes| scopes.push(runtime));
+    let restore = TaskFailureCleanupRestore;
+    let result = action();
+    drop(restore);
+    result
+}
 
 /// Retains the first infrastructure panic through terminal cleanup and reporting.
 ///
@@ -138,7 +172,11 @@ impl Drop for TaskPanic {
 
 /// Extracts a human-readable message from the usual `&str` and `String` panic payloads.
 pub(crate) fn extract_panic_message(payload: &Box<dyn Any + Send>) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
+    if let Some(failure) = payload.downcast_ref::<TaskObserverPanic>() {
+        extract_panic_message(failure.payload())
+    } else if let Some(failure) = payload.downcast_ref::<TaskHookPanic>() {
+        extract_panic_message(failure.payload())
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
@@ -206,8 +244,18 @@ pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
 // None would leave a destructor panic without a cleanup failure that the owning boundary must
 // propagate, stranding failure-handling fixtures that wait for that propagation.
 #[cfg_attr(test, mutants::skip)]
-pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
-    let payload = catch_unwind(AssertUnwindSafe(|| drop(task))).err()?;
+pub(crate) fn discard_task_after_failure<T>(
+    runtime: Option<&PoolRuntime>,
+    task: T,
+) -> Option<PanicFailures> {
+    let payload = if let Some(runtime) = runtime {
+        with_task_failure_cleanup(runtime, || {
+            catch_unwind(AssertUnwindSafe(|| drop(task))).err()
+        })
+    } else {
+        catch_unwind(AssertUnwindSafe(|| drop(task))).err()
+    };
+    let payload = payload?;
     let message = extract_panic_message(&payload);
     let mut failures = PanicFailures::new(payload);
     failures.record_diagnostic(|| {
@@ -252,6 +300,16 @@ mod tests {
         let message = extract_panic_message(&payload);
 
         assert_eq!(message, "unknown panic payload");
+    }
+
+    #[test]
+    fn extract_panic_message_unwraps_callback_markers() {
+        let observer: Box<dyn Any + Send> =
+            Box::new(TaskObserverPanic::new(Box::new("observer marker cause")));
+        let hook: Box<dyn Any + Send> = Box::new(TaskHookPanic::new(Box::new("hook marker cause")));
+
+        assert_eq!(extract_panic_message(&observer), "observer marker cause");
+        assert_eq!(extract_panic_message(&hook), "hook marker cause");
     }
 
     #[test]

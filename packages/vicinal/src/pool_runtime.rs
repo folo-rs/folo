@@ -27,7 +27,7 @@ use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
-    extract_panic_message,
+    extract_panic_message, with_task_failure_cleanup,
 };
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
@@ -385,20 +385,23 @@ impl PoolRuntime {
 
     /// Reports a hook failure from cleanup of the first fault. Once a submission owns the
     /// primary payload it cannot be replaced, but the cleanup failure is still reported.
-    pub(crate) fn fail_cleanup_hook(&self, failures: PanicFailures) {
+    pub(crate) fn fail_cleanup_hook(&self, failures: PanicFailures) -> bool {
         let failures = unwrap_hook_failures(failures);
         let mut failure = self.failure.lock().expect(NEVER_POISONED);
         match replace(&mut *failure, FailureState::Unavailable) {
             FailureState::Publishing(earlier) => {
                 *failure = FailureState::Publishing(failures.promote_before(earlier));
+                true
             }
             FailureState::Retained(earlier) => {
                 *failure = FailureState::Retained(failures.promote_before(earlier));
+                true
             }
             previous => {
                 *failure = previous;
                 drop(failure);
                 self.report_secondary_failure(failures);
+                false
             }
         }
     }
@@ -411,7 +414,7 @@ impl PoolRuntime {
         handling_failure: bool,
     ) -> bool {
         if handling_failure && is_hook_failure(failures.primary()) {
-            self.fail_cleanup_hook(failures);
+            _ = self.fail_cleanup_hook(failures);
             false
         } else {
             self.fail(failures)
@@ -582,33 +585,35 @@ impl PoolRuntime {
         }))
         .err()
         .map(PanicFailures::new);
-        self.drain_groups(|result| {
-            if let Err(payload) = result {
-                let hook_failure = is_hook_panic(&payload);
-                let payload = if hook_failure {
-                    unwrap_hook_payload(payload)
-                } else {
-                    payload
-                };
-                let message = extract_panic_message(&payload);
-                let primary: Box<dyn Any + Send> = if hook_failure {
-                    Box::new(TaskHookPanic::new(payload))
-                } else {
-                    payload
-                };
-                let mut cleanup = PanicFailures::new(primary);
-                cleanup.record_diagnostic(|| {
-                    error!(message, "failure during worker pool cleanup");
-                });
-                failures = Some(match failures.take() {
-                    Some(earlier) if hook_failure => cleanup.promote_before(earlier),
-                    Some(mut earlier) => {
-                        earlier.append(cleanup);
-                        earlier
-                    }
-                    None => cleanup,
-                });
-            }
+        with_task_failure_cleanup(self, || {
+            self.drain_groups(|result| {
+                if let Err(payload) = result {
+                    let hook_failure = is_hook_panic(&payload);
+                    let payload = if hook_failure {
+                        unwrap_hook_payload(payload)
+                    } else {
+                        payload
+                    };
+                    let message = extract_panic_message(&payload);
+                    let primary: Box<dyn Any + Send> = if hook_failure {
+                        Box::new(TaskHookPanic::new(payload))
+                    } else {
+                        payload
+                    };
+                    let mut cleanup = PanicFailures::new(primary);
+                    cleanup.record_diagnostic(|| {
+                        error!(message, "failure during worker pool cleanup");
+                    });
+                    failures = Some(match failures.take() {
+                        Some(earlier) if hook_failure => cleanup.promote_before(earlier),
+                        Some(mut earlier) => {
+                            earlier.append(cleanup);
+                            earlier
+                        }
+                        None => cleanup,
+                    });
+                }
+            });
         });
         // Emit `PoolPoisoned` after terminal state is published and queues are drained,
         // outside all locks. The caller turns a callback panic into the promoted failure.

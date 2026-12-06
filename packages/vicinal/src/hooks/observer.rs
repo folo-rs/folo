@@ -131,6 +131,10 @@ impl TaskObserverPanic {
         Self(payload)
     }
 
+    pub(crate) fn payload(&self) -> &Box<dyn Any + Send> {
+        &self.0
+    }
+
     pub(crate) fn into_payload(self) -> Box<dyn Any + Send> {
         self.0
     }

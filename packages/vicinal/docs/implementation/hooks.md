@@ -120,7 +120,9 @@ their storage before invoking callbacks.
 Each group tracks completion of its `GroupAdded` notification with a condition variable;
 workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::signal_shutdown`
 wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without
-deadlock. Pools without a lifecycle hook bypass both the thread-local deferral scope and the
-worker gate.
+deadlock. Consequently, a selection that adds a group must return before waiting for that group's
+`WorkerReady`; waiting inside `select_group` cannot complete because the deferred callback itself
+does not run until the selection returns. Pools without a lifecycle hook bypass both the
+thread-local deferral scope and the worker gate.
 
 [task storage]: task-storage.md#task-storage

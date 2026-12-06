@@ -8,6 +8,7 @@ use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use testing::{TracingCapture, assert_panics, assert_panics_with};
 use vicinal::Pool;
+use vicinal::hooks::TaskEvents;
 use vicinal::policies::WorkersPerProcessor;
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -53,6 +54,30 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
         entry.contains("task cleanup failed")
             && entry.contains("vicinal::task:")
             && entry.contains("rejected capture canary")
+    }));
+}
+
+/// Marker-wrapped hook failures retain their string cause in cleanup diagnostics.
+pub(crate) fn wrapped_hook_cleanup(capture: &TracingCapture) {
+    let first_entry = capture.snapshot().len();
+    let pool = Pool::builder()
+        .worker_policy(WorkersPerProcessor::new(nz!(1)))
+        .on_task(TaskEvents::ADMITTED, |_| panic!("wrapped hook cause"))
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    assert_panics(|| {
+        _ = scheduler.spawn(|| ());
+    });
+    drop(pool);
+
+    let snapshot = capture.snapshot();
+    let entries = snapshot.get(first_entry..).unwrap();
+    assert!(entries.iter().any(|entry| {
+        entry.contains("infrastructure failed")
+            && entry.contains("wrapped hook cause")
+            && entry.contains("pool_id=")
     }));
 }
 

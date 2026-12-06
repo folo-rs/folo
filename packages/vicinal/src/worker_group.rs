@@ -620,7 +620,7 @@ impl Drop for WorkerExitGuard<'_> {
             })) {
                 let failures = PanicFailures::new(payload);
                 if self.handling_failure {
-                    self.group.runtime.fail_cleanup_hook(failures);
+                    _ = self.group.runtime.fail_cleanup_hook(failures);
                 } else {
                     self.group.runtime.fail(failures);
                 }

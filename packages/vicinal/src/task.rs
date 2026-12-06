@@ -18,7 +18,10 @@ use crate::hooks::{
 };
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
 use crate::worker_policy::WorkerGroupId;
-use crate::{PanicFailures, PoolRuntime, TaskError, discard_panic, extract_panic_message};
+use crate::{
+    PanicFailures, PoolRuntime, TaskError, cleaning_task_after_failure, discard_panic,
+    extract_panic_message,
+};
 
 /// Groups task execution and panic-disposal diagnostics under the task owner.
 pub(crate) const TASK_LOG_TARGET: &str = module_path!();
@@ -286,6 +289,7 @@ impl<B: ObservedBody> PendingTerminal<B> {
             .map(PanicFailures::new)
         });
         let callback_failure = combine_callback_failures(hook_failure, observer_failure);
+        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -302,9 +306,9 @@ impl<B: ObservedBody> PendingTerminal<B> {
 
         finish_cleanup_failures(
             &self.runtime,
-            callback_failure,
             hook_release_failure,
             completion_failure,
+            deferred_callback,
         );
     }
 }
@@ -323,6 +327,7 @@ impl<B: ObservedBody> Drop for PendingTerminal<B> {
             .map(PanicFailures::new)
         });
         let callback_failure = combine_callback_failures(hook_failure, None);
+        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -338,9 +343,9 @@ impl<B: ObservedBody> Drop for PendingTerminal<B> {
             .map(PanicFailures::new);
         finish_cleanup_failures(
             &self.runtime,
-            callback_failure,
             hook_release_failure,
             completion_failure,
+            deferred_callback,
         );
     }
 }
@@ -411,6 +416,7 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
             .map(PanicFailures::new)
         });
         let callback_failure = combine_callback_failures(hook_failure, observer_failure);
+        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -425,9 +431,9 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
 
         finish_cleanup_failures(
             &self.runtime,
-            callback_failure,
             hook_release_failure,
             cancellation_failure,
+            deferred_callback,
         );
     }
 }
@@ -446,6 +452,7 @@ impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
             .map(PanicFailures::new)
         });
         let callback_failure = combine_callback_failures(hook_failure, None);
+        let deferred_callback = publish_callback_failure(&self.runtime, callback_failure);
 
         let hook_release_failure = self
             .task_hook
@@ -459,9 +466,9 @@ impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
             .map(PanicFailures::new);
         finish_cleanup_failures(
             &self.runtime,
-            callback_failure,
             hook_release_failure,
             cancellation_failure,
+            deferred_callback,
         );
     }
 }
@@ -501,11 +508,27 @@ fn catch_release_failure<T>(value: T) -> Option<Box<dyn Any + Send>> {
     panic::catch_unwind(AssertUnwindSafe(|| drop(value))).err()
 }
 
-fn finish_cleanup_failures(
+fn publish_callback_failure(
     runtime: &PoolRuntime,
     callback_failure: Option<PanicFailures>,
+) -> Option<PanicFailures> {
+    if let Some(callback_failure) = callback_failure {
+        if cleaning_task_after_failure(runtime) {
+            Some(callback_failure)
+        } else {
+            runtime.fail(callback_failure);
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn finish_cleanup_failures(
+    runtime: &PoolRuntime,
     primary_cleanup: Option<PanicFailures>,
     secondary_cleanup: Option<PanicFailures>,
+    deferred_callback: Option<PanicFailures>,
 ) {
     let cleanup_failure = match (primary_cleanup, secondary_cleanup) {
         (Some(mut primary), Some(secondary)) => {
@@ -516,15 +539,13 @@ fn finish_cleanup_failures(
         (None, None) => None,
     };
 
-    if let Some(callback_failure) = callback_failure {
-        if cleanup_failure.is_some() || std::thread::panicking() {
-            runtime.fail(callback_failure);
-        } else {
-            callback_failure.resume();
-        }
-    }
     if let Some(cleanup_failure) = cleanup_failure {
+        if let Some(callback) = deferred_callback {
+            _ = runtime.fail_cleanup_hook(callback);
+        }
         cleanup_failure.resume();
+    } else if let Some(callback) = deferred_callback {
+        callback.resume();
     }
 }
 
@@ -738,8 +759,10 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
         };
         if let Some(terminal) = terminal {
             terminal.finish(observer_failure);
-        } else if let Some(failures) = observer_failure {
-            finish_cleanup_failures(this.runtime, Some(failures), None, None);
+        } else if let Some(failures) = observer_failure
+            && let Some(deferred) = publish_callback_failure(this.runtime, Some(failures))
+        {
+            deferred.resume();
         }
         if let Some(body) = this.body.take() {
             if *this.admitted {
@@ -770,6 +793,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                     .map(PanicFailures::new)
                 });
                 let callback_failure = combine_callback_failures(None, observer_failure);
+                let deferred_callback = publish_callback_failure(this.runtime, callback_failure);
                 // Release the unused callback before cancellation, preserving the task's original
                 // ownership order so a capture destructor cannot skip the later body cleanup.
                 let hook_release_failure = this
@@ -782,9 +806,9 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                     .map(PanicFailures::new);
                 finish_cleanup_failures(
                     this.runtime,
-                    callback_failure,
                     hook_release_failure,
                     cancellation_failure,
+                    deferred_callback,
                 );
             }
         }
@@ -924,7 +948,7 @@ mod tests {
     use plurality::MultiPool;
 
     use super::*;
-    use crate::hooks::{PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
+    use crate::hooks::{PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig, WorkerEvent};
     use crate::pool_inner::OnDrop;
     use crate::worker_policy::WorkerGroups;
 
@@ -1144,6 +1168,163 @@ mod tests {
         assert_eq!(
             failure.primary().downcast_ref::<&str>(),
             Some(&"terminal callback")
+        );
+    }
+
+    #[test]
+    fn reentrant_cleanup_failure_is_scoped_to_its_pool() {
+        struct CrossPoolDrop(Arc<PoolRuntime>, Arc<AtomicBool>);
+
+        impl Drop for CrossPoolDrop {
+            fn drop(&mut self) {
+                let deferred = publish_callback_failure(
+                    &self.0,
+                    Some(PanicFailures::new(Box::new("other pool callback"))),
+                );
+                self.1.store(deferred.is_none(), Ordering::Release);
+            }
+        }
+
+        let first = PoolRuntime::new(
+            0,
+            "first-cleanup".to_owned(),
+            None,
+            PoolHooksConfig::default(),
+        );
+        let second = PoolRuntime::new(
+            1,
+            "second-cleanup".to_owned(),
+            None,
+            PoolHooksConfig::default(),
+        );
+        let published = Arc::new(AtomicBool::new(false));
+
+        assert!(
+            crate::discard_task_after_failure(
+                Some(&first),
+                CrossPoolDrop(Arc::clone(&second), Arc::clone(&published)),
+            )
+            .is_none()
+        );
+        assert!(published.load(Ordering::Acquire));
+        assert!(!first.is_poisoned());
+        assert!(second.is_poisoned());
+        assert_eq!(
+            second
+                .take_failure()
+                .unwrap()
+                .primary()
+                .downcast_ref::<&str>(),
+            Some(&"other pool callback")
+        );
+    }
+
+    #[test]
+    fn nested_reentry_preserves_outer_pool_cleanup_membership() {
+        let first = PoolRuntime::new(
+            0,
+            "outer-cleanup".to_owned(),
+            None,
+            PoolHooksConfig::default(),
+        );
+        let second = PoolRuntime::new(
+            1,
+            "inner-cleanup".to_owned(),
+            None,
+            PoolHooksConfig::default(),
+        );
+
+        crate::with_task_failure_cleanup(&first, || {
+            crate::with_task_failure_cleanup(&second, || {
+                let outer = publish_callback_failure(
+                    &first,
+                    Some(PanicFailures::new(Box::new("outer callback during inner"))),
+                );
+                let deferred = outer.expect("pool A remains an active cleanup scope");
+                assert_eq!(
+                    deferred.primary().downcast_ref::<&str>(),
+                    Some(&"outer callback during inner")
+                );
+                assert!(!first.is_poisoned());
+
+                assert!(
+                    publish_callback_failure(
+                        &second,
+                        Some(PanicFailures::new(Box::new("inner pool callback"))),
+                    )
+                    .is_some()
+                );
+            });
+        });
+        assert!(!cleaning_task_after_failure(&first));
+        assert!(!cleaning_task_after_failure(&second));
+    }
+
+    #[test]
+    fn observer_failure_from_deferred_drop_branch_remains_routable() {
+        struct EmptyBody;
+
+        impl ObservedBody for EmptyBody {
+            const KIND: TaskKind = TaskKind::FireAndForget;
+            type Completion = ();
+
+            fn run(self) -> (TaskOutcome, Self::Completion) {
+                unreachable!("the fixture reconstructs the post-body drop state");
+            }
+
+            fn finish(_completion: Self::Completion) {}
+
+            fn cancel(self) {
+                unreachable!("the fixture reconstructs the executed drop state");
+            }
+        }
+
+        struct PanickingFinishedObserver;
+
+        impl TaskExecutionObserver for PanickingFinishedObserver {
+            fn run_started(
+                &mut self,
+                _pool_name: &str,
+                _worker: WorkerEvent<'_>,
+                _body: &mut dyn FnMut(),
+            ) {
+                unreachable!("the fixture only needs terminal observation");
+            }
+
+            fn finished(self, _pool_name: &str, outcome: TaskObserverEnd) {
+                assert_eq!(outcome, TaskObserverEnd::Returned);
+                panic!("deferred terminal observer");
+            }
+        }
+
+        let runtime = PoolRuntime::new(
+            2,
+            "deferred-terminal".to_owned(),
+            None,
+            PoolHooksConfig::default(),
+        );
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let task = ObservedTask::<EmptyBody, PanickingFinishedObserver> {
+            body: None,
+            spawn_time: CLOCK.with_borrow_mut(Clock::now),
+            runtime: Arc::clone(&runtime),
+            group_id: groups.add("deferred-terminal").id(),
+            priority: TaskPriority::Regular,
+            observer: Some(PanickingFinishedObserver),
+            execution_outcome: Some(TaskOutcome::Returned),
+            terminal: None,
+            task_hook: None,
+            admitted: true,
+        };
+        assert!(runtime.fail(PanicFailures::new(Box::new("original worker failure"))));
+
+        let cleanup = crate::discard_task_after_failure(Some(&runtime), task)
+            .expect("the deferred callback panic reaches the cleanup owner");
+        assert!(cleanup.primary().is::<crate::hooks::TaskObserverPanic>());
+        _ = runtime.fail_task_cleanup(cleanup, true);
+        assert_eq!(
+            extract_panic_message(runtime.take_failure().unwrap().primary()),
+            "deferred terminal observer"
         );
     }
 

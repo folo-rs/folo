@@ -39,6 +39,7 @@ pub(crate) fn worker_loop_with(
         }
 
         let outcome = core.run_one_iteration_with(
+            Some(runtime),
             || {
                 if runtime.is_shutdown() {
                     return false;
@@ -199,6 +200,7 @@ mod tests {
 
         let outcome = core
             .run_one_iteration_with(
+                Some(&runtime),
                 || {
                     assert!(
                         refresh_update(&runtime, &state, &mut revision, &mut update).is_continue()
@@ -254,6 +256,7 @@ mod tests {
 
         let outcome = core
             .run_one_iteration_with(
+                Some(&runtime),
                 || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
                 |_| panic!("clean shutdown must not poison this test runtime"),
             )

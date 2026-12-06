@@ -846,7 +846,7 @@ impl<'a> PreparedTaskHooks<'a> {
 
     /// Delivers `TaskEvent::Admitted` according to the submission's admission disposition.
     fn finish<T>(
-        self,
+        mut self,
         result: &mut Result<T, SubmissionFailure>,
         outcome: impl FnOnce(&T) -> AdmissionOutcome,
     ) {
@@ -855,20 +855,95 @@ impl<'a> PreparedTaskHooks<'a> {
             Err(failure) => failure.was_admitted(),
         };
 
-        if was_admitted
-            && let Some(hook) = self.admitted_hook
-            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                hook.notify_admitted(self.group, self.priority, self.kind);
-            }))
-        {
-            match result {
-                Err(failure) => failure.promote_panic(payload),
-                Ok(_) => {
-                    let failures = self.runtime.fail_for_submission(payload);
-                    *result = Err(SubmissionFailure::from_failures(failures));
+        if was_admitted && let Some(hook) = self.admitted_hook.take() {
+            let delivery = hook.notify_admitted(self.group, self.priority, self.kind);
+            if let Some(payload) = delivery.callback {
+                match result {
+                    Err(failure) => failure.promote_panic(payload),
+                    Ok(_) => {
+                        let failures = self.runtime.fail_for_submission(payload);
+                        replace_submission(
+                            self.runtime,
+                            result,
+                            SubmissionFailure::from_failures(failures),
+                        );
+                    }
                 }
             }
+            if let Some(payload) = delivery.release {
+                let cleanup = submission_cleanup_failure(payload);
+                if let Err(failure) = result {
+                    failure.append(Some(cleanup));
+                } else {
+                    let failures = self.runtime.fail_for_submission(cleanup.into_primary());
+                    replace_submission(
+                        self.runtime,
+                        result,
+                        SubmissionFailure::from_failures(failures),
+                    );
+                }
+            }
+            return;
         }
+
+        if let Some(hook) = self.admitted_hook.take()
+            && let Some(payload) = hook.release()
+        {
+            let cleanup = submission_cleanup_failure(payload);
+            if let Err(failure) = result {
+                failure.append(Some(cleanup));
+            } else {
+                let failures = self.runtime.fail_for_submission(cleanup.into_primary());
+                replace_submission(
+                    self.runtime,
+                    result,
+                    SubmissionFailure::from_failures(failures),
+                );
+            }
+        }
+
+        if let Some(hook) = self.task_hook.take()
+            && let Some(payload) = catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
+        {
+            let cleanup = submission_cleanup_failure(payload);
+            if let Err(failure) = result {
+                failure.append(Some(cleanup));
+            } else {
+                let failures = self.runtime.fail_for_submission(cleanup.into_primary());
+                replace_submission(
+                    self.runtime,
+                    result,
+                    SubmissionFailure::from_failures(failures),
+                );
+            }
+        }
+    }
+}
+
+fn submission_cleanup_failure(payload: Box<dyn std::any::Any + Send>) -> PanicFailures {
+    let message = crate::extract_panic_message(&payload);
+    let mut failures = PanicFailures::new(payload);
+    failures.record_diagnostic(|| {
+        tracing::error!(
+            target: POOL_LOG_TARGET,
+            message,
+            "submission hook cleanup failed"
+        );
+    });
+    failures
+}
+
+fn replace_submission<T>(
+    runtime: &PoolRuntime,
+    result: &mut Result<T, SubmissionFailure>,
+    failure: SubmissionFailure,
+) {
+    let displaced = std::mem::replace(result, Err(failure));
+    if let Ok(displaced) = displaced
+        && let Some(cleanup) = crate::discard_task_after_failure(Some(runtime), displaced)
+        && let Err(failure) = result
+    {
+        failure.append(Some(cleanup));
     }
 }
 
@@ -896,9 +971,15 @@ mod tests {
     use tracing::subscriber::with_default;
     use tracing::{Event, Metadata, Subscriber};
 
-    use crate::hooks::{TaskObserver, TaskObserverEnd, WorkerEvent};
+    use super::PreparedTaskHooks;
+    use crate::hooks::{
+        PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig, TaskKind, TaskObserver,
+        TaskObserverEnd, TaskPriority, WorkerEvent,
+    };
     use crate::metrics::CLOCK;
-    use crate::pool_inner::{OnDrop, POOL_LOG_TARGET, PanickingPayload, TestPolicy};
+    use crate::pool_inner::{
+        OnDrop, POOL_LOG_TARGET, PanickingPayload, SubmissionFailure, TestPolicy,
+    };
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
@@ -1084,6 +1165,54 @@ mod tests {
         let payload = panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_err();
         assert!(!payload.is::<PanickingPayload>());
         assert!(extract_panic_message(&payload).contains(expected));
+    }
+
+    #[test]
+    fn unused_admitted_hook_cleanup_preserves_claimed_submission_failure() {
+        struct PanickingCapture(Arc<AtomicBool>);
+
+        impl Drop for PanickingCapture {
+            fn drop(&mut self) {
+                assert!(
+                    self.0.swap(true, Ordering::Relaxed),
+                    "unused admitted hook destructor"
+                );
+            }
+        }
+
+        let capture = PanickingCapture(Arc::new(AtomicBool::new(false)));
+        let callback: Arc<dyn Fn(TaskEvent<'_>) + Send + Sync> = Arc::new(move |_| {
+            _ = &capture;
+        });
+        let runtime = PoolRuntime::new(
+            0,
+            "unused-hook".to_owned(),
+            None,
+            PoolHooksConfig {
+                task: TaskHookConfig::new(TaskEvents::ADMITTED, panic::AssertUnwindSafe(callback)),
+                ..PoolHooksConfig::default()
+            },
+        );
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let group = groups.add("unused-hook").id();
+        let hooks =
+            PreparedTaskHooks::prepare(&runtime, group, TaskPriority::Regular, TaskKind::Joined);
+        runtime.release_hooks();
+        let mut result: Result<(), SubmissionFailure> = Err(SubmissionFailure::from_failures(
+            Some(PanicFailures::new(Box::new("claimed submission failure"))),
+        ));
+
+        hooks.finish(&mut result, |()| {
+            unreachable!("a rejected result cannot supply an admission outcome")
+        });
+
+        let failure = result.unwrap_err();
+        let payload =
+            panic::catch_unwind(panic::AssertUnwindSafe(|| failure.resume())).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"claimed submission failure")
+        );
     }
 
     /// Rejected capture cleanup must remain contained even through a retained poisoned scheduler.

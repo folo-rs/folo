@@ -9,9 +9,11 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::task::{Context, Wake, Waker};
 use std::thread::{self, ThreadId};
 
 use futures::executor::block_on;
@@ -971,6 +973,123 @@ fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished hook panic"));
     });
+}
+
+#[test]
+fn terminal_callback_failure_precedes_synchronous_result_waker_reentry() {
+    struct ReentrantWake {
+        scheduler: Scheduler,
+        submitted: AtomicBool,
+        rejected: AtomicBool,
+        outer: Mutex<Option<Waker>>,
+        payload: Mutex<Option<&'static str>>,
+    }
+
+    impl Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            self.submitted.store(true, Ordering::Release);
+            let rejected = catch_unwind(AssertUnwindSafe(|| {
+                self.scheduler.spawn_and_forget(|| {});
+            }))
+            .unwrap_err();
+            self.rejected.store(true, Ordering::Release);
+            *self.payload.lock().unwrap() = rejected.downcast_ref::<&'static str>().copied();
+            if let Some(outer) = self.outer.lock().unwrap().take() {
+                outer.wake();
+            }
+        }
+    }
+
+    for observer_panics in [true, false] {
+        struct FinishedObserver {
+            panic: bool,
+        }
+
+        impl TaskObserver for FinishedObserver {
+            type Guard<'a> = ();
+
+            fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
+
+            fn finished(self, outcome: TaskObserverEnd) {
+                assert_eq!(outcome, TaskObserverEnd::Returned);
+                assert!(!self.panic, "terminal observer panic");
+            }
+        }
+
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .on_task(TaskEvents::FINISHED, move |_| {
+                assert!(observer_panics, "terminal hook panic");
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let mut handle = scheduler
+            .task()
+            .observe(FinishedObserver {
+                panic: observer_panics,
+            })
+            .spawn(|| 13);
+        let wake = Arc::new(ReentrantWake {
+            scheduler: scheduler.clone(),
+            submitted: AtomicBool::new(false),
+            rejected: AtomicBool::new(false),
+            outer: Mutex::new(None),
+            payload: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let result = block_on(std::future::poll_fn(|cx| {
+            wake.outer.lock().unwrap().replace(cx.waker().clone());
+            Pin::new(&mut handle).poll(&mut Context::from_waker(&waker))
+        }));
+        assert_eq!(result.unwrap(), 13);
+        assert!(wake.submitted.load(Ordering::Acquire));
+        assert!(wake.rejected.load(Ordering::Acquire));
+        let expected = if observer_panics {
+            "terminal observer panic"
+        } else {
+            "terminal hook panic"
+        };
+        assert_eq!(*wake.payload.lock().unwrap(), Some(expected));
+        drop(pool);
+
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
+    }
+}
+
+#[test]
+fn admitted_callback_failure_survives_displaced_joined_result_cleanup() {
+    struct PanickingCapture;
+
+    impl Drop for PanickingCapture {
+        fn drop(&mut self) {
+            panic!("displaced result cleanup");
+        }
+    }
+
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_task(TaskEvents::ADMITTED, |_| {
+            panic!("admitted callback failure")
+        })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        scheduler.spawn(move || drop(PanickingCapture));
+    }))
+    .unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"admitted callback failure")
+    );
+    drop(pool);
 }
 
 #[test]

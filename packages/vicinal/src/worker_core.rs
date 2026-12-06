@@ -5,7 +5,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{self, AtomicBool, Ordering};
 
-use crate::{ErasedTaskHandle, NEVER_POISONED, PanicFailures, discard_task_after_failure};
+use crate::{
+    ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, discard_task_after_failure,
+};
 
 /// The body of a worker thread's main loop, isolated from thread management.
 ///
@@ -33,7 +35,7 @@ impl<'a> WorkerCore<'a> {
 
     #[cfg(test)]
     pub(crate) fn run_one_iteration(&self) -> IterationResult {
-        self.run_one_iteration_with(|| true, |_| {})
+        self.run_one_iteration_with(None, || true, |_| {})
             .unwrap_or(IterationResult::Shutdown)
     }
 
@@ -43,6 +45,7 @@ impl<'a> WorkerCore<'a> {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn run_one_iteration_with<P>(
         &self,
+        cleanup_runtime: Option<&PoolRuntime>,
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> P,
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
@@ -57,7 +60,7 @@ impl<'a> WorkerCore<'a> {
 
         let task = self.urgent_queue.lock().expect(NEVER_POISONED).pop_front();
         if let Some(task) = task {
-            if !execute_task(task, before_task, stop_pool)? {
+            if !execute_task(task, cleanup_runtime, before_task, stop_pool)? {
                 return Ok(IterationResult::Shutdown);
             }
 
@@ -66,7 +69,7 @@ impl<'a> WorkerCore<'a> {
 
         let task = self.regular_queue.lock().expect(NEVER_POISONED).pop_front();
         if let Some(task) = task {
-            if !execute_task(task, before_task, stop_pool)? {
+            if !execute_task(task, cleanup_runtime, before_task, stop_pool)? {
                 return Ok(IterationResult::Shutdown);
             }
 
@@ -103,6 +106,7 @@ pub(crate) enum WorkerTaskFailure<P> {
 #[cfg_attr(test, mutants::skip)]
 fn execute_task<P>(
     mut task: ErasedTaskHandle,
+    cleanup_runtime: Option<&PoolRuntime>,
     before_task: impl FnOnce() -> bool,
     stop_pool: impl FnOnce(PanicFailures) -> P,
 ) -> Result<bool, WorkerTaskFailure<P>> {
@@ -125,7 +129,7 @@ fn execute_task<P>(
             let publication = stop_pool(PanicFailures::new(payload));
             Err(WorkerTaskFailure::Execution(
                 publication,
-                discard_task_after_failure(task),
+                discard_task_after_failure(cleanup_runtime, task),
             ))
         }
     }
@@ -212,6 +216,7 @@ mod tests {
 
             assert_eq!(
                 core.run_one_iteration_with(
+                    None,
                     || {
                         drop(urgent.try_lock().unwrap());
                         drop(regular.try_lock().unwrap());
@@ -247,6 +252,7 @@ mod tests {
 
             let failure = core
                 .run_one_iteration_with(
+                    None,
                     || {
                         drop(urgent.try_lock().unwrap());
                         drop(regular.try_lock().unwrap());
@@ -277,7 +283,7 @@ mod tests {
         let task = alloc_task(&pool, wrapped);
 
         let failure = CLOCK
-            .with_borrow_mut(|_| execute_task(task, || true, PanicFailures::into_primary))
+            .with_borrow_mut(|_| execute_task(task, None, || true, PanicFailures::into_primary))
             .unwrap_err();
         let WorkerTaskFailure::Execution(payload, Some(cleanup)) = failure else {
             panic!("the failed metric leaves its task capture for cleanup");

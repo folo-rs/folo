@@ -29,9 +29,10 @@ a setter replace the previously configured callback (last setter wins).
 
 * `GroupAdded(GroupEvent)` — emitted after a worker group is registered, before workers for
   that group report `WorkerReady`. When a policy adds a group during selection, the callback
-  runs after selection returns. Other additions can invoke the callback before `add` returns,
-  so policies must not hold locks that prevent reentrant submission. The callback must not
-  wait for work submitted to the new group.
+  runs after selection returns, so selection must return before waiting for the group's
+  `WorkerReady`. Other additions can invoke the callback before `add` returns, so policies must
+  not hold locks that prevent reentrant submission. The callback must not wait for work
+  submitted to the new group.
 * `WorkerReady(WorkerEvent)` — emitted on the worker thread after `Worker::on_update` and
   `PoolBuilder::thread_init` succeed and before the worker executes tasks. For workers
   reserved during `WorkerPolicy::bind`, `WorkerReady` completes before `PoolBuilder::build()`

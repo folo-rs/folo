@@ -71,7 +71,7 @@ impl SubmissionFailure {
     // Immediate disposal still contains cleanup panics and preserves the claimed primary.
     // The public contract does not promise the relative release order of secondary payloads.
     #[cfg_attr(test, mutants::skip)]
-    fn append(&mut self, cleanup: Option<PanicFailures>) {
+    pub(crate) fn append(&mut self, cleanup: Option<PanicFailures>) {
         if let Some(cleanup) = cleanup {
             if is_hook_failure(cleanup.primary()) {
                 let payload = unwrap_hook_payload(cleanup.into_primary());
@@ -101,7 +101,7 @@ impl SubmissionFailure {
     }
 
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
-    fn resume(self) -> ! {
+    pub(crate) fn resume(self) -> ! {
         if let Some(failures) = self.failures {
             if is_hook_failure(failures.primary()) {
                 let payload = unwrap_hook_payload(failures.into_primary());
@@ -171,13 +171,16 @@ impl PoolInner {
             Ok(result) => match result {
                 Ok(result) => Ok(result),
                 Err(mut failure) => {
-                    failure.append(task.and_then(discard_task_after_failure));
+                    failure.append(
+                        task.and_then(|task| discard_task_after_failure(Some(&self.runtime), task)),
+                    );
                     Err(failure)
                 }
             },
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.and_then(discard_task_after_failure);
+                let cleanup =
+                    task.and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
                 Err(SubmissionFailure::new(failures, cleanup))
             }
         }
@@ -186,7 +189,7 @@ impl PoolInner {
     /// Rejects admission after the original failure has already been published.
     fn reject_poisoned<T>(&self, task: T) -> SubmissionFailure {
         let failures = self.runtime.take_failure();
-        let cleanup = discard_task_after_failure(task);
+        let cleanup = discard_task_after_failure(Some(&self.runtime), task);
         SubmissionFailure::new(failures, cleanup)
     }
 
@@ -259,7 +262,9 @@ impl PoolInner {
             Ok(outcome) => outcome,
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.take().and_then(discard_task_after_failure);
+                let cleanup = task
+                    .take()
+                    .and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
                 return Err(SubmissionFailure::new(failures, cleanup));
             }
         };
@@ -288,7 +293,9 @@ impl PoolInner {
             // Publish poison before disposing of a rejected task. A policy description can panic
             // while tracing, and the task's destructor may independently panic during rejection.
             let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = task.take().and_then(discard_task_after_failure);
+            let cleanup = task
+                .take()
+                .and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
             let was_admitted = outcome == AdmissionOutcome::Admitted;
             return Err(SubmissionFailure::new(failures, cleanup).admitted(was_admitted));
         }
@@ -332,6 +339,7 @@ impl PoolInner {
         if let Err(payload) = result {
             let failures = self.runtime.fail_for_submission(payload);
             let cleanup = discard_task_after_failure(
+                Some(&self.runtime),
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );

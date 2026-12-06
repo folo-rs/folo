@@ -2,7 +2,7 @@
 
 use std::any::type_name;
 use std::fmt::{self, Debug, Formatter};
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -335,14 +335,32 @@ impl RetainedTaskHook<'_> {
         group_id: WorkerGroupId,
         priority: TaskPriority,
         kind: TaskKind,
-    ) {
-        if let Some(hook) = self.hook.take() {
+    ) -> TaskHookDeliveryFailure {
+        let Some(hook) = self.hook.take() else {
+            return TaskHookDeliveryFailure::default();
+        };
+        let callback = catch_unwind(AssertUnwindSafe(|| {
             invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
                 task: TaskInfo::new(self.pool_name, group_id, priority, kind),
             });
-            drop(hook);
-        }
+        }))
+        .err();
+        let release = catch_unwind(AssertUnwindSafe(|| drop(hook))).err();
+        TaskHookDeliveryFailure { callback, release }
     }
+
+    /// Releases a retained hook when admission did not occur.
+    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
+        let hook = self.hook.take()?;
+        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
+    }
+}
+
+/// Keeps called-hook and incidental release failures distinct for submission ownership.
+#[derive(Default)]
+pub(crate) struct TaskHookDeliveryFailure {
+    pub(crate) callback: Option<Box<dyn std::any::Any + Send>>,
+    pub(crate) release: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl Drop for RetainedTaskHook<'_> {
@@ -398,7 +416,7 @@ fn invoke_task_hook<'a>(
     _pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
-    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         (hook.0)(build_event());
     })) {
         std::panic::resume_unwind(Box::new(TaskHookPanic::new(payload)));
@@ -411,6 +429,10 @@ pub(crate) struct TaskHookPanic(Box<dyn std::any::Any + Send>);
 impl TaskHookPanic {
     pub(crate) fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
         Self(payload)
+    }
+
+    pub(crate) fn payload(&self) -> &Box<dyn std::any::Any + Send> {
+        &self.0
     }
 
     pub(crate) fn into_payload(self) -> Box<dyn std::any::Any + Send> {
