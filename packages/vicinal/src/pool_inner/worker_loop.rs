@@ -24,33 +24,20 @@ pub(crate) fn worker_loop_with(
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> bool {
+    let pool_id = runtime.pool_id();
     let core = WorkerCore::new(
         &state.urgent_queue,
         &state.regular_queue,
         &state.shutdown_flag,
     );
     loop {
-        if runtime.is_shutdown() {
-            break;
-        }
-
-        if refresh_update(runtime, state, &mut revision, update).is_break() {
+        if refresh_update(state, &mut revision, update).is_break() {
             break;
         }
 
         let outcome = core.run_one_iteration_with(
             Some(runtime),
-            || {
-                if runtime.is_shutdown() {
-                    return false;
-                }
-
-                if refresh_update(runtime, state, &mut revision, update).is_break() {
-                    return false;
-                }
-
-                !runtime.is_shutdown()
-            },
+            || refresh_update(state, &mut revision, update).is_continue(),
             |failures| {
                 let published = runtime.fail(failures);
                 (published, published)
@@ -77,7 +64,7 @@ pub(crate) fn worker_loop_with(
             IterationResult::ExecutedUrgent | IterationResult::ExecutedRegular => {
                 trace!(
                     target: POOL_LOG_TARGET,
-                    pool_id = runtime.pool_id(),
+                    pool_id,
                     description = %state.description,
                     worker_index,
                     "executed task"
@@ -114,15 +101,16 @@ pub(crate) fn worker_loop_with(
 ///
 /// The worker captures the request before invoking policy code. A request published during the
 /// callback therefore remains newer than the captured cursor and runs at the next boundary.
+/// Checks only the group-local shutdown flag so the worker hot loop never touches mutable
+/// pool-wide state.
 #[cfg_attr(test, mutants::skip)]
-pub(crate) fn refresh_update(
-    runtime: &PoolRuntime,
+fn refresh_update(
     state: &WorkerGroupState,
     revision: &mut usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> ControlFlow<()> {
     loop {
-        if runtime.is_shutdown() {
+        if state.shutdown_flag.load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
 
@@ -208,9 +196,7 @@ mod tests {
             .run_one_iteration_with(
                 Some(&runtime),
                 || {
-                    assert!(
-                        refresh_update(&runtime, &state, &mut revision, &mut update).is_continue()
-                    );
+                    assert!(refresh_update(&state, &mut revision, &mut update).is_continue());
                     true
                 },
                 |_| -> (bool, bool) { panic!("the test task has no infrastructure failure") },
@@ -230,6 +216,7 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
+        runtime.register_group(&state);
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -263,7 +250,7 @@ mod tests {
         let outcome = core
             .run_one_iteration_with(
                 Some(&runtime),
-                || refresh_update(&runtime, &state, &mut revision, &mut update).is_continue(),
+                || refresh_update(&state, &mut revision, &mut update).is_continue(),
                 |_| -> (bool, bool) { panic!("clean shutdown must not poison this test runtime") },
             )
             .unwrap();

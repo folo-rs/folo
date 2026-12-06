@@ -20,8 +20,7 @@ use tracing::error;
 
 use crate::hooks::{
     PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskExecutionObserver,
-    TaskHookPanic, TaskHookSnapshot, TaskObserverEnd, TaskObserverPanic, WorkerEvent,
-    wrap_observer_panic,
+    TaskHookPanic, TaskHookSnapshot, TaskObserverEnd, TaskObserverPanic, wrap_observer_panic,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -61,6 +60,8 @@ pub(crate) struct PoolRuntime {
     // Lets a publishing policy thread finish once construction reaches the publication barrier.
     pub(crate) before_build_failure_wait: OnceLock<Sender<()>>,
     #[cfg(test)]
+    before_group_registration: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     // Pauses after reporting cleanup and before ending publication.
     pub(crate) before_failure_publication_finish:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
@@ -99,6 +100,8 @@ impl PoolRuntime {
             #[cfg(test)]
             before_build_failure_wait: OnceLock::new(),
             #[cfg(test)]
+            before_group_registration: OnceLock::new(),
+            #[cfg(test)]
             before_failure_publication_finish: OnceLock::new(),
             failure: Mutex::new(FailureState::Vacant),
             failure_cleanup_scopes: Mutex::new(HashMap::new()),
@@ -115,6 +118,11 @@ impl PoolRuntime {
     }
 
     pub(crate) fn pool_name(&self) -> &str {
+        &self.pool_name
+    }
+
+    /// Returns the pool-name handle for one-time group observation setup.
+    pub(crate) fn pool_name_arc(&self) -> &Arc<str> {
         &self.pool_name
     }
 
@@ -147,8 +155,17 @@ impl PoolRuntime {
         self.hooks.notify_pool_stopped(&self.pool_name);
     }
 
+    /// Detaches pool and group hook ownership after terminal task cleanup.
     pub(crate) fn release_hooks(&self) {
+        let task_hooks = {
+            let groups = self.groups.lock().expect(NEVER_POISONED);
+            groups
+                .iter()
+                .filter_map(|group| group.state.release_task_dispatch())
+                .collect::<Vec<_>>()
+        };
         self.hooks.release(&self.pool_name);
+        drop(task_hooks);
     }
 
     pub(crate) fn retain_admitted_task_hook(&self) -> Option<RetainedTaskHook<'_>> {
@@ -163,18 +180,17 @@ impl PoolRuntime {
         self.hooks.retain_task_hook_snapshot(&self.pool_name)
     }
 
-    /// Runs `TaskObserver::started` and holds its guard across `body` on the worker stack.
-    pub(crate) fn run_observation_started<O: TaskExecutionObserver>(
-        &self,
-        observer: &mut O,
-        group_id: WorkerGroupId,
-        body: &mut dyn FnMut(),
-    ) {
-        observer.run_started(
-            &self.pool_name,
-            WorkerEvent::new(&self.pool_name, group_id),
-            body,
-        );
+    /// Returns whether submissions need execution-side task observation wrappers.
+    pub(crate) fn has_worker_task_hook(&self) -> bool {
+        !self
+            .hooks
+            .task_event_mask()
+            .intersection(
+                crate::hooks::TaskEvents::STARTED
+                    | crate::hooks::TaskEvents::FINISHED
+                    | crate::hooks::TaskEvents::CANCELLED,
+            )
+            .is_empty()
     }
 
     /// Runs the consuming terminal callback and identifies its panic as an observer failure.
@@ -204,19 +220,49 @@ impl PoolRuntime {
 
     // Omitting terminal registration strands participating workers outside shutdown scans.
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn register_group(&self, group: &Arc<WorkerGroupState>) {
+    pub(crate) fn register_group(self: &Arc<Self>, group: &Arc<WorkerGroupState>) {
+        #[cfg(test)]
+        if let Some(before_registration) = self.before_group_registration.get() {
+            before_registration();
+        }
         let mut groups = self.groups.lock().expect(NEVER_POISONED);
         if self.is_poisoned() {
             drop(groups);
             panic!("cannot add a worker group to a poisoned pool");
         }
 
+        let task_hook = if self.is_shutdown() {
+            None
+        } else {
+            self.retain_task_hook_snapshot()
+        };
+        group.initialize_task_dispatch(self, task_hook);
         groups.push(RegisteredGroup {
             state: Arc::clone(group),
         });
-        if self.is_shutdown() {
+        let late_task_hook = if self.is_shutdown() {
+            // A group can finish snapshot construction just after shutdown release inspected the
+            // registry. Detach that late copy before exposing the terminal group.
             group.signal_shutdown();
-        }
+            group.release_task_dispatch()
+        } else {
+            None
+        };
+        drop(groups);
+        drop(late_task_hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_group_registration(
+        &self,
+        observe: impl Fn() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) {
+        assert!(
+            self.before_group_registration
+                .set(Box::new(observe))
+                .is_ok(),
+            "registration observation is installed once"
+        );
     }
 
     pub(crate) fn begin_worker(&self) -> ControlFlow<()> {

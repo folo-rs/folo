@@ -10,8 +10,7 @@ use events_once::{PooledReceiver, PooledSender};
 use tracing::trace;
 
 use crate::hooks::{
-    InlineTaskObserver, RetainedTaskHook, TaskHookSnapshot, TaskKind, TaskObserver,
-    TaskObserverEnd, TaskPriority,
+    InlineTaskObserver, RetainedTaskHook, TaskKind, TaskObserver, TaskObserverEnd, TaskPriority,
 };
 use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
@@ -253,9 +252,8 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation =
+        let observation =
             PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
-        let task_hook = observation.take_task_hook();
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -264,11 +262,10 @@ impl Scheduler {
             task,
             sender,
             spawn_time,
-            Arc::clone(&self.inner.runtime),
+            state.retain_task_dispatch(&self.inner.runtime),
             group,
             priority,
             observer,
-            task_hook,
         );
         let mut submission = self.submit_joined_task(state, task, receiver, urgent);
         observation.finish(&mut submission, |(_, outcome)| *outcome);
@@ -303,13 +300,12 @@ impl Scheduler {
         let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
+        let observation = PreparedTaskHooks::prepare(
             &self.inner.runtime,
             group,
             priority,
             TaskKind::FireAndForget,
         );
-        let task_hook = observation.take_task_hook();
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -317,11 +313,10 @@ impl Scheduler {
         let task = wrap_task_and_forget_with_observer(
             task,
             spawn_time,
-            Arc::clone(&self.inner.runtime),
+            state.retain_task_dispatch(&self.inner.runtime),
             group,
             priority,
             observer,
-            task_hook,
         );
         let mut submission = self.submit_fire_and_forget_task(state, task, urgent);
         observation.finish(&mut submission, |outcome| *outcome);
@@ -361,20 +356,18 @@ impl Scheduler {
         let (sender, receiver) = state.result_channel_pool.rent();
 
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation =
+        let observation =
             PreparedTaskHooks::prepare(&self.inner.runtime, group, priority, TaskKind::Joined);
 
         let mut submission = if observation.needs_wrapper() {
-            let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_with_hooks(
                 task.take()
                     .expect("submission keeps the task in this Option until first wrapping"),
                 sender,
                 spawn_time,
-                Arc::clone(&self.inner.runtime),
+                state.retain_task_dispatch(&self.inner.runtime),
                 group,
                 priority,
-                task_hook,
             );
             self.submit_joined_task(state, wrapped, receiver, urgent)
         } else {
@@ -423,7 +416,7 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
 
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
+        let observation = PreparedTaskHooks::prepare(
             &self.inner.runtime,
             group,
             priority,
@@ -431,16 +424,14 @@ impl Scheduler {
         );
 
         let mut submission = if observation.needs_wrapper() {
-            let task_hook = observation.take_task_hook();
             let wrapped = wrap_task_and_forget_with_hooks(
                 task.take().expect(
                     "fire-and-forget wrapping is the first operation that consumes this task",
                 ),
                 spawn_time,
-                Arc::clone(&self.inner.runtime),
+                state.retain_task_dispatch(&self.inner.runtime),
                 group,
                 priority,
-                task_hook,
             );
             self.submit_fire_and_forget_task(state, wrapped, urgent)
         } else {
@@ -814,8 +805,8 @@ struct PreparedTaskHooks<'a> {
     // Retained `Admitted` callback so concurrent shutdown cannot detach it between enqueue and
     // emission on the submitting thread.
     admitted_hook: Option<RetainedTaskHook<'a>>,
-    // Callback and event mask passed into `ObservedTask` for worker-side and cancellation events.
-    task_hook: Option<TaskHookSnapshot>,
+    // Worker-side hooks are fixed at pool construction. The selected group owns one snapshot.
+    worker_events: bool,
 }
 
 impl<'a> PreparedTaskHooks<'a> {
@@ -829,7 +820,7 @@ impl<'a> PreparedTaskHooks<'a> {
         let admitted_hook = runtime.retain_admitted_task_hook();
         // `ADMITTED` is emitted on the submitting thread after admission, so it does not require
         // wrapping the queued task in `ObservedTask`.
-        let task_hook = runtime.retain_task_hook_snapshot();
+        let worker_events = runtime.has_worker_task_hook();
 
         Self {
             runtime,
@@ -837,18 +828,13 @@ impl<'a> PreparedTaskHooks<'a> {
             priority,
             kind,
             admitted_hook,
-            task_hook,
+            worker_events,
         }
     }
 
     /// Returns whether the task must be wrapped in `ObservedTask`.
     fn needs_wrapper(&self) -> bool {
-        self.task_hook.is_some()
-    }
-
-    /// Transfers the retained worker-side callback and event mask into `ObservedTask`.
-    fn take_task_hook(&mut self) -> Option<TaskHookSnapshot> {
-        self.task_hook.take()
+        self.worker_events
     }
 
     /// Delivers `TaskEvent::Admitted` according to the submission's admission disposition.
@@ -908,22 +894,6 @@ impl<'a> PreparedTaskHooks<'a> {
                 );
             }
         }
-
-        if let Some(hook) = self.task_hook.take()
-            && let Some(payload) = catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
-        {
-            let cleanup = submission_cleanup_failure(payload);
-            if result.is_err() {
-                SubmissionFailure::discard_cleanup(Some(cleanup));
-            } else {
-                let failures = self.runtime.fail_for_submission(cleanup.into_primary());
-                replace_submission(
-                    self.runtime,
-                    result,
-                    SubmissionFailure::from_failures(failures),
-                );
-            }
-        }
     }
 }
 
@@ -960,10 +930,10 @@ mod tests {
     use std::cell::Cell;
     use std::fmt::{Debug, Formatter, Result as FmtResult};
     use std::marker::PhantomPinned;
-    use std::panic;
     use std::panic::{RefUnwindSafe, UnwindSafe, panic_any};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::{panic, thread};
 
     use events_once::EventPool;
     use futures::FutureExt;
@@ -1021,6 +991,78 @@ mod tests {
         ObservedTaskBuilder<'static, TraitObserver<PhantomPinned>>:
             Send, Sync, UnwindSafe, RefUnwindSafe
     );
+
+    #[test]
+    fn shutdown_preserves_observed_submission_dispatch_lifetime() {
+        struct ReleaseFlag(Arc<AtomicBool>);
+
+        impl Drop for ReleaseFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        struct RecordingObserver(Arc<Mutex<Vec<TaskObserverEnd>>>);
+
+        impl TaskObserver for RecordingObserver {
+            type Guard<'a> = ();
+
+            fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
+
+            fn finished(self, outcome: TaskObserverEnd) {
+                self.0.lock().unwrap().push(outcome);
+            }
+        }
+
+        with_watchdog(|| {
+            let released = Arc::new(AtomicBool::new(false));
+            let capture = ReleaseFlag(Arc::clone(&released));
+            let outcomes = Arc::new(Mutex::new(Vec::new()));
+            let policy = TestPolicy::new(0);
+            let pool = Pool::builder()
+                .worker_policy(policy.clone())
+                .on_task(TaskEvents::FINISHED, move |_| {
+                    _ = &capture;
+                })
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+            let group = policy.group();
+            let (retained_tx, retained_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            group.observe_task_dispatch(move || {
+                _ = retained_tx.send(());
+                release_rx.lock().unwrap().recv().unwrap();
+            });
+
+            let submitter = thread::spawn({
+                let outcomes = Arc::clone(&outcomes);
+                move || {
+                    let handle = scheduler
+                        .task()
+                        .observe(RecordingObserver(outcomes))
+                        .spawn(|| ());
+                    assert!(block_on(handle).unwrap_err().is_cancel());
+                }
+            });
+
+            retained_rx.recv().unwrap();
+            drop(pool);
+            assert!(
+                !released.load(Ordering::Acquire),
+                "shutdown must not release a callback retained by an in-flight task"
+            );
+
+            release_tx.send(()).unwrap();
+            submitter.join().unwrap();
+            assert!(released.load(Ordering::Acquire));
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![TaskObserverEnd::NotAdmitted]
+            );
+        });
+    }
 
     /// Drops a captured pool when it receives the infrastructure-failure diagnostic.
     struct PoolDroppingSubscriber {

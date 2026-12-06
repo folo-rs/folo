@@ -35,7 +35,7 @@ use crate::pool_inner::{POOL_LOG_TARGET, worker_loop_with};
 use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{
-    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime,
+    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, TaskDispatch,
     extract_panic_message,
 };
 
@@ -119,6 +119,26 @@ impl WorkerGroup {
     #[inline]
     pub fn id(&self) -> WorkerGroupId {
         self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_task_dispatch(&self, runtime: &Arc<PoolRuntime>) -> Arc<TaskDispatch> {
+        self.state.retain_task_dispatch(runtime)
+    }
+
+    /// Pauses after a submission retains group observation state but before it reaches admission.
+    #[cfg(test)]
+    pub(crate) fn observe_task_dispatch(
+        &self,
+        observe: impl Fn() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) {
+        assert!(
+            self.state
+                .after_task_dispatch
+                .set(Box::new(observe))
+                .is_ok(),
+            "one test observation owns this submission boundary"
+        );
     }
 
     /// Observes how many workers currently participate in this group.
@@ -711,6 +731,9 @@ pub(crate) struct WorkerGroupState {
     pub(crate) task_pool: Mutex<MultiPool>,
     pub(crate) result_channel_pool: EventLake,
     pub(crate) admitted_tasks: AtomicU64,
+    task_dispatch: Mutex<Option<Arc<TaskDispatch>>>,
+    #[cfg(test)]
+    after_task_dispatch: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
 
     next_worker_index: AtomicU32,
     // Acquire observations in worker_count() pair with Release updates from worker threads.
@@ -754,9 +777,35 @@ pub(crate) struct WorkerGroupState {
 }
 
 impl WorkerGroupState {
+    #[cfg(test)]
     pub(crate) fn new(
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
+    ) -> Self {
+        Self::with_dispatch(
+            description,
+            needs_group_added_notification,
+            TaskDispatch::unbound(""),
+        )
+    }
+
+    /// Creates group state with stable runtime observation owned once by the group.
+    pub(crate) fn new_with_runtime(
+        description: impl Display + Send + Sync + 'static,
+        needs_group_added_notification: bool,
+        runtime: &Arc<PoolRuntime>,
+    ) -> Self {
+        Self::with_dispatch(
+            description,
+            needs_group_added_notification,
+            TaskDispatch::new(runtime, None),
+        )
+    }
+
+    fn with_dispatch(
+        description: impl Display + Send + Sync + 'static,
+        needs_group_added_notification: bool,
+        task_dispatch: TaskDispatch,
     ) -> Self {
         let initial_state = if needs_group_added_notification {
             GroupAddedState::Pending
@@ -773,6 +822,9 @@ impl WorkerGroupState {
             task_pool: Mutex::new(MultiPool::new()),
             result_channel_pool: EventLake::new(),
             admitted_tasks: AtomicU64::new(0),
+            task_dispatch: Mutex::new(Some(Arc::new(task_dispatch))),
+            #[cfg(test)]
+            after_task_dispatch: OnceLock::new(),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
             group_added_done: AtomicBool::new(!needs_group_added_notification),
@@ -797,6 +849,41 @@ impl WorkerGroupState {
             #[cfg(test)]
             initialization_changed: Condvar::new(),
         }
+    }
+
+    /// Retains the group-local dispatch allocation for an observed submission.
+    pub(crate) fn retain_task_dispatch(&self, runtime: &Arc<PoolRuntime>) -> Arc<TaskDispatch> {
+        let dispatch = {
+            let dispatch = self.task_dispatch.lock().expect(NEVER_POISONED);
+            match dispatch.as_ref() {
+                Some(dispatch) => Arc::clone(dispatch),
+                None => Arc::new(TaskDispatch::new(runtime, None)),
+            }
+        };
+        #[cfg(test)]
+        if let Some(observe) = self.after_task_dispatch.get() {
+            observe();
+        }
+        dispatch
+    }
+
+    /// Installs the hook snapshot while group registration still owns terminal-state eligibility.
+    pub(crate) fn initialize_task_dispatch(
+        &self,
+        runtime: &Arc<PoolRuntime>,
+        task_hook: Option<crate::hooks::TaskHookSnapshot>,
+    ) {
+        let mut dispatch = self.task_dispatch.lock().expect(NEVER_POISONED);
+        let current = dispatch
+            .take()
+            .expect("group registration initializes dispatch once");
+        drop(current);
+        *dispatch = Some(Arc::new(TaskDispatch::new(runtime, task_hook)));
+    }
+
+    /// Detaches group ownership while in-flight tasks retain their observation copy.
+    pub(crate) fn release_task_dispatch(&self) -> Option<Arc<TaskDispatch>> {
+        self.task_dispatch.lock().expect(NEVER_POISONED).take()
     }
 
     /// Emits `LifecycleEvent::GroupAdded` at most once for this group, outside the coordination

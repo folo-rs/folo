@@ -21,14 +21,13 @@ dropping a cloned callback.
   observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
   stored inline with the body inside one heterogeneous slot allocated from the selected worker
   group's `plurality::MultiPool`, preserving static dispatch. See [task storage] for the allocation
-  and reuse path. During submission, `ObservedTask` captures one `Arc` callback and the mask of
-  selected post-admission events. `STARTED`, `FINISHED`, and `CANCELLED` reuse that retained
-  callback without acquiring the registry mutex or changing the callback reference count. This
-  also keeps delivery stable if concurrent shutdown detaches the registry while an observer is
-  finishing. The snapshot owns release independently of transfer, so submission preparation can
-  unwind without losing the retained reference. Destruction follows the task's infrastructure
-  failure boundary. The worker group's task pool still allocates storage when the applicable
-  layout has no reusable capacity.
+  and reuse path. Each worker group retains one callback snapshot and one weak runtime reference
+  in group-owned dispatch state behind a synchronized detachable slot. A submission retains the
+  group's `Arc` once; the observed task reuses that retained copy for all execution-side events.
+  `STARTED`, `FINISHED`, and `CANCELLED` therefore reuse the same group-local callback without
+  acquiring the registry mutex or changing any pool-wide reference count. The weak runtime
+  reference upgrades only on an infrastructure-failure path. Normal task execution and destruction
+  touch no mutable pool-wide state outside the group's queues.
 
 ## Admission tracking and deterministic happens-before
 
@@ -81,19 +80,37 @@ from task cleanup. A second panic during that unwind uses Rust's normal double-p
 ## Panic routing and callback release
 
 Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
-invoke them after releasing the mutex. `ObservedTask` instead captures one task-hook snapshot at
-submission and borrows its `Arc` for selected execution and cancellation events. Callback bodies
-and final `Arc` releases run outside registry and queue locks. A called callback panic reaches the
-owning submission, worker, construction or shutdown boundary, which publishes it as an
-infrastructure failure. Destructor panics instead follow that boundary's normal destruction
-behavior. Failures during `PoolPoisoned` notification and cleanup do not replace the first cause.
-The runtime allows submissions to claim that cause before notification finishes, including
-submissions made by the notification callback itself.
+invoke them after releasing the mutex. A worker group's stable dispatch state instead owns one
+task-hook snapshot captured when the group is created. Observed tasks borrow that snapshot for
+execution and cancellation events. Callback bodies run outside registry and queue locks. A called
+callback panic reaches the owning submission, worker, construction or shutdown boundary, which
+publishes it as an infrastructure failure. Destructor panics instead follow that boundary's
+normal destruction behavior. Failures during `PoolPoisoned` notification and cleanup do not
+replace the first cause. The runtime allows submissions to claim that cause before notification
+finishes, including submissions made by the notification callback itself.
 
 `PoolHooks::release()` zeroes the fast-path atomics and clears both callback slots under
 their respective slot mutexes, then drops each detached callback without a panic boundary around
-both slots. During clean shutdown in `PoolInner::shutdown_and_wait_for_workers()`, a guard owns
+both slots. Pool hook release also detaches every group's observation `Arc` outside registry
+locks. An in-flight submission or queued task retains its own group-local copy, so detachment
+cannot invalidate shared references or revoke an event snapshot. The callback capture is destroyed
+only when the last such copy leaves. Rejection and worker cleanup catch that final destruction
+through the existing task failure boundary. A group registered after the release scan observes
+terminal runtime state and detaches its late copy before registration completes. During clean
+shutdown in `PoolInner::shutdown_and_wait_for_workers()`, a guard owns
 `notify_pool_stopped()` and `release_hooks()` while `release_thread_init()` runs before them.
+
+Group registration and task-snapshot capture share the runtime group-registry lock with shutdown
+publication. A group starts with a hook-free placeholder until registration observes that the
+pool is still live. Only then does registration capture and install the snapshot, still before
+the group is exposed. A late registration after shutdown receives no snapshot, so hook release
+cannot make a constructor-created callback copy the incidental failure of registration.
+
+Terminal and cancellation cleanup detaches the final task-owned dispatch `Arc` under a caught
+boundary before delivering result completion or cancelling the body. This preserves the original
+callback-release-before-capture-release order while preventing a second hook-capture destructor
+panic from occurring during unwind from the result or cancellation destructor. Hook-publication
+cleanup also crosses a caught boundary before dispatch detachment.
 Called `PoolStopped` failures poison the pool, including while another shutdown action is
 unwinding. Final hook-capture destruction retains its existing release behavior: outside another
 unwind, shutdown claims and propagates it; during an outer unwind, its panic follows Rust's normal

@@ -129,3 +129,8 @@ supported. Platforms without processor-pinning support retain functional worker-
 behavior, with a single fallback memory region but no physical locality guarantee.
 
 Single-task latency on an otherwise idle pool remains the primary optimization target.
+Hot-loop work stays local to the worker and worker group: it must not touch mutable
+pool-wide state. Mutable group-wide state is reserved for coordination that workers
+inherently share, primarily access to the group's work queues, and is otherwise minimized.
+Pool-wide shared state is reserved for cold paths such as poisoning the pool; accessing it
+in the worker task-execution hot loop indicates a design flaw.

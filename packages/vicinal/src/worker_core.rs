@@ -121,7 +121,14 @@ fn execute_task<P>(
             false
         }
     })) {
-        Ok(true) => Ok(true),
+        Ok(true) => {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(task))) {
+                let (publication, _) = stop_pool(PanicFailures::new(payload));
+                Err(WorkerTaskFailure::Execution(publication, None))
+            } else {
+                Ok(true)
+            }
+        }
         Ok(false) => {
             let handling_selected_failure =
                 cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);

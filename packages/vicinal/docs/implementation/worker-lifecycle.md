@@ -109,8 +109,10 @@ receiver, so a cancelled body with panicking captures is disposed of outside the
 when submission fails before returning a handle. Infrastructure failures stop admission
 before separately destroying retained captures, so reentrant destructors cannot submit work.
 Task wrappers separately catch user-task panics, keeping them out of the infrastructure
-boundary. Workers check the pool-wide stop flag before task execution, rather than waiting
-for the group signal scan to reach their group.
+boundary. The worker hot loop checks only its group-local shutdown flag before policy updates
+and task execution, avoiding pool-wide mutable state on the hot path; stop publication fans out
+to every registered group's flag, and pool-wide runtime state is consulted only on failure or
+exit paths.
 
 Panics from called hooks and observer methods enter the same infrastructure boundary. A group-start
 coordination guard completes `GroupAdded` state even when notification unwinds. Worker exit

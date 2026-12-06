@@ -72,7 +72,11 @@ impl WorkerGroups {
     #[must_use]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
         let needs_notification = self.inner.runtime.has_lifecycle_hook();
-        let state = Arc::new(WorkerGroupState::new(description, needs_notification));
+        let state = Arc::new(WorkerGroupState::new_with_runtime(
+            description,
+            needs_notification,
+            &self.inner.runtime,
+        ));
         // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
         let sequence = self
             .inner
@@ -573,9 +577,9 @@ mod tests {
     use std::array::from_fn;
     use std::collections::HashSet;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
-    use std::sync::OnceLock;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
     use many_cpus::SystemHardware;
@@ -587,9 +591,66 @@ mod tests {
 
     use super::*;
     use crate::build_error::BuildPanicked;
-    use crate::hooks::LifecycleEvent;
+    use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvents, TaskHookConfig};
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
-    use crate::{Pool, Scheduler};
+    use crate::{PanicFailures, Pool, Scheduler};
+
+    #[test]
+    fn shutdown_before_registration_does_not_create_late_task_snapshot() {
+        with_watchdog(|| {
+            struct PanickingCapture(Arc<AtomicUsize>);
+
+            impl Drop for PanickingCapture {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::Release);
+                    panic!("late group hook destructor");
+                }
+            }
+
+            let drops = Arc::new(AtomicUsize::new(0));
+            let capture = PanickingCapture(Arc::clone(&drops));
+            let runtime = PoolRuntime::new(
+                0,
+                "late-registration".to_owned(),
+                None,
+                PoolHooksConfig {
+                    task: TaskHookConfig::new(
+                        TaskEvents::FINISHED,
+                        AssertUnwindSafe(Arc::new(move |_| {
+                            _ = &capture;
+                        })),
+                    ),
+                    ..PoolHooksConfig::default()
+                },
+            );
+            let groups = WorkerGroups::new(Arc::clone(&runtime));
+            let (entered_tx, entered_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            let release_rx = Mutex::new(release_rx);
+            runtime.observe_group_registration(move || {
+                _ = entered_tx.send(());
+                release_rx.lock().unwrap().recv().unwrap();
+            });
+
+            let registration = thread::spawn(move || {
+                catch_unwind(AssertUnwindSafe(|| {
+                    _ = groups.add("late");
+                }))
+            });
+            entered_rx.recv().unwrap();
+            runtime.stop_workers();
+            let release = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())).unwrap_err();
+            assert_eq!(
+                release.downcast_ref::<&str>(),
+                Some(&"late group hook destructor")
+            );
+            runtime.fail(PanicFailures::new(release));
+            release_tx.send(()).unwrap();
+
+            assert!(registration.join().unwrap().is_err());
+            assert_eq!(drops.load(Ordering::Acquire), 1);
+        });
+    }
 
     assert_impl_all!(WorkerGroups: Clone, Send, Sync, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(

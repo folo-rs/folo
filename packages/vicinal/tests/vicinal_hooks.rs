@@ -2599,6 +2599,37 @@ fn panicking_task_hook_drop_on_release_propagates_and_poisons_pool() {
 }
 
 #[test]
+fn group_owned_task_hook_drop_on_release_propagates_and_poisons_pool() {
+    testing::with_watchdog(|| {
+        struct PanickingHookDrop;
+
+        impl Drop for PanickingHookDrop {
+            fn drop(&mut self) {
+                panic!("group task hook capture drop panic");
+            }
+        }
+
+        let capture = PanickingHookDrop;
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .on_task(TaskEvents::FINISHED, move |_| {
+                _ = &capture;
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        block_on(scheduler.spawn(|| ())).unwrap();
+
+        let payload = catch_unwind(AssertUnwindSafe(|| drop(pool))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"group task hook capture drop panic")
+        );
+        catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    });
+}
+
+#[test]
 fn task_observer_started_and_finished_panics_poison_pool() {
     testing::with_watchdog(|| {
         struct PanickingObserver {
