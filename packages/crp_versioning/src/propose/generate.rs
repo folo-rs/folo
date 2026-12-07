@@ -303,17 +303,19 @@ impl<'a> Proposal<'a> {
                 {
                     verbose.note(|| {
                         format!(
-                            "Package {} is raised to semantic impact 'breaking' because its \
-                             allow-list-derived public origin {} has resolved version {}, which \
-                             is incompatible with anchor {}.",
+                            concat!(
+                                "Package {} is raised to semantic impact 'breaking': ",
+                                "allow-list-based public origin {} moves from anchor {} to ",
+                                "incompatible resolved version {}."
+                            ),
                             quote_path(name),
                             quote_path(origin),
-                            versions
-                                .get(origin)
-                                .expect("predicted versions include every tracked dependency"),
                             self.anchors
                                 .get(origin.as_str())
-                                .expect("breaking dependency releases have a published anchor")
+                                .expect("breaking dependency releases have a published anchor"),
+                            versions
+                                .get(origin)
+                                .expect("predicted versions include every tracked dependency")
                         )
                     });
                     impacts.insert((*name).to_owned(), SemanticImpact::Breaking);
@@ -494,7 +496,7 @@ struct InsufficientIncrement {
 
 /// Finished proposals obey the release gate's public-origin propagation requirement.
 #[ohno::error]
-#[display("package {} does not release the breaking change required by a public-origin propagation rule", package.quoted())]
+#[display("package {} must release the breaking change required by an allow-list-based public origin", package.quoted())]
 struct UnpropagatedPublicDependency {
     package: String,
 }
@@ -707,11 +709,10 @@ mod tests {
         );
         let text = recording.text.lock().unwrap();
         assert!(
-            text.contains("allow-list-derived public origin lib"),
-            "{text}"
-        );
-        assert!(
-            text.contains("resolved version 2.0.0, which is incompatible with anchor 1.0.0"),
+            text.contains(concat!(
+                "allow-list-based public origin lib moves from anchor 1.0.0 to ",
+                "incompatible resolved version 2.0.0"
+            )),
             "{text}"
         );
         assert!(!text.contains("public API exposes"), "{text}");

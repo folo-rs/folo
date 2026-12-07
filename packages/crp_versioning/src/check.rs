@@ -356,9 +356,11 @@ fn render_workspace_diagnostics(
                 "only a package that releases a breaking change reaches here, which requires an anchor to compare against",
             );
             let text = format!(
-                "{}: has allow-list-derived public origin {} and must release a breaking change of its own under the public-origin propagation rule, because {} moves from {} to an incompatible {}. {}",
+                concat!(
+                    "{}: must release a breaking change of its own because allow-list-based ",
+                    "public origin {} moves from {} to incompatible {}. {}"
+                ),
                 quote_path(&package.name),
-                quote_path(origin),
                 quote_path(origin),
                 anchor.version,
                 broken.declared_version,
@@ -976,7 +978,7 @@ mod tests {
         }
     }
 
-    /// A package with an allow-list-derived public origin that breaks must break too.
+    /// A package with an allow-list-based public origin that breaks must break too.
     ///
     /// The whole allow-list is deliberately conservative, so the rule does not require an
     /// item-level exposure path to propagate an incompatible origin release.
@@ -1000,11 +1002,10 @@ mod tests {
         );
 
         assert!(
-            text.contains("has allow-list-derived public origin lib"),
-            "{text}"
-        );
-        assert!(
-            text.contains("under the public-origin propagation rule"),
+            text.contains(concat!(
+                "must release a breaking change of its own because allow-list-based ",
+                "public origin lib moves from 1.1.0 to incompatible 2.0.0"
+            )),
             "{text}"
         );
         assert!(!text.contains("exposes types from"), "{text}");
