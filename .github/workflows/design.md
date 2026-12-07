@@ -442,12 +442,12 @@ released manifest describes the combination the workspace built rather than a ra
 resolved. Exact `=major.minor.patch` requirements between workspace members declare version-group
 edges. Their undirected connected components determine the groups, so not every dependency within
 a group must be exact. Incrementing a package therefore also increments its in-workspace
-dependents whose manifests the rewrite changes. And a package whose public API exposes another
-workspace package must release a breaking change whenever that package does, because an
-incompatible release changes the identity
-of the exposed types for consumers. Which dependencies are public is read from the
-`allowed_external_types` allow-list that the external-types check already verifies, so this rests
-on a declaration the repository maintains rather than on a second inference of the public API.
+dependents whose manifests the rewrite changes. And an anchored package must release an
+incompatible version whenever an allow-list-based public origin does, because an incompatible
+origin release can change the identity of any exposed types for consumers. Public origins are
+derived conservatively from the whole `allowed_external_types` allow-list that the external-types
+check already verifies, so this rests on a declaration the repository maintains rather than on a
+second inference of the public API.
 
 A requirement of the wrong form is a manifest defect rather than a missing increment, so it is
 corrected by editing the requirement.
