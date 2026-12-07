@@ -36,6 +36,13 @@ tool operations for compatibility evidence and publication preflight, not Folo
 Just wrappers. Repository recipes retain local validation convenience entry points;
 CI uses the shared action, while local planning uses the skill or the documented CLI sequence.
 
+Because `cargo-release-plan` only refreshes the root workspace `Cargo.lock`, a
+version change to `cargo-bench-history-faker` or its path dependencies also
+requires refreshing the standalone benchmark caller fixture's lockfile under
+`.github/fixtures/bench-history-caller`. Follow the fixture lockfile refresh and
+verification commands in [build-and-tooling.md](build-and-tooling.md) so
+Standard validation's `verify-caller-fixture` check passes.
+
 ## Release-branch movement during planning
 
 Use the skill's recovery procedure and the book's

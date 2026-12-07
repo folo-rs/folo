@@ -18,7 +18,7 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
-use windows::core::{BOOL, HRESULT};
+use windows::core::BOOL;
 
 use crate::constants::CONSOLE_READ_BUF;
 use crate::pal::error::{PalError, PalErrorKind};
@@ -133,7 +133,7 @@ impl CancelEvent {
                     // for the caller to join.
                     return self.await_read_end(deadline);
                 }
-                Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => {
+                Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => {
                     if Instant::now() >= deadline {
                         return Err(PalError::with_source(PalErrorKind::Other, error));
                     }

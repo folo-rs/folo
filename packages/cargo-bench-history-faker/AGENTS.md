@@ -45,6 +45,12 @@ contract. It is published only so sibling repositories can run the binary (via
   Do not add a synthetic exact dependency merely to group this test-support package
   with the CLI. The repository's release behavior is defined in
   [`docs/release-versioning.md`](../../docs/release-versioning.md).
+* **Refresh the standalone caller fixture lockfile on version bumps.**
+  `.github/fixtures/bench-history-caller` is an independent Cargo workspace that
+  depends on this crate by path. Whenever this crate's version (or a path
+  dependency's version) changes, refresh its lockfile as documented in
+  [`docs/build-and-tooling.md`](../../docs/build-and-tooling.md) so
+  Standard validation's `verify-caller-fixture` check passes.
 
 ## Building and testing
 
