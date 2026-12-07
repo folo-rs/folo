@@ -26,11 +26,12 @@ use crate::{
 /// Groups task execution and panic-disposal diagnostics under the task owner.
 pub(crate) const TASK_LOG_TARGET: &str = module_path!();
 
-/// Group-owned callback and failure state borrowed by every observed task in that group.
+/// Group-owned callback and failure state borrowed by task submissions in that group.
 ///
-/// Tasks retain one group-local `Arc` to immutable dispatch state. Group shutdown detaches its
-/// shared slot without invalidating in-flight copies, so workers invoke the fixed hook without
-/// locking group state or changing a pool-wide `Arc` reference count.
+/// Submissions and observed tasks retain group-local `Arc` copies of immutable dispatch state.
+/// Group shutdown detaches its shared slot without invalidating in-flight copies, so task
+/// transitions use the fixed hook without locking group state or changing a pool-wide `Arc`
+/// reference count.
 pub(crate) struct TaskDispatch {
     // Upgraded only after callback or cleanup failure selects a pool-wide infrastructure path.
     runtime: Weak<PoolRuntime>,
@@ -63,6 +64,18 @@ impl TaskDispatch {
     /// Returns the group's fixed task hook without retaining a shared reference.
     fn task_hook(&self) -> Option<&TaskHookSnapshot> {
         self.task_hook.as_ref()
+    }
+
+    /// Emits `TaskEvent::Admitted` through the group's fixed snapshot.
+    pub(crate) fn notify_admitted(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if let Some(hook) = self.task_hook() {
+            hook.notify_admitted(group_id, priority, kind);
+        }
     }
 
     /// Returns the pool's immutable name for observer event construction.

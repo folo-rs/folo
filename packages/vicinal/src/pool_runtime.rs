@@ -19,8 +19,8 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskExecutionObserver,
-    TaskHookSnapshot, TaskObserverEnd,
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskExecutionObserver, TaskHookSnapshot,
+    TaskObserverEnd,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -169,8 +169,10 @@ impl PoolRuntime {
         drop(task_hooks);
     }
 
-    pub(crate) fn retain_admitted_task_hook(&self) -> Option<RetainedTaskHook<'_>> {
-        self.hooks.retain_admitted_task_hook(&self.pool_name)
+    pub(crate) fn has_admitted_task_hook(&self) -> bool {
+        self.hooks
+            .task_event_mask()
+            .contains(crate::hooks::TaskEvents::ADMITTED)
     }
 
     pub(crate) fn has_lifecycle_hook(&self) -> bool {

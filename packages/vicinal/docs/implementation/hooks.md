@@ -13,19 +13,20 @@ dropping a cloned callback.
 * On every ordinary submission, `Scheduler` reads `task_event_mask` with `Ordering::Relaxed`. When
   it is empty (the default), submission takes the standard `TaskWrapper` path with no extra task
   allocation, mutex acquisition, or wrapper overhead.
-* When only `TaskEvents::ADMITTED` is enabled, submission still uses the standard task wrapper,
-  retains the `Arc` task callback before `enqueue_result`, and emits `TaskEvent::Admitted`
-  directly after admission succeeds so concurrent shutdown cannot detach the registration in
-  between.
+* When only `TaskEvents::ADMITTED` is enabled, submission still uses the standard task wrapper.
+  It retains the selected group's dispatch state before `enqueue_result`, then emits
+  `TaskEvent::Admitted` directly after admission succeeds so concurrent shutdown cannot detach
+  the registration in between.
 * A post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a caller-provided task
   observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
   stored inline with the body inside one heterogeneous slot allocated from the selected worker
   group's `plurality::MultiPool`, preserving static dispatch. See [task storage] for the allocation
   and reuse path. Each worker group retains one callback snapshot and one weak runtime reference
-  in group-owned dispatch state behind a synchronized detachable slot. A submission retains the
-  group's `Arc` once; the observed task reuses that retained copy for all execution-side events.
-  `STARTED`, `FINISHED`, and `CANCELLED` therefore reuse the same group-local callback without
-  acquiring the registry mutex or changing any pool-wide reference count. The weak runtime
+  in group-owned dispatch state behind a synchronized detachable slot. A submission looks up the
+  group's slot once; if `ADMITTED` is also enabled, it clones that group-local `Arc` for the
+  observed task and retains its own copy for post-enqueue `Admitted` delivery.
+  All task transitions therefore reuse the same group-local callback without acquiring the
+  registry mutex or changing any pool-wide reference count. The weak runtime
   reference upgrades only on an infrastructure-failure path. Normal task execution and destruction
   touch no mutable pool-wide state outside the group's queues.
 
@@ -79,10 +80,11 @@ from task cleanup. A second panic during that unwind uses Rust's normal double-p
 
 ## Panic routing and callback release
 
-Submission-side and lifecycle paths clone callback `Arc`s under their short slot mutex and
-invoke them after releasing the mutex. A worker group's stable dispatch state instead owns one
-task-hook snapshot captured when the group is created. Observed tasks borrow that snapshot for
-execution and cancellation events. Callback bodies run outside registry and queue locks. A called
+Lifecycle paths clone callback `Arc`s under their short slot mutex and invoke them after
+releasing the mutex. A worker group's stable dispatch state instead owns one task-hook snapshot
+captured when the group is created; routed `Admitted` delivery and observed tasks both borrow
+that group-local snapshot for admission, execution and cancellation events. Callback bodies run
+outside registry and queue locks. A called
 callback panic reaches the owning submission, worker, construction or shutdown boundary, which
 publishes it as an infrastructure failure. Destructor panics instead follow that boundary's
 normal destruction behavior. Failures during `PoolPoisoned` notification and cleanup do not

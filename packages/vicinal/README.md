@@ -222,10 +222,12 @@ fire-and-forget tasks release their captures. Executing tasks may finish.
 
 The pool remains poisoned after its owner is dropped. The first submission to claim the
 failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.
-The claim is shared by all `Scheduler::spawn*` variants. Cleanup that normally poisons the pool,
-including queued task, initializer and policy destruction, retains that behavior during shutdown.
-A panic from a shutdown callback also poisons the pool during destruction. Task panics do not
-poison the pool.
+The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool runs shutdown cleanup
+for queued tasks and initialization state, whose failures continue normal cleanup poisoning and
+remain claimable by retained schedulers. A `PoolStopped` panic also poisons the pool during
+destruction. The bound policy is destroyed when the last shared pool owner, including every
+scheduler, is dropped, so no scheduler remains to claim a policy-destructor panic; that panic
+still poisons the pool during destruction. Task panics do not poison the pool.
 
 ## Platform support
 

@@ -105,10 +105,13 @@
 //! finish. If the original panic has not already propagated to its caller, the first submission
 //! encountering poisoning resumes it, even during failure cleanup or notification. Later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
-//! `Scheduler::spawn*` variant shares this claim. Dropping the pool continues normal cleanup
-//! poisoning for queued tasks, initialization state and bound policies. `PoolStopped` panics also
-//! poison even during destruction. Destruction does not rethrow an earlier worker or submission
-//! cause. Task panics remain task results and do not poison the pool.
+//! `Scheduler::spawn*` variant shares this claim. Dropping the pool runs shutdown cleanup for
+//! queued tasks and initialization state, whose failures continue normal cleanup poisoning and
+//! remain claimable by retained schedulers. `PoolStopped` panics also poison during destruction.
+//! The bound policy is destroyed when the final shared pool owner, including every scheduler,
+//! is dropped, so no scheduler remains to claim a policy-destructor panic. That panic still
+//! poisons the pool during destruction. Destruction does not rethrow an earlier worker or
+//! submission cause. Task panics remain task results and do not poison the pool.
 //!
 //! # Inspecting a pool
 //!

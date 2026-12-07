@@ -69,33 +69,15 @@ impl PoolHooks {
         TaskEvents::from_bits(self.task_event_mask.load(Ordering::Relaxed))
     }
 
-    /// Clones the subscribed task hook if `TaskEvents::ADMITTED` is currently enabled.
+    /// Captures the task hook and active event mask.
     ///
-    /// Callers retain this handle before queue admission so an accepted task still delivers
-    /// `TaskEvent::Admitted` even if pool shutdown detaches the registry before the submitter
-    /// resumes after enqueueing.
-    pub(crate) fn retain_admitted_task_hook<'a>(
-        &self,
-        pool_name: &'a str,
-    ) -> Option<RetainedTaskHook<'a>> {
-        self.clone_task_hook(TaskEvents::ADMITTED)
-            .map(|hook| RetainedTaskHook {
-                hook: Some(hook),
-                pool_name,
-            })
-    }
-
-    /// Captures the task hook and event mask for worker-side task transitions.
-    ///
-    /// `ObservedTask` retains one cloned `Arc` from this snapshot through execution or
-    /// cancellation, so worker dispatch does not revisit this registry or clone the callback.
+    /// Group-local dispatch retains this snapshot, so admission and worker dispatch do not
+    /// revisit this registry or clone the callback per transition.
     pub(crate) fn retain_task_hook_snapshot(
         &self,
         pool_name: &Arc<str>,
     ) -> Option<TaskHookSnapshot> {
-        let events = self
-            .task_event_mask()
-            .intersection(TaskEvents::STARTED | TaskEvents::FINISHED | TaskEvents::CANCELLED);
+        let events = self.task_event_mask();
         if events.is_empty() {
             return None;
         }
@@ -175,17 +157,6 @@ impl PoolHooks {
         drop(task);
     }
 
-    /// Clones the task hook if `flag` is currently enabled in the subscription mask.
-    fn clone_task_hook(&self, flag: TaskEvents) -> Option<TaskHook> {
-        if !self.task_event_mask().contains(flag) {
-            return None;
-        }
-        let guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .map(|hook| AssertUnwindSafe(Arc::clone(&hook.0)))
-    }
-
     /// Shared dispatcher for pool and worker lifecycle hooks.
     ///
     /// Filters by lifecycle callback presence, retains the callback under its slot lock, and
@@ -213,9 +184,9 @@ impl Debug for PoolHooks {
 
 /// Per-task callback and event filter retained outside the shared hook registry.
 ///
-/// A task acquires one snapshot during submission and reuses it for every selected worker-side
-/// transition, avoiding registry lock acquisition and `Arc` cloning on those hot paths. Its
-/// retained callback destructor remains on the task's ordinary destruction boundary.
+/// One group-local dispatch owns this snapshot and reuses it for every selected task transition,
+/// avoiding registry lock acquisition and per-submission callback cloning. Its retained callback
+/// destructor remains on dispatch destruction's ordinary cleanup boundary.
 pub(crate) struct TaskHookSnapshot {
     events: TaskEvents,
     hook: Option<TaskHook>,
@@ -223,6 +194,22 @@ pub(crate) struct TaskHookSnapshot {
 }
 
 impl TaskHookSnapshot {
+    /// Emits `TaskEvent::Admitted` when the submission selected it.
+    pub(crate) fn notify_admitted(
+        &self,
+        group_id: WorkerGroupId,
+        priority: TaskPriority,
+        kind: TaskKind,
+    ) {
+        if self.events.contains(TaskEvents::ADMITTED)
+            && let Some(hook) = self.hook.as_ref()
+        {
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Admitted {
+                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+            });
+        }
+    }
+
     /// Emits `TaskEvent::Started` when the submission selected it.
     pub(crate) fn notify_started(
         &self,
@@ -309,71 +296,6 @@ impl TaskHookConfig {
 pub(crate) struct PoolHooksConfig {
     pub(crate) lifecycle: Option<LifecycleHook>,
     pub(crate) task: Option<TaskHookConfig>,
-}
-
-/// Retained task hook handle released on every exit path.
-///
-/// Ensures that if pool shutdown detaches the registry while a submitting thread still holds
-/// this handle, the final callback reference drops through the current infrastructure boundary.
-pub(crate) struct RetainedTaskHook<'a> {
-    // Notification takes the callback; Drop releases it if delivery never happens.
-    hook: Option<TaskHook>,
-    pool_name: &'a str,
-}
-
-impl RetainedTaskHook<'_> {
-    /// Emits `TaskEvent::Admitted` using this retained handle.
-    pub(crate) fn notify_admitted(
-        mut self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) -> TaskHookDelivery {
-        let Some(hook) = self.hook.take() else {
-            return TaskHookDelivery::default();
-        };
-        let callback = catch_unwind(AssertUnwindSafe(|| {
-            invoke_task_hook(&hook, self.pool_name, || TaskEvent::Admitted {
-                task: TaskInfo::new(self.pool_name, group_id, priority, kind),
-            });
-        }))
-        .err();
-        TaskHookDelivery {
-            callback,
-            hook: Some(hook),
-        }
-    }
-
-    /// Releases a retained hook when admission did not occur.
-    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
-        let hook = self.hook.take()?;
-        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
-    }
-}
-
-/// Retains the callback through failure publication, then exposes release failures separately.
-#[derive(Default)]
-pub(crate) struct TaskHookDelivery {
-    // The called callback's panic, owned by the submission failure boundary.
-    pub(crate) callback: Option<Box<dyn std::any::Any + Send>>,
-    // Keeps the final capture alive until the submission failure boundary publishes poison.
-    hook: Option<TaskHook>,
-}
-
-impl TaskHookDelivery {
-    /// Releases the callback only after the caller has published any callback failure.
-    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
-        let hook = self.hook.take()?;
-        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
-    }
-}
-
-impl Drop for RetainedTaskHook<'_> {
-    fn drop(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            drop(hook);
-        }
-    }
 }
 
 /// Retained lifecycle hook handle released on every exit path.
@@ -528,10 +450,10 @@ mod tests {
             let groups = WorkerGroups::new(runtime);
             let group_id = groups.add("test").id();
 
-            hooks
-                .retain_admitted_task_hook("test")
-                .expect("task hook is installed before release")
-                .notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+            let snapshot = hooks
+                .retain_task_hook_snapshot(&Arc::from("test"))
+                .expect("task hook is installed before release");
+            snapshot.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
             assert_eq!(task_calls.load(Ordering::Relaxed), 1);
 
             let dispatcher = thread::spawn({
@@ -541,8 +463,13 @@ mod tests {
                         if let Some(hook) = hooks.retain_lifecycle_hook("test") {
                             hook.notify_pool_poisoned();
                         }
-                        if let Some(hook) = hooks.retain_admitted_task_hook("test") {
-                            hook.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+                        if let Some(snapshot) = hooks.retain_task_hook_snapshot(&Arc::from("test"))
+                        {
+                            snapshot.notify_admitted(
+                                group_id,
+                                TaskPriority::Regular,
+                                TaskKind::Joined,
+                            );
                         }
                     }
                 }
@@ -556,7 +483,11 @@ mod tests {
             assert!((1..=5).contains(&task_after_release));
             assert!(hooks.task_event_mask().is_empty());
             assert!(hooks.retain_lifecycle_hook("test").is_none());
-            assert!(hooks.retain_admitted_task_hook("test").is_none());
+            assert!(
+                hooks
+                    .retain_task_hook_snapshot(&Arc::from("test"))
+                    .is_none()
+            );
             assert_eq!(
                 lifecycle_calls.load(Ordering::Relaxed),
                 lifecycle_after_release
