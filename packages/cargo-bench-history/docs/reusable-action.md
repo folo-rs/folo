@@ -168,10 +168,12 @@ has both a from-source path and a download-a-binary fast path.
 
 The supported native collection targets are x64 Linux, x64 Windows and Apple Silicon macOS.
 The reusable workflows select Linux and Windows by default; callers add `macos-latest` through
-`platforms` when their benchmarks support it. The action manifest declares the supported
-runner/target pairs, each covered by source canaries and the required published-installation
-gate. The monorepo release process supplies their prebuilt archives. This support policy is
-independent of which platforms Folo selects for its own performance measurements.
+`platforms` when their benchmarks support it. The action manifest declares the prebuilt
+runner/target pairs (x64 Linux and x64 Windows), each covered by source canaries and the
+required published-installation gate. The monorepo release process supplies prebuilt archives
+for its configured Linux and Windows targets; other platforms such as macOS fall back to
+building from source. This support policy is independent of which platforms Folo selects for
+its own performance measurements.
 
 The action exposes an **`install-method`** input. **The chosen method applies
 to every binary the action needs**, not just the tool: the companion (§5.1), and any other
@@ -1586,7 +1588,7 @@ A tool-pin-only action change still carries an action-version increment.
 
 **`install-tools` is a required, fail-closed availability check.** It reads the PR's own
 manifest and invokes the shared installation canaries, not a second installer and not the
-already-released action. For each manifest package and supported target, it:
+already-released action. For each manifest package and manifest-declared prebuilt target, it:
 
 * installs the exact registry version through `install` with the published lockfile;
 * installs its promised prebuilt archive through `binstall` with source fallback disabled;

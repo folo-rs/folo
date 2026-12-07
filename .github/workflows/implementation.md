@@ -796,8 +796,9 @@ a mixed matrix or reusable call. `needs` waits for the entire dependency;
 job evaluates only its own `needs` results and does not infer a cause from queue state.
 Actions shows macOS results as they are: investigate failures and keep the checks
 green, but do not wait for queued jobs or describe an unrun check as passing.
-Scheduled validation still reports macOS results. Native release builds and promised
-release artifacts are not made optional by this merge policy.
+Scheduled validation still reports macOS results. Folo does not publish macOS release
+binaries (see [target selection](../../docs/release-automation.md#target-selection));
+configured release targets and their promised artifacts remain required.
 
 ## Scheduled validation implementation
 

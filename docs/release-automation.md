@@ -36,7 +36,9 @@ and [failure recovery](https://folo-rs.github.io/folo/cargo-release-plan/operati
 ## Target selection
 
 `.cargo/release_plan.toml` selects Folo's repository, release branch and supported
-native targets. The binary set is discovered from publishable Cargo packages,
+native targets (Linux and Windows on x64 and ARM64). Folo omits macOS because
+GitHub-hosted macOS runner capacity is unreliable; macOS consumers build from source.
+The binary set is discovered from publishable Cargo packages,
 not a maintained package list. Package restrictions use
 `[package.metadata.release-plan] release-targets`; `dure` selects Windows targets.
 

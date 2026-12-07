@@ -180,7 +180,7 @@ substitute for this required check. Unlike an advisory check, it must pass befor
 Native macOS PR checks are advisory because hosted runner capacity is unreliable.
 Keep them green and investigate failures, but do not wait for queued or unrun macOS
 jobs or report them as passing. Verify the owning action's required installation gate
-and exact promised archives, including macOS. Preserve all publication requirements.
+and every exact promised archive. Preserve all publication requirements.
 
 ## Schedule the action session
 
