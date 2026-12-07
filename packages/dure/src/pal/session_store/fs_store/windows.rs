@@ -128,7 +128,9 @@ impl RecordFile {
     /// happened, and the file is distinguishable from one this process may not delete, so the
     /// two are not conflated.
     pub(crate) fn delete(&self) -> io::Result<()> {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: u8::from(true),
+        };
         let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>())
             .expect("FILE_DISPOSITION_INFO fits in u32");
         // SAFETY: `self.handle` was opened with DELETE access and `disposition` is a valid
@@ -157,7 +159,7 @@ impl RecordFile {
     /// that race from being unable to delete the file at all.
     fn is_going_away(&self) -> io::Result<bool> {
         let info = self.standard_info()?;
-        Ok(info.DeletePending || info.NumberOfLinks == 0)
+        Ok(info.DeletePending != 0 || info.NumberOfLinks == 0)
     }
 
     /// What the filesystem currently says about this file: its length and whether it still

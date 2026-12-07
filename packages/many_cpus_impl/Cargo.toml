@@ -2,7 +2,7 @@
 name = "many_cpus_impl"
 description = "Implementation crate for many_cpus - do not reference directly"
 publish = true
-version = "2.4.33"
+version = "2.4.34"
 
 authors.workspace = true
 edition.workspace = true
@@ -18,12 +18,7 @@ all-features = true
 # external type must be reviewed and added explicitly.
 # Ref: docs/external-types.md.
 [package.metadata.cargo_check_external_types]
-allowed_external_types = [
-    "nonempty::Iter",
-    "nonempty::NonEmpty",
-    "smallvec::SmallVec",
-    "windows::Win32::System::SystemInformation::GROUP_AFFINITY",
-]
+allowed_external_types = ["nonempty::Iter", "nonempty::NonEmpty", "smallvec::SmallVec"]
 
 [package.metadata.release-plan]
 # Implementation partition of `many_cpus`; consumers reach this surface through

@@ -17,7 +17,6 @@ use windows::Win32::System::SystemInformation::{
     GROUP_AFFINITY, LOGICAL_PROCESSOR_RELATIONSHIP, RelationNumaNode, RelationNumaNodeEx,
     RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
-use windows::core::HRESULT;
 
 use crate::pal::windows::{Bindings, BindingsFacade, ProcessorGroupIndex, ProcessorIndexInGroup};
 use crate::pal::{GroupMask, Platform, ProcessorFacade, ProcessorImpl};
@@ -513,7 +512,7 @@ impl BuildTargetPlatform {
             let e = probe_result.expect_err("GetLogicalProcessorInformationEx with null buffer must always fail and return required buffer size");
             assert_eq!(
                 e.code(),
-                HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0),
+                ERROR_INSUFFICIENT_BUFFER.to_hresult(),
                 "GetLogicalProcessorInformationEx size probe failed with unexpected error code {e}",
             );
 
@@ -822,16 +821,23 @@ impl BuildTargetPlatform {
         self.current_thread_processors()
     }
 
-    /// Converts a Windows group affinity directly into logical processor IDs.
+    /// Converts a Windows group and mask into logical processor IDs.
     ///
     /// This entry point exists for direct PAL benchmarks.
     #[must_use]
     #[cfg_attr(test, mutants::skip)] // Just for benchmarking, not real code.
     pub fn affinity_mask_to_processor_ids_for_bench(
         &self,
-        mask: &GROUP_AFFINITY,
+        group: u16,
+        mask: usize,
     ) -> SmallVec<[ProcessorId; PROCESSOR_GROUP_MAX_SIZE]> {
-        self.affinity_mask_to_processor_ids(mask)
+        let affinity = GROUP_AFFINITY {
+            Group: group,
+            Mask: mask,
+            ..Default::default()
+        };
+
+        self.affinity_mask_to_processor_ids(&affinity)
     }
 
     /// Enumerates all processors without facade caching.
@@ -879,7 +885,7 @@ fn check_logical_processor_info_result(
     result: &windows::core::Result<()>,
 ) -> LogicalProcessorInfoResult {
     if let Err(e) = result {
-        if e.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+        if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() {
             // Buffer size changed between probe and actual call. Retry.
             return LogicalProcessorInfoResult::Retry;
         }
@@ -1707,9 +1713,9 @@ mod tests {
                     *returned_length = memory_region_response_len as u32;
                 }
 
-                Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    ERROR_INSUFFICIENT_BUFFER.0,
-                )))
+                Err(windows::core::Error::from_hresult(
+                    ERROR_INSUFFICIENT_BUFFER.to_hresult(),
+                ))
             });
 
         bindings
@@ -1804,9 +1810,9 @@ mod tests {
                     *returned_length = core_info_response_len as u32;
                 }
 
-                Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    ERROR_INSUFFICIENT_BUFFER.0,
-                )))
+                Err(windows::core::Error::from_hresult(
+                    ERROR_INSUFFICIENT_BUFFER.to_hresult(),
+                ))
             });
 
         bindings
