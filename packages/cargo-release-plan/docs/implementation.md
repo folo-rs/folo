@@ -871,8 +871,8 @@ Some rules are properties of the manifests rather than of the released-content
 comparison. An intra-workspace requirement must name the version its target
 declares, which is checked against the normalized requirement `cargo metadata`
 reports, so a bare requirement arrives as a caret one and both spellings that
-name the version are accepted. A package whose public API exposes another
-package must move incompatibly whenever that package does, compared against each
+name the version are accepted. An anchored package must move incompatibly
+whenever an allow-list-based public origin does, compared against each
 package's own anchor so an increment that landed in an earlier pull request
 still counts.
 

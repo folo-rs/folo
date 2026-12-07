@@ -136,11 +136,15 @@ internal `pub` helper, such as a benchmark helper.
 
 `public_origins` is a conservative, transitive workspace-only set built from
 whole `allowed_external_types` lists, including private implementation crates.
-An incompatible origin version requires an incompatible release from an anchored
-package that lists it, even when the breaking change touches an unrelated item.
-This rule cannot be weakened or bypassed. An unanchored package has no prior
-version to compare and follows first-publication
-[handling](../operations/first-publication.md) instead.
+A listed workspace package counts only when normal workspace dependencies make
+it reachable. Merely supplying or re-exporting its types does not make an
+intermediate package an origin. An incompatible origin version requires an
+incompatible release from an anchored package whose `public_origins` includes
+it, even when the breaking change touches an unrelated item. This rule cannot
+be weakened or bypassed. An unanchored package has no prior version to compare.
+Automated publication workflows apply first-publication
+[handling](../operations/first-publication.md); standalone planning requires no
+bootstrap publication or Trusted Publisher setup.
 
 External crates never appear in `public_origins`. Assess their identity changes
 by checking reachability through exported items, methods, trait implementations,

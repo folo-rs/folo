@@ -357,7 +357,7 @@ fn render_workspace_diagnostics(
             );
             let text = format!(
                 concat!(
-                    "{}: must release a breaking change of its own because allow-list-based ",
+                    "{}: must release an incompatible version because allow-list-based ",
                     "public origin {} moves from {} to incompatible {}. {}"
                 ),
                 quote_path(&package.name),
@@ -1003,7 +1003,7 @@ mod tests {
 
         assert!(
             text.contains(concat!(
-                "must release a breaking change of its own because allow-list-based ",
+                "must release an incompatible version because allow-list-based ",
                 "public origin lib moves from 1.1.0 to incompatible 2.0.0"
             )),
             "{text}"

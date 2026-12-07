@@ -496,7 +496,10 @@ struct InsufficientIncrement {
 
 /// Finished proposals obey the release gate's public-origin propagation requirement.
 #[ohno::error]
-#[display("package {} must release the breaking change required by an allow-list-based public origin", package.quoted())]
+#[display(
+    "package {} must release an incompatible version required by an allow-list-based public origin",
+    package.quoted()
+)]
 struct UnpropagatedPublicDependency {
     package: String,
 }

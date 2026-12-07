@@ -299,8 +299,8 @@ enum Command {
     /// Fails when a publishable package has unreleased changes without a version increment, when
     /// a version group disagrees with itself, when a requirement on another workspace package
     /// does not name the version that package declares, when an exact workspace requirement is
-    /// malformed, or when a package whose public API exposes a workspace dependency stays
-    /// compatible while that dependency releases a breaking change.
+    /// malformed, or when an anchored package stays compatible while an allow-list-based
+    /// public origin releases an incompatible version.
     Check(CheckArgs),
     /// Install the exact manifest and lockfile edits recorded by preview.
     Apply(ApplyArgs),
