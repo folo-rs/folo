@@ -108,8 +108,8 @@ The action repository's required published-installation gate (`install-tools` in
 action and `Published installation` in the release-plan action) must really install each exact
 manifest package through `install` with its published lockfile and its promised prebuilt archives
 with source fallback disabled. Required native installation verifies executable versions
-and command contracts on non-macOS runners. For macOS, the merge gate verifies the exact
-promised archives without relying on a hosted macOS runner.
+and command contracts on configured non-macOS runners, and the merge gate verifies every
+promised archive declared by the owning action.
 
 Availability runs bypass the installed-binary cache and use isolated installation roots.
 Source fallback, an existing binary cache, or a source-checkout build is not proof of
@@ -121,8 +121,8 @@ even when unrelated advisory checks would not delay a merge.
 Native macOS PR validation is advisory because hosted runner capacity is unreliable.
 Keep it green and investigate failures, but do not wait for it if it is queued or
 never ran. Missing native coverage is not a successful installation. Follow the
-owning action's required archive, installation, and publication checks; a missing
-promised macOS artifact still blocks.
+owning action's required archive, installation, and publication checks; any missing
+promised artifact still blocks.
 
 External publication does not rerun a failed GitHub check. The session owning the paired
 action PR automatically follows the monorepo release and retries artifact-dependent failures

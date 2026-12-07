@@ -5,7 +5,8 @@ repository = "folo-rs/folo"
 # Match the branch whose merges initiate publication in .github/workflows/release.yml.
 # Ref: docs/release-versioning.md, The invariant.
 release-branch = "main"
-# Select the supported native targets with provisioned runners.
+# Select the supported native targets with reliable provisioned runners.
+# macOS is omitted because hosted macOS runner capacity is unreliable.
 # The shared action owns runner assignments.
 # Ref: docs/release-automation.md, Target selection.
 targets = [
@@ -13,5 +14,4 @@ targets = [
     "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
-    "aarch64-apple-darwin",
 ]
