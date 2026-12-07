@@ -58,8 +58,9 @@ helper, such as a benchmark helper. Check whether the changed identity is reacha
 through exported items, methods, trait implementations, bounds, generics or associated
 types. Assess reachable identities normally. For identities used only by unexposed
 helpers, assess the affected promises and released content; use `patch` when no stronger
-impact applies. Do not infer a public break from the permission list alone. State any
-uncertainty explicitly.
+impact applies. Except for the mandatory workspace `public_origins` rule under
+[Breaking](#breaking), do not infer a public break from the permission list alone.
+State any uncertainty explicitly.
 
 The checker has a [cross-crate limitation](https://github.com/obi1kenobi/cargo-semver-checks/issues/638):
 dependency definitions are not fully present in a facade's rustdoc JSON. A passing facade
