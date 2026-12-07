@@ -18,7 +18,12 @@ all-features = true
 # external type must be reviewed and added explicitly.
 # Ref: docs/external-types.md.
 [package.metadata.cargo_check_external_types]
-allowed_external_types = ["nonempty::Iter", "nonempty::NonEmpty", "smallvec::SmallVec"]
+allowed_external_types = [
+    "nonempty::Iter",
+    "nonempty::NonEmpty",
+    "smallvec::SmallVec",
+    "windows::Win32::System::SystemInformation::GROUP_AFFINITY",
+]
 
 [package.metadata.release-plan]
 # Implementation partition of `many_cpus`; consumers reach this surface through

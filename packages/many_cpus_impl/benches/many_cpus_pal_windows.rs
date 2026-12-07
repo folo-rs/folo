@@ -34,6 +34,7 @@ mod windows {
     use many_cpus_impl::pal::BUILD_TARGET_PLATFORM;
     use new_zealand::nz;
     use par_bench::{Run, ThreadPool};
+    use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
 
     pub(crate) fn entrypoint(c: &mut Criterion) {
         let mut group = c.benchmark_group("many_cpus_pal_windows/pal");
@@ -47,14 +48,26 @@ mod windows {
         });
 
         group.bench_function("affinity_mask_to_processor_id_1", |b| {
+            let mask = GROUP_AFFINITY {
+                Group: 0,
+                Mask: 1,
+                ..Default::default()
+            };
+
             b.iter(|| {
-                black_box(BUILD_TARGET_PLATFORM.affinity_mask_to_processor_ids_for_bench(0, 1))
+                black_box(BUILD_TARGET_PLATFORM.affinity_mask_to_processor_ids_for_bench(&mask))
             });
         });
 
         group.bench_function("affinity_mask_to_processor_id_16", |b| {
+            let mask = GROUP_AFFINITY {
+                Group: 0,
+                Mask: 0xFF,
+                ..Default::default()
+            };
+
             b.iter(|| {
-                black_box(BUILD_TARGET_PLATFORM.affinity_mask_to_processor_ids_for_bench(0, 0xFF))
+                black_box(BUILD_TARGET_PLATFORM.affinity_mask_to_processor_ids_for_bench(&mask))
             });
         });
 

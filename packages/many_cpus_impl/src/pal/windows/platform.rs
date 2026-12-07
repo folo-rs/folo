@@ -821,23 +821,16 @@ impl BuildTargetPlatform {
         self.current_thread_processors()
     }
 
-    /// Converts a Windows group and mask into logical processor IDs.
+    /// Converts a Windows group affinity directly into logical processor IDs.
     ///
     /// This entry point exists for direct PAL benchmarks.
     #[must_use]
     #[cfg_attr(test, mutants::skip)] // Just for benchmarking, not real code.
     pub fn affinity_mask_to_processor_ids_for_bench(
         &self,
-        group: u16,
-        mask: usize,
+        mask: &GROUP_AFFINITY,
     ) -> SmallVec<[ProcessorId; PROCESSOR_GROUP_MAX_SIZE]> {
-        let affinity = GROUP_AFFINITY {
-            Group: group,
-            Mask: mask,
-            ..Default::default()
-        };
-
-        self.affinity_mask_to_processor_ids(&affinity)
+        self.affinity_mask_to_processor_ids(mask)
     }
 
     /// Enumerates all processors without facade caching.
