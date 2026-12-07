@@ -170,8 +170,9 @@ The supported native collection targets are x64 Linux, x64 Windows and Apple Sil
 The reusable workflows select Linux and Windows by default; callers add `macos-latest` through
 `platforms` when their benchmarks support it. The action manifest declares the supported
 runner/target pairs, each covered by source canaries and the required published-installation
-gate. The monorepo release process supplies their prebuilt archives. This support policy is
-independent of which platforms Folo selects for its own performance measurements.
+gate. The monorepo release process supplies prebuilt archives for its configured Linux and
+Windows targets; other platforms such as macOS fall back to building from source. This support
+policy is independent of which platforms Folo selects for its own performance measurements.
 
 The action exposes an **`install-method`** input. **The chosen method applies
 to every binary the action needs**, not just the tool: the companion (§5.1), and any other
