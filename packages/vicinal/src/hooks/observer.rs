@@ -1,8 +1,5 @@
 //! Per-task stateful observer trait and execution bridges.
 
-use std::any::Any;
-use std::panic::resume_unwind;
-
 use crate::hooks::{TaskOutcome, WorkerEvent};
 
 /// Per-task observer supplied by the submitting caller and moved to the executing worker.
@@ -81,11 +78,14 @@ impl From<TaskOutcome> for TaskObserverEnd {
 
 /// Internal concrete bridge for observed and pool-task-hook-only task wrappers.
 pub(crate) trait TaskExecutionObserver: Send + 'static {
+    /// Compile-time flag so tasks without observers emit no observer branches or calls.
+    const HAS_OBSERVER: bool;
+
     /// Brackets `body` with any worker-local observer guard.
-    fn run_started(&mut self, pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut());
+    fn run_started<R>(&mut self, worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R;
 
     /// Reports a terminal outcome once.
-    fn finished(self, pool_name: &str, outcome: TaskObserverEnd);
+    fn finished(self, outcome: TaskObserverEnd);
 }
 
 /// Stores a caller-provided observer inline in a task's pooled storage.
@@ -101,15 +101,16 @@ impl<O> InlineTaskObserver<O> {
 }
 
 impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
-    fn run_started(&mut self, _pool_name: &str, worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
+    const HAS_OBSERVER: bool = true;
+
+    fn run_started<R>(&mut self, worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R {
         // Keep `guard` on the worker stack across `body()` so `!Send` and borrowing guards
         // (`O::Guard<'_>`) require no extra heap allocation and always drop on the worker thread.
-        let guard = TaskObserver::started(&mut self.observer, worker);
-        body();
-        drop(guard);
+        let _guard = TaskObserver::started(&mut self.observer, worker);
+        body()
     }
 
-    fn finished(self, _pool_name: &str, outcome: TaskObserverEnd) {
+    fn finished(self, outcome: TaskObserverEnd) {
         TaskObserver::finished(self.observer, outcome);
     }
 }
@@ -118,33 +119,13 @@ impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
 pub(crate) struct NoTaskObserver;
 
 impl TaskExecutionObserver for NoTaskObserver {
-    fn run_started(&mut self, _pool_name: &str, _worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
-        body();
+    const HAS_OBSERVER: bool = false;
+
+    fn run_started<R>(&mut self, _worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R {
+        body()
     }
 
-    fn finished(self, _pool_name: &str, _outcome: TaskObserverEnd) {}
-}
-
-/// Identifies an observer failure at submission cleanup and panic-ownership boundaries.
-pub(crate) struct TaskObserverPanic(Box<dyn Any + Send>);
-
-impl TaskObserverPanic {
-    pub(crate) fn new(payload: Box<dyn Any + Send>) -> Self {
-        Self(payload)
-    }
-
-    pub(crate) fn payload(&self) -> &Box<dyn Any + Send> {
-        &self.0
-    }
-
-    pub(crate) fn into_payload(self) -> Box<dyn Any + Send> {
-        self.0
-    }
-}
-
-/// Wraps an observer panic without crossing the natural double-panic path.
-pub(crate) fn wrap_observer_panic(payload: Box<dyn Any + Send>) -> ! {
-    resume_unwind(Box::new(TaskObserverPanic::new(payload)));
+    fn finished(self, _outcome: TaskObserverEnd) {}
 }
 
 #[cfg(test)]
@@ -206,7 +187,7 @@ mod tests {
         // This direct assertion cannot observe an aborting double panic in the test process.
         // The single guard-destructor panic remains the directly testable precedence behavior.
         assert_panics_with(
-            || observer.run_started("test", worker, &mut || {}),
+            || observer.run_started(worker, || {}),
             |message| assert!(message.contains("guard cleanup panic")),
         );
         assert!(observer.observer.started.load(Ordering::Relaxed));

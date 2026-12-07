@@ -76,33 +76,6 @@ impl TaskDispatch {
             .upgrade()
             .expect("an observed task cannot outlive its runtime")
     }
-
-    /// Runs an observer start callback while keeping its guard over `body`.
-    fn run_observation_started<O: TaskExecutionObserver>(
-        &self,
-        observer: &mut O,
-        group_id: WorkerGroupId,
-        body: &mut dyn FnMut(),
-    ) {
-        observer.run_started(
-            self.pool_name(),
-            WorkerEvent::new(self.pool_name(), group_id),
-            body,
-        );
-    }
-
-    /// Runs the observer's consuming terminal callback.
-    fn run_observation_finished<O: TaskExecutionObserver>(
-        &self,
-        observer: O,
-        outcome: TaskObserverEnd,
-    ) {
-        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-            observer.finished(self.pool_name(), outcome);
-        })) {
-            crate::hooks::wrap_observer_panic(payload);
-        }
-    }
 }
 
 /// Unit of work handed to a worker thread.
@@ -321,170 +294,56 @@ trait ObservedBody: Send + 'static {
     fn cancel(self);
 }
 
-/// Ensures completed joined results or fire-and-forget panic reporting survive terminal hooks.
-struct PendingCompletion<B: ObservedBody> {
-    completion: Option<B::Completion>,
-}
-
-/// Keeps post-observer hook delivery and result completion attached after body execution.
+/// Keeps terminal outcome and completion attached after body execution.
 struct PendingTerminal<B: ObservedBody> {
-    dispatch: Option<Arc<TaskDispatch>>,
-    completion: Option<PendingCompletion<B>>,
-    group_id: WorkerGroupId,
-    priority: TaskPriority,
+    completion: B::Completion,
     outcome: TaskOutcome,
-    finished: bool,
+    /// True until `on_task(Finished)` is entered, preventing duplicate delivery if it panics.
+    finished_hook_pending: bool,
 }
 
 impl<B: ObservedBody> PendingTerminal<B> {
-    fn new(
-        dispatch: Arc<TaskDispatch>,
-        completion: B::Completion,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        outcome: TaskOutcome,
-    ) -> Self {
+    fn new(completion: B::Completion, outcome: TaskOutcome) -> Self {
         Self {
-            dispatch: Some(dispatch),
-            completion: Some(PendingCompletion::new(completion)),
-            group_id,
-            priority,
+            completion,
             outcome,
-            finished: false,
+            finished_hook_pending: true,
         }
     }
+}
 
-    fn finish(mut self, observer_failure: Option<PanicFailures>) {
-        self.finished = true;
+/// Moves completed execution state into the task only while stack execution is unwinding.
+struct PendingTerminalGuard<'a, B: ObservedBody> {
+    slot: &'a mut Option<PendingTerminal<B>>,
+    pending: Option<PendingTerminal<B>>,
+}
 
-        let dispatch = self
-            .dispatch
-            .as_deref()
-            .expect("terminal cleanup owns dispatch state once");
-        let (runtime, deferred_callback, publication_failure) = if let Some(observer_failure) =
-            observer_failure
-        {
-            let runtime = dispatch.runtime();
-            let observer_publication = reserve_callback_failure(&runtime, Some(observer_failure));
-            let hook_failure = dispatch.task_hook().and_then(|hook| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
-                }))
-                .err()
-                .map(PanicFailures::new)
-            });
-            match panic::catch_unwind(AssertUnwindSafe(|| {
-                finish_callback_failure(&runtime, observer_publication, hook_failure)
-            })) {
-                Ok(deferred) => (Some(runtime), deferred, None),
-                Err(payload) => (Some(runtime), None, Some(PanicFailures::new(payload))),
-            }
-        } else {
-            let hook_failure = dispatch.task_hook().and_then(|hook| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
-                }))
-                .err()
-                .map(PanicFailures::new)
-            });
-            let runtime = hook_failure.as_ref().map(|_| dispatch.runtime());
-            let publication = runtime.as_deref().map(|runtime| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    publish_callback_failure(runtime, hook_failure)
-                }))
-            });
-            let (deferred, publication_failure) = match publication {
-                Some(Ok(deferred)) => (deferred, None),
-                Some(Err(payload)) => (None, Some(PanicFailures::new(payload))),
-                None => (None, None),
-            };
-            (runtime, deferred, publication_failure)
-        };
-        let (dispatch_runtime, dispatch_failure) = release_dispatch(&mut self.dispatch);
-        let completion_failure = self
-            .completion
+impl<B: ObservedBody> PendingTerminalGuard<'_, B> {
+    fn set(&mut self, completion: B::Completion, outcome: TaskOutcome) {
+        debug_assert!(self.pending.is_none(), "the body runs exactly once");
+        self.pending = Some(PendingTerminal::new(completion, outcome));
+    }
+
+    fn mark_finished_hook_done(&mut self) {
+        self.pending
+            .as_mut()
+            .expect("completed body installs pending terminal state")
+            .finished_hook_pending = false;
+    }
+
+    fn take_completion(mut self) -> B::Completion {
+        let pending = self
+            .pending
             .take()
-            .and_then(|completion| {
-                panic::catch_unwind(AssertUnwindSafe(|| completion.finish())).err()
-            })
-            .map(PanicFailures::new);
-        let runtime = runtime.or(dispatch_runtime);
-        let cleanup_failure = append_cleanup_failure(publication_failure, dispatch_failure);
-
-        finish_cleanup_failures(
-            runtime.as_deref(),
-            cleanup_failure,
-            completion_failure,
-            deferred_callback,
-        );
+            .expect("happy-path terminal state remains on the stack");
+        pending.completion
     }
 }
 
-impl<B: ObservedBody> Drop for PendingTerminal<B> {
+impl<B: ObservedBody> Drop for PendingTerminalGuard<'_, B> {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-
-        let dispatch = self
-            .dispatch
-            .as_deref()
-            .expect("terminal drop owns dispatch state once");
-        let hook_failure = dispatch.task_hook().and_then(|hook| {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                hook.notify_finished(self.group_id, self.priority, B::KIND, self.outcome);
-            }))
-            .err()
-            .map(PanicFailures::new)
-        });
-        let callback_failure = combine_callback_failures(hook_failure, None);
-        let runtime = callback_failure.as_ref().map(|_| dispatch.runtime());
-        let (deferred_callback, publication_failure) = match runtime.as_deref().map(|runtime| {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                publish_callback_failure(runtime, callback_failure)
-            }))
-        }) {
-            Some(Ok(deferred)) => (deferred, None),
-            Some(Err(payload)) => (None, Some(PanicFailures::new(payload))),
-            None => (None, None),
-        };
-        let (dispatch_runtime, dispatch_failure) = release_dispatch(&mut self.dispatch);
-        let completion_failure = self
-            .completion
-            .take()
-            .and_then(|completion| {
-                panic::catch_unwind(AssertUnwindSafe(|| completion.finish())).err()
-            })
-            .map(PanicFailures::new);
-        let runtime = runtime.or(dispatch_runtime);
-        let cleanup_failure = append_cleanup_failure(publication_failure, dispatch_failure);
-        finish_cleanup_failures(
-            runtime.as_deref(),
-            cleanup_failure,
-            completion_failure,
-            deferred_callback,
-        );
-    }
-}
-
-impl<B: ObservedBody> PendingCompletion<B> {
-    fn new(completion: B::Completion) -> Self {
-        Self {
-            completion: Some(completion),
-        }
-    }
-
-    fn finish(mut self) {
-        if let Some(completion) = self.completion.take() {
-            B::finish(completion);
-        }
-    }
-}
-
-impl<B: ObservedBody> Drop for PendingCompletion<B> {
-    fn drop(&mut self) {
-        if let Some(completion) = self.completion.take() {
-            B::finish(completion);
+        if let Some(pending) = self.pending.take() {
+            *self.slot = Some(pending);
         }
     }
 }
@@ -493,12 +352,12 @@ impl<B: ObservedBody> Drop for PendingCompletion<B> {
 ///
 /// When this is the final copy, retain the runtime long enough to route either a final hook
 /// capture destructor panic or the subsequently owned body/completion cleanup panic.
-fn release_dispatch(
+fn release_dispatch_catching(
     dispatch: &mut Option<Arc<TaskDispatch>>,
 ) -> (Option<Arc<PoolRuntime>>, Option<PanicFailures>) {
-    let dispatch = dispatch
-        .take()
-        .expect("each cleanup owner releases dispatch state once");
+    let Some(dispatch) = dispatch.take() else {
+        return (None, None);
+    };
     let runtime = (Arc::strong_count(&dispatch) == 1).then(|| dispatch.runtime());
     let failure = panic::catch_unwind(AssertUnwindSafe(|| drop(dispatch)))
         .err()
@@ -536,7 +395,7 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
         }
     }
 
-    fn finish(mut self, observer_failure: Option<PanicFailures>) {
+    fn finish(mut self, observer_failure: Option<PanicFailures>, suppress_resume: bool) {
         self.finished = true;
 
         let dispatch = self
@@ -582,13 +441,14 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
             };
             (runtime, deferred, publication_failure)
         };
-        let (dispatch_runtime, dispatch_failure) = release_dispatch(&mut self.dispatch);
+        let cleanup_runtime = dispatch.runtime();
+        let (dispatch_runtime, dispatch_failure) = release_dispatch_catching(&mut self.dispatch);
         let cancellation_failure = self
             .body
             .take()
             .and_then(|body| panic::catch_unwind(AssertUnwindSafe(|| body.cancel())).err())
             .map(PanicFailures::new);
-        let runtime = runtime.or(dispatch_runtime);
+        let runtime = runtime.or(dispatch_runtime).or(Some(cleanup_runtime));
         let cleanup_failure = append_cleanup_failure(publication_failure, dispatch_failure);
 
         finish_cleanup_failures(
@@ -596,6 +456,7 @@ impl<B: ObservedBody> PendingAdmittedCancellation<B> {
             cleanup_failure,
             cancellation_failure,
             deferred_callback,
+            suppress_resume,
         );
     }
 }
@@ -628,7 +489,7 @@ impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
             Some(Err(payload)) => (None, Some(PanicFailures::new(payload))),
             None => (None, None),
         };
-        let (dispatch_runtime, dispatch_failure) = release_dispatch(&mut self.dispatch);
+        let (dispatch_runtime, dispatch_failure) = release_dispatch_catching(&mut self.dispatch);
         let cancellation_failure = self
             .body
             .take()
@@ -641,6 +502,7 @@ impl<B: ObservedBody> Drop for PendingAdmittedCancellation<B> {
             cleanup_failure,
             cancellation_failure,
             deferred_callback,
+            false,
         );
     }
 }
@@ -761,8 +623,9 @@ fn finish_cleanup_failures(
     primary_cleanup: Option<PanicFailures>,
     secondary_cleanup: Option<PanicFailures>,
     deferred_callback: Option<PanicFailures>,
+    suppress_resume: bool,
 ) {
-    let cleanup_failure = match (primary_cleanup, secondary_cleanup) {
+    let mut cleanup_failure = match (primary_cleanup, secondary_cleanup) {
         (Some(mut primary), Some(secondary)) => {
             primary.append(secondary);
             Some(primary)
@@ -770,6 +633,25 @@ fn finish_cleanup_failures(
         (Some(primary), None) | (None, Some(primary)) => Some(primary),
         (None, None) => None,
     };
+
+    // An outer unwind still needs to retain first-failure ownership without allowing a secondary
+    // panic to cross that unwind. Combine all cleanup failures in chronological order and publish
+    // them through the runtime, containing any incidental publication panic at this outer boundary.
+    if suppress_resume {
+        if let Some(callback) = deferred_callback {
+            if let Some(cleanup) = cleanup_failure.as_mut() {
+                cleanup.append(callback);
+            } else {
+                cleanup_failure = Some(callback);
+            }
+        }
+        if let (Some(runtime), Some(cleanup_failure)) = (runtime, cleanup_failure) {
+            _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                runtime.fail_cleanup_hook(cleanup_failure);
+            }));
+        }
+        return;
+    }
 
     if let Some(cleanup_failure) = cleanup_failure {
         if let Some(callback) = deferred_callback {
@@ -871,11 +753,8 @@ struct ObservedTask<B: ObservedBody, O: TaskExecutionObserver> {
     priority: TaskPriority,
     // Concrete observation state remains inline in the pool's task storage.
     observer: Option<O>,
-    // Records an executed body's outcome so unwinding from later infrastructure failure can still
-    // deliver the observer's terminal disposition.
-    execution_outcome: Option<TaskOutcome>,
-    // Retains terminal hook and completion through observer teardown failures.
-    terminal: Option<PendingTerminal<B>>,
+    // Retains terminal delivery only while unwinding after body execution.
+    pending_terminal: Option<PendingTerminal<B>>,
     // Set under the queue lock by `mark_admitted`; false if rejected before admission.
     admitted: bool,
 }
@@ -906,68 +785,55 @@ impl<B: ObservedBody, O: TaskExecutionObserver> VicinalTask for ObservedTask<B, 
             hook.notify_started(*this.group_id, *this.priority, B::KIND);
         }
 
-        let mut result_slot = None;
-        let mut metric_result = Ok(());
-        let mut execute_body = || {
+        let mut guard = PendingTerminalGuard {
+            slot: this.pending_terminal,
+            pending: None,
+        };
+        let outcome;
+
+        if O::HAS_OBSERVER {
+            let observer = this
+                .observer
+                .as_mut()
+                .expect("observer-bearing tasks retain concrete observer state");
+            outcome = observer.run_started(
+                WorkerEvent::new(dispatch.pool_name(), *this.group_id),
+                || {
+                    let start = CLOCK.with_borrow_mut(Clock::now);
+                    let body = this
+                        .body
+                        .take()
+                        .expect("body was checked to be present before execution");
+                    let (outcome, completion) = body.run();
+                    guard.set(completion, outcome);
+                    let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+                    EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+                    outcome
+                },
+            );
+            this.observer
+                .take()
+                .expect("observer-bearing tasks consume their observer once")
+                .finished(outcome.into());
+        } else {
             let start = CLOCK.with_borrow_mut(Clock::now);
             let body = this
                 .body
                 .take()
                 .expect("body was checked to be present before execution");
-            let (outcome, completion) = body.run();
-            *this.execution_outcome = Some(outcome);
-            *this.terminal = Some(PendingTerminal::new(
-                Arc::clone(
-                    this.dispatch
-                        .as_ref()
-                        .expect("body execution retains dispatch state"),
-                ),
-                completion,
-                *this.group_id,
-                *this.priority,
-                outcome,
-            ));
-            result_slot = Some(outcome);
-
-            // Contain any panic in execution-time metric recording so the observer guard,
-            // terminal hooks, and result delivery still complete before propagating.
-            metric_result = panic::catch_unwind(AssertUnwindSafe(|| {
-                let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
-                EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
-            }));
-        };
-
-        if let Some(observer) = this.observer.as_mut() {
-            dispatch.run_observation_started(observer, *this.group_id, &mut execute_body);
-        } else {
-            execute_body();
+            let (body_outcome, completion) = body.run();
+            guard.set(completion, body_outcome);
+            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+            outcome = body_outcome;
         }
 
-        let outcome =
-            result_slot.expect("execute_body runs once whether or not an observer is attached");
-        let terminal = this
-            .terminal
-            .take()
-            .expect("completed body retains terminal delivery");
-
-        // LIFO teardown: observer guard already dropped, then `observer.finished()` inner,
-        // then flat `on_task(Finished)` outer.
-        let observer_failure = this.observer.take().and_then(|observer| {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                dispatch.run_observation_finished(observer, TaskObserverEnd::from(outcome));
-            }))
-            .err()
-            .map(PanicFailures::new)
-        });
-        let (_, dispatch_failure) = release_dispatch(this.dispatch);
-        if let Some(failure) = dispatch_failure {
-            failure.resume();
+        guard.mark_finished_hook_done();
+        if let Some(hook) = dispatch.task_hook() {
+            hook.notify_finished(*this.group_id, *this.priority, B::KIND, outcome);
         }
-        terminal.finish(observer_failure);
-
-        if let Err(payload) = metric_result {
-            panic::resume_unwind(payload);
-        }
+        drop(this.dispatch.take());
+        B::finish(guard.take_completion());
     }
 
     fn mark_admitted(self: Pin<&mut Self>) {
@@ -982,61 +848,151 @@ impl<B: ObservedBody, O: TaskExecutionObserver> TaskAdmissionTracking for Observ
 #[pinned_drop]
 impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O> {
     fn drop(self: Pin<&mut Self>) {
+        let suppress_resume = std::thread::panicking();
         let this = self.project();
-        let terminal = this.terminal.take();
-        let observer_failure = if this.body.is_none()
-            && let (Some(observer), Some(outcome)) =
-                (this.observer.take(), this.execution_outcome.take())
-        {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                this.dispatch
-                    .as_deref()
-                    .expect("deferred terminal observation retains dispatch state")
-                    .run_observation_finished(observer, TaskObserverEnd::from(outcome));
-            }))
-            .err()
-            .map(PanicFailures::new)
-        } else {
-            None
-        };
-        if let Some(terminal) = terminal {
-            if this.dispatch.is_some() {
-                let (_, dispatch_failure) = release_dispatch(this.dispatch);
-                assert!(
-                    dispatch_failure.is_none(),
-                    "terminal retains another dispatch copy, so this release cannot fail"
-                );
-            }
-            terminal.finish(observer_failure);
-        } else if let Some(failures) = observer_failure {
-            let runtime = this
-                .dispatch
-                .as_deref()
-                .expect("deferred failure retains dispatch state")
-                .runtime();
-            let (deferred_callback, publication_failure) =
-                match panic::catch_unwind(AssertUnwindSafe(|| {
-                    publish_callback_failure(&runtime, Some(failures))
-                })) {
-                    Ok(deferred) => (deferred, None),
-                    Err(payload) => (None, Some(PanicFailures::new(payload))),
-                };
-            let (_, dispatch_failure) = release_dispatch(this.dispatch);
-            let cleanup_failure = append_cleanup_failure(publication_failure, dispatch_failure);
-            finish_cleanup_failures(Some(&runtime), cleanup_failure, None, deferred_callback);
+
+        if this.pending_terminal.is_none() && this.body.is_none() && this.dispatch.is_none() {
+            return;
         }
-        if let Some(body) = this.body.take() {
-            if *this.admitted {
-                let observer_failure = this.observer.take().and_then(|observer| {
+
+        if let Some(pending) = this.pending_terminal.take() {
+            let dispatch = this.dispatch.as_deref();
+            let observer_failure = if O::HAS_OBSERVER {
+                this.observer
+                    .take()
+                    .and_then(|observer| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            observer.finished(pending.outcome.into());
+                        }))
+                        .err()
+                    })
+                    .map(PanicFailures::new)
+            } else {
+                None
+            };
+            if suppress_resume {
+                let hook_failure = pending.finished_hook_pending.then(|| {
                     panic::catch_unwind(AssertUnwindSafe(|| {
-                        this.dispatch
-                            .as_deref()
-                            .expect("terminal observation retains dispatch state")
-                            .run_observation_finished(observer, TaskObserverEnd::Cancelled);
+                        if let Some(hook) = dispatch.and_then(TaskDispatch::task_hook) {
+                            hook.notify_finished(
+                                *this.group_id,
+                                *this.priority,
+                                B::KIND,
+                                pending.outcome,
+                            );
+                        }
                     }))
                     .err()
-                    .map(PanicFailures::new)
                 });
+                let (dispatch_runtime, dispatch_failure) = release_dispatch_catching(this.dispatch);
+                let completion_failure = panic::catch_unwind(AssertUnwindSafe(|| {
+                    B::finish(pending.completion);
+                }))
+                .err();
+                for failure in [
+                    observer_failure,
+                    hook_failure.flatten().map(PanicFailures::new),
+                    dispatch_failure,
+                    completion_failure.map(PanicFailures::new),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    drop(failure);
+                }
+                drop(dispatch_runtime);
+                return;
+            }
+
+            let (runtime, deferred_callback, publication_failure) =
+                if let Some(observer_failure) = observer_failure {
+                    let runtime = dispatch
+                        .expect("observer completion failure retains dispatch state")
+                        .runtime();
+                    let observer_publication =
+                        reserve_callback_failure(&runtime, Some(observer_failure));
+                    let hook_failure = pending.finished_hook_pending.then(|| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(hook) = dispatch.and_then(TaskDispatch::task_hook) {
+                                hook.notify_finished(
+                                    *this.group_id,
+                                    *this.priority,
+                                    B::KIND,
+                                    pending.outcome,
+                                );
+                            }
+                        }))
+                        .err()
+                        .map(PanicFailures::new)
+                    });
+                    let hook_failure = hook_failure.flatten();
+                    match panic::catch_unwind(AssertUnwindSafe(|| {
+                        finish_callback_failure(&runtime, observer_publication, hook_failure)
+                    })) {
+                        Ok(deferred) => (Some(runtime), deferred, None),
+                        Err(payload) => (Some(runtime), None, Some(PanicFailures::new(payload))),
+                    }
+                } else {
+                    let hook_failure = pending.finished_hook_pending.then(|| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(hook) = dispatch.and_then(TaskDispatch::task_hook) {
+                                hook.notify_finished(
+                                    *this.group_id,
+                                    *this.priority,
+                                    B::KIND,
+                                    pending.outcome,
+                                );
+                            }
+                        }))
+                        .err()
+                        .map(PanicFailures::new)
+                    });
+                    let hook_failure = hook_failure.flatten();
+                    let runtime = hook_failure
+                        .as_ref()
+                        .and_then(|_| dispatch.map(TaskDispatch::runtime));
+                    let publication = runtime.as_deref().map(|runtime| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            publish_callback_failure(runtime, hook_failure)
+                        }))
+                    });
+                    let (deferred, publication_failure) = match publication {
+                        Some(Ok(deferred)) => (deferred, None),
+                        Some(Err(payload)) => (None, Some(PanicFailures::new(payload))),
+                        None => (None, None),
+                    };
+                    (runtime, deferred, publication_failure)
+                };
+            let (dispatch_runtime, dispatch_failure) = release_dispatch_catching(this.dispatch);
+            let completion_failure = panic::catch_unwind(AssertUnwindSafe(|| {
+                B::finish(pending.completion);
+            }))
+            .err()
+            .map(PanicFailures::new);
+            let runtime = runtime.or(dispatch_runtime);
+            let cleanup_failure = append_cleanup_failure(publication_failure, dispatch_failure);
+            finish_cleanup_failures(
+                runtime.as_deref(),
+                cleanup_failure,
+                completion_failure,
+                deferred_callback,
+                suppress_resume,
+            );
+        }
+
+        if let Some(body) = this.body.take() {
+            if *this.admitted {
+                let observer_failure = if O::HAS_OBSERVER {
+                    this.observer.take().and_then(|observer| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            observer.finished(TaskObserverEnd::Cancelled);
+                        }))
+                        .err()
+                        .map(PanicFailures::new)
+                    })
+                } else {
+                    None
+                };
                 let body = PendingAdmittedCancellation::new(
                     this.dispatch
                         .take()
@@ -1045,19 +1001,20 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                     *this.group_id,
                     *this.priority,
                 );
-                body.finish(observer_failure);
+                body.finish(observer_failure, suppress_resume);
             } else {
                 let body = PendingCancellation::<B>::new(body);
-                let observer_failure = this.observer.take().and_then(|observer| {
-                    panic::catch_unwind(AssertUnwindSafe(|| {
-                        this.dispatch
-                            .as_deref()
-                            .expect("admission rejection retains dispatch state")
-                            .run_observation_finished(observer, TaskObserverEnd::NotAdmitted);
-                    }))
-                    .err()
-                    .map(PanicFailures::new)
-                });
+                let observer_failure = if O::HAS_OBSERVER {
+                    this.observer.take().and_then(|observer| {
+                        panic::catch_unwind(AssertUnwindSafe(|| {
+                            observer.finished(TaskObserverEnd::NotAdmitted);
+                        }))
+                        .err()
+                        .map(PanicFailures::new)
+                    })
+                } else {
+                    None
+                };
                 let callback_failure = combine_callback_failures(None, observer_failure);
                 let runtime = callback_failure.as_ref().map(|_| {
                     this.dispatch
@@ -1075,7 +1032,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                         Some(Err(payload)) => (None, Some(PanicFailures::new(payload))),
                         None => (None, None),
                     };
-                let (dispatch_runtime, dispatch_failure) = release_dispatch(this.dispatch);
+                let (dispatch_runtime, dispatch_failure) = release_dispatch_catching(this.dispatch);
                 let cancellation_failure = panic::catch_unwind(AssertUnwindSafe(|| body.cancel()))
                     .err()
                     .map(PanicFailures::new);
@@ -1086,6 +1043,7 @@ impl<B: ObservedBody, O: TaskExecutionObserver> PinnedDrop for ObservedTask<B, O
                     cleanup_failure,
                     cancellation_failure,
                     deferred_callback,
+                    suppress_resume,
                 );
             }
         } else if let Some(dispatch) = this.dispatch.take()
@@ -1109,15 +1067,14 @@ where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
 {
-    ObservedTask {
+    ObservedTask::<_, NoTaskObserver> {
         body: Some(ObservedJoinedBody { task, sender }),
         spawn_time,
         dispatch: Some(dispatch),
         group_id,
         priority,
-        observer: Some(NoTaskObserver),
-        execution_outcome: None,
-        terminal: None,
+        observer: None,
+        pending_terminal: None,
         admitted: false,
     }
 }
@@ -1133,15 +1090,14 @@ pub(crate) fn wrap_task_and_forget_with_hooks<F>(
 where
     F: FnOnce() + Send + 'static,
 {
-    ObservedTask {
+    ObservedTask::<_, NoTaskObserver> {
         body: Some(ObservedFireAndForgetBody { task }),
         spawn_time,
         dispatch: Some(dispatch),
         group_id,
         priority,
-        observer: Some(NoTaskObserver),
-        execution_outcome: None,
-        terminal: None,
+        observer: None,
+        pending_terminal: None,
         admitted: false,
     }
 }
@@ -1168,8 +1124,7 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
-        execution_outcome: None,
-        terminal: None,
+        pending_terminal: None,
         admitted: false,
     }
 }
@@ -1194,8 +1149,7 @@ where
         group_id,
         priority,
         observer: Some(InlineTaskObserver::new(observer)),
-        execution_outcome: None,
-        terminal: None,
+        pending_terminal: None,
         admitted: false,
     }
 }
@@ -1357,6 +1311,69 @@ mod tests {
     }
 
     #[test]
+    fn final_dispatch_destructor_failure_preserves_joined_result() {
+        struct PanickingHookCapture;
+
+        impl Drop for PanickingHookCapture {
+            fn drop(&mut self) {
+                panic!("final dispatch capture destructor");
+            }
+        }
+
+        let capture = PanickingHookCapture;
+        let runtime = PoolRuntime::new(
+            0,
+            "final-dispatch-drop".to_owned(),
+            None,
+            PoolHooksConfig {
+                task: TaskHookConfig::new(
+                    TaskEvents::FINISHED,
+                    AssertUnwindSafe(Arc::new(move |_| {
+                        _ = &capture;
+                    })),
+                ),
+                ..PoolHooksConfig::default()
+            },
+        );
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let group = groups.add("final-dispatch-drop");
+        let lake = EventLake::new();
+        let (sender, receiver) = lake.rent::<TaskResult<i32>>();
+        let wrapped = wrap_task_with_hooks(
+            || 42,
+            sender,
+            CLOCK.with_borrow_mut(Clock::now),
+            group.retain_task_dispatch(&runtime),
+            group.id(),
+            TaskPriority::Regular,
+        );
+
+        // Releasing group and registry ownership leaves the task as the final TaskDispatch owner.
+        runtime.release_hooks();
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            Box::pin(wrapped).as_mut().call();
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"final dispatch capture destructor")
+        );
+
+        // The computed result remains available before the worker-level owner publishes failure.
+        let result = block_on(receiver).unwrap();
+        assert_eq!(result.unwrap(), 42);
+        assert!(runtime.fail(PanicFailures::new(payload)));
+        assert_eq!(
+            runtime
+                .take_failure()
+                .unwrap()
+                .primary()
+                .downcast_ref::<&str>(),
+            Some(&"final dispatch capture destructor")
+        );
+    }
+
+    #[test]
     fn terminal_callback_failure_survives_separate_capture_destructor_panic() {
         struct TestBody;
 
@@ -1404,15 +1421,21 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let groups = WorkerGroups::new(Arc::clone(&runtime));
         let group = groups.add("terminal-cleanup");
-        let terminal = PendingTerminal::<TestBody>::new(
-            group.retain_task_dispatch(&runtime),
-            Arc::clone(&completed),
-            group.id(),
-            TaskPriority::Regular,
-            TaskOutcome::Returned,
-        );
+        let task = ObservedTask::<TestBody, NoTaskObserver> {
+            body: None,
+            spawn_time: CLOCK.with_borrow_mut(Clock::now),
+            dispatch: Some(group.retain_task_dispatch(&runtime)),
+            group_id: group.id(),
+            priority: TaskPriority::Regular,
+            observer: None,
+            pending_terminal: Some(PendingTerminal::new(
+                Arc::clone(&completed),
+                TaskOutcome::Returned,
+            )),
+            admitted: true,
+        };
 
-        terminal.finish(None);
+        drop(task);
         let payload =
             panic::catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())).unwrap_err();
         assert_eq!(
@@ -1489,7 +1512,7 @@ mod tests {
 
         runtime.release_hooks();
         let payload =
-            panic::catch_unwind(AssertUnwindSafe(|| cancellation.finish(None))).unwrap_err();
+            panic::catch_unwind(AssertUnwindSafe(|| cancellation.finish(None, false))).unwrap_err();
 
         assert_eq!(
             payload.downcast_ref::<&str>(),
@@ -1609,16 +1632,13 @@ mod tests {
         struct PanickingFinishedObserver;
 
         impl TaskExecutionObserver for PanickingFinishedObserver {
-            fn run_started(
-                &mut self,
-                _pool_name: &str,
-                _worker: WorkerEvent<'_>,
-                _body: &mut dyn FnMut(),
-            ) {
+            const HAS_OBSERVER: bool = true;
+
+            fn run_started<R>(&mut self, _worker: WorkerEvent<'_>, _body: impl FnOnce() -> R) -> R {
                 unreachable!("the fixture only needs terminal observation");
             }
 
-            fn finished(self, _pool_name: &str, outcome: TaskObserverEnd) {
+            fn finished(self, outcome: TaskObserverEnd) {
                 assert_eq!(outcome, TaskObserverEnd::Returned);
                 panic!("deferred terminal observer");
             }
@@ -1639,15 +1659,17 @@ mod tests {
             group_id: group.id(),
             priority: TaskPriority::Regular,
             observer: Some(PanickingFinishedObserver),
-            execution_outcome: Some(TaskOutcome::Returned),
-            terminal: None,
+            pending_terminal: Some(PendingTerminal::new((), TaskOutcome::Returned)),
             admitted: true,
         };
         assert!(runtime.fail(PanicFailures::new(Box::new("original worker failure"))));
 
         let cleanup = crate::discard_task_after_failure(Some(&runtime), task)
             .expect("the deferred callback panic reaches the cleanup owner");
-        assert!(cleanup.primary().is::<crate::hooks::TaskObserverPanic>());
+        assert_eq!(
+            cleanup.primary().downcast_ref::<&str>(),
+            Some(&"deferred terminal observer")
+        );
         _ = runtime.fail_task_cleanup(cleanup, true);
         assert_eq!(
             extract_panic_message(runtime.take_failure().unwrap().primary()),

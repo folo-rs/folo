@@ -7,8 +7,17 @@ use event_listener::{Listener, listener};
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
+use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
-use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState};
+use crate::{
+    IterationResult, NEVER_POISONED, PanicFailures, PoolRuntime, WorkerCore, WorkerGroupState,
+};
+
+/// Keeps worker failure publication pending until the task's remaining cleanup has completed.
+enum ExecutionPublication<'a> {
+    Reserved(ReservedCallbackFailure<'a>),
+    Secondary(PanicFailures),
+}
 
 /// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
 ///
@@ -38,19 +47,26 @@ pub(crate) fn worker_loop_with(
         let outcome = core.run_one_iteration_with(
             Some(runtime),
             || refresh_update(state, &mut revision, update).is_continue(),
-            |failures| {
-                let published = runtime.fail(failures);
-                (published, published)
+            |failures| match runtime.reserve_callback_failure(failures) {
+                Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
+                Err(failures) => (ExecutionPublication::Secondary(failures), false),
             },
         );
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(WorkerTaskFailure::Execution(published, cleanup)) => {
-                if let Some(cleanup) = cleanup {
-                    runtime.fail_task_cleanup(cleanup, published);
+            Err(WorkerTaskFailure::Execution(publication, cleanup)) => match publication {
+                ExecutionPublication::Reserved(reservation) => {
+                    reservation.finish(cleanup);
+                    return true;
                 }
-                return published;
-            }
+                ExecutionPublication::Secondary(failures) => {
+                    if let Some(cleanup) = cleanup {
+                        runtime.fail_task_cleanup(cleanup, false);
+                    }
+                    runtime.fail(failures);
+                    return false;
+                }
+            },
             Err(WorkerTaskFailure::Cancellation {
                 cleanup,
                 handling_selected_failure,

@@ -775,6 +775,51 @@ fn queued_fire_and_forget_capture_panic_poisons_during_outer_unwind() {
 }
 
 #[test]
+fn hook_enabled_fire_and_forget_cleanup_poisons_during_outer_unwind() {
+    struct PanickingCapture;
+
+    impl Drop for PanickingCapture {
+        fn drop(&mut self) {
+            panic!("queued fire-and-forget capture");
+        }
+    }
+
+    struct DropPool {
+        pool: Option<Pool>,
+    }
+
+    impl Drop for DropPool {
+        fn drop(&mut self) {
+            drop(self.pool.take());
+        }
+    }
+
+    let capture = PanickingCapture;
+    let pool = Pool::builder()
+        .worker_policy(NoWorkerPolicy)
+        .on_task(TaskEvents::CANCELLED, |_| {})
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    scheduler.spawn_and_forget(move || {
+        _ = &capture;
+    });
+
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = DropPool { pool: Some(pool) };
+        panic!("outer unwind");
+    }))
+    .unwrap_err();
+    assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+
+    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"queued fire-and-forget capture")
+    );
+}
+
+#[test]
 fn cancelled_task_hook_panic_poisons_during_outer_unwind() {
     struct DropPool {
         pool: Option<Pool>,
@@ -2741,6 +2786,25 @@ fn task_observer_destructor_panic_follows_worker_failure_boundary() {
 #[test]
 fn task_observer_finished_panic_poisons_after_result_delivery() {
     testing::with_watchdog(|| {
+        struct ResultWaker {
+            scheduler: Scheduler,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            rejected: Arc<AtomicBool>,
+            outer: Mutex<Option<Waker>>,
+        }
+
+        impl Wake for ResultWaker {
+            fn wake(self: Arc<Self>) {
+                self.events.lock().unwrap().push("result");
+                if catch_unwind(AssertUnwindSafe(|| self.scheduler.spawn(|| ()))).is_err() {
+                    self.rejected.store(true, Ordering::Release);
+                }
+                if let Some(outer) = self.outer.lock().unwrap().take() {
+                    outer.wake();
+                }
+            }
+        }
+
         struct FinishedPanicObserver;
 
         impl TaskObserver for FinishedPanicObserver {
@@ -2756,33 +2820,85 @@ fn task_observer_finished_panic_poisons_after_result_delivery() {
 
         let processors = SystemHardware::current().processors();
         let finished_calls = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let hook_rejected = Arc::new(AtomicBool::new(false));
+        let result_rejected = Arc::new(AtomicBool::new(false));
+        let scheduler_slot = Arc::new(Mutex::new(None::<Scheduler>));
+        let (poisoned, poison_arrival) = mpsc::channel();
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
+            .on_lifecycle({
+                let events = Arc::clone(&events);
+                move |event| {
+                    if matches!(event, LifecycleEvent::PoolPoisoned(_)) {
+                        events.lock().unwrap().push("poisoned");
+                        poisoned.send(()).unwrap();
+                    }
+                }
+            })
             .on_task(TaskEvents::FINISHED, {
                 let finished_calls = Arc::clone(&finished_calls);
+                let events = Arc::clone(&events);
+                let hook_rejected = Arc::clone(&hook_rejected);
+                let scheduler_slot = Arc::clone(&scheduler_slot);
                 move |_| {
                     finished_calls.fetch_add(1, Ordering::Relaxed);
+                    events.lock().unwrap().push("finished");
+                    let scheduler = scheduler_slot.lock().unwrap().as_ref().unwrap().clone();
+                    if catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).is_err() {
+                        hook_rejected.store(true, Ordering::Release);
+                    }
                 }
             })
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
+        scheduler_slot.lock().unwrap().replace(scheduler.clone());
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut handle = scheduler
+            .task()
+            .observe(FinishedPanicObserver)
+            .spawn(move || {
+                release_rx.recv().unwrap();
+                93
+            });
+        let wake = Arc::new(ResultWaker {
+            scheduler: scheduler.clone(),
+            events: Arc::clone(&events),
+            rejected: Arc::clone(&result_rejected),
+            outer: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&wake));
 
-        assert_eq!(
-            block_on(scheduler.task().observe(FinishedPanicObserver).spawn(|| 93)).unwrap(),
-            93
+        // Register `ResultWaker` before releasing the task so completion always runs the
+        // synchronous wake path rather than racing with an immediate `Poll::Ready`.
+        assert!(
+            Pin::new(&mut handle)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
         );
+        release_tx.send(()).unwrap();
+
+        let result = block_on(std::future::poll_fn(|cx| {
+            wake.outer.lock().unwrap().replace(cx.waker().clone());
+            Pin::new(&mut handle).poll(&mut Context::from_waker(&waker))
+        }));
+        assert_eq!(result.unwrap(), 93);
+        poison_arrival.recv().unwrap();
+        assert_eq!(*events.lock().unwrap(), ["finished", "result", "poisoned"]);
+        assert!(hook_rejected.load(Ordering::Acquire));
+        assert!(result_rejected.load(Ordering::Acquire));
         drop(pool);
 
         let payload = catch_unwind(AssertUnwindSafe(|| {
             scheduler.spawn(|| ());
         }))
         .unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             payload.downcast_ref::<&str>(),
-            Some(&"observer finished panic")
-        );
+            Some(&"observer finished panic" | &"worker pool is poisoned")
+        ));
         assert_eq!(finished_calls.load(Ordering::Relaxed), 1);
     });
 }

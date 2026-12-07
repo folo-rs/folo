@@ -103,37 +103,40 @@ pub(crate) enum WorkerTaskFailure<P> {
     },
 }
 
-/// Keeps preparation/execution infrastructure and capture destruction in separate
-/// unwind boundaries.
+/// Contains task execution and destruction in the worker's outer infrastructure boundary.
 // Returning the wrong execution outcome can strand lifecycle tests after all workers exit.
 #[cfg_attr(test, mutants::skip)]
 fn execute_task<P>(
-    mut task: ErasedTaskHandle,
+    task: ErasedTaskHandle,
     cleanup_runtime: Option<&PoolRuntime>,
     before_task: impl FnOnce() -> bool,
     stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
 ) -> Result<bool, WorkerTaskFailure<P>> {
+    let mut task = Some(task);
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if before_task() {
-            task.as_pin_mut().call();
+            let current = task
+                .as_mut()
+                .expect("execution retains the dequeued task until call completes");
+            current.as_pin_mut().call();
+            drop(
+                task.take()
+                    .expect("successful execution retains the task for the final drop"),
+            );
             true
         } else {
             false
         }
     })) {
-        Ok(true) => {
-            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(task))) {
-                let (publication, _) = stop_pool(PanicFailures::new(payload));
-                Err(WorkerTaskFailure::Execution(publication, None))
-            } else {
-                Ok(true)
-            }
-        }
+        Ok(true) => Ok(true),
         Ok(false) => {
             let handling_selected_failure =
                 cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
             let cleanup_runtime = cleanup_runtime.filter(|_| handling_selected_failure);
-            let cleanup = discard_task_after_failure(cleanup_runtime, task);
+            let cleanup = discard_task_after_failure(
+                cleanup_runtime,
+                task.expect("cancellation retains the dequeued task"),
+            );
             match cleanup {
                 Some(cleanup) => Err(WorkerTaskFailure::Cancellation {
                     cleanup,
@@ -152,10 +155,8 @@ fn execute_task<P>(
             // stop reason, determine ownership of this dequeued task's cleanup.
             let cleanup_runtime =
                 cleanup_runtime.filter(|runtime| selected_failure && runtime.is_poisoned());
-            Err(WorkerTaskFailure::Execution(
-                publication,
-                discard_task_after_failure(cleanup_runtime, task),
-            ))
+            let cleanup = task.and_then(|task| discard_task_after_failure(cleanup_runtime, task));
+            Err(WorkerTaskFailure::Execution(publication, cleanup))
         }
     }
 }

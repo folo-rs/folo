@@ -12,14 +12,11 @@ mod task;
 
 pub(crate) use lifecycle::LifecycleHook;
 pub use lifecycle::{GroupEvent, LifecycleEvent, PoolEvent, WorkerEvent};
-pub(crate) use observer::{
-    InlineTaskObserver, NoTaskObserver, TaskExecutionObserver, TaskObserverPanic,
-    wrap_observer_panic,
-};
+pub(crate) use observer::{InlineTaskObserver, NoTaskObserver, TaskExecutionObserver};
 pub use observer::{TaskObserver, TaskObserverEnd};
 pub(crate) use registry::{
     PoolHooks, PoolHooksConfig, RetainedLifecycleHook, RetainedTaskHook, TaskHookConfig,
-    TaskHookPanic, TaskHookSnapshot,
+    TaskHookSnapshot,
 };
 pub(crate) use task::TaskHook;
 pub use task::{TaskEvent, TaskEvents, TaskInfo, TaskKind, TaskOutcome, TaskPriority};

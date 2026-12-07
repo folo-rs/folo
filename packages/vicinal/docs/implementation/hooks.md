@@ -48,9 +48,9 @@ clean shutdown rejection.
   then invokes `on_task(Started)` and delegates execution through the concrete
   `TaskExecutionObserver`, which runs `observer.started(worker)`, holds `O::Guard<'_>` on the
   worker stack while `body.run()` and execution-time metric observation execute, and then releases
-  the guard. An observer or guard failure poisons the pool. `PendingCompletion` retains the joined
-  result or cancellation so terminal notification unwind cannot disconnect the result channel.
-  Any execution-time metric panic is held until after terminal observer and hook delivery.
+  the guard. An observer or guard failure poisons the pool. `PendingTerminalGuard` retains the
+  completed outcome and result while execution unwinds, so terminal notification still reaches
+  the joined result channel.
 * On drop (`PinnedDrop::drop`), if `body` is still `Some`:
   * If `admitted` is true, `ObservedTask` invokes `observer.finished(Cancelled)` and
     `on_task(Cancelled)` before `body.cancel()` delivers `Err(TaskError::cancelled(...))`.
@@ -110,11 +110,22 @@ pool is still live. Only then does registration capture and install the snapshot
 the group is exposed. A late registration after shutdown receives no snapshot, so hook release
 cannot make a constructor-created callback copy the incidental failure of registration.
 
-Terminal and cancellation cleanup detaches the final task-owned dispatch `Arc` under a caught
-boundary before delivering result completion or cancelling the body. This preserves the original
-callback-release-before-capture-release order while preventing a second hook-capture destructor
-panic from occurring during unwind from the result or cancellation destructor. Hook-publication
-cleanup also crosses a caught boundary before dispatch detachment.
+An observed task owns the single task-dispatch `Arc`. During execution, a stack-only
+`PendingTerminalGuard` keeps the completed outcome and result between the body and the remaining
+terminal callbacks without changing task storage on the successful path. The worker's top-level
+`worker_core::execute_task` unwind boundary catches execution, terminal delivery and task
+destruction together. If body execution completed before a later operation panics, the guard moves
+terminal state into the task during unwind. `ObservedTask`'s pinned drop then finishes observer
+and hook delivery, releases the dispatch and delivers completion. Each of these cold cleanup
+steps has its own caught boundary so one incidental panic cannot skip the remaining cleanup.
+The observer and hook publish failures through the same task-cleanup order used by cancellation.
+
+The successful path uses no `Arc` clone or callback wrapper panic markers. Tasks without a
+caller-provided observer retain no fake observer state;
+the generic observer's compile-time flag removes observer event construction and calls.
+Cancellation and rejection retain the same observer-to-hook-to-dispatch-to-body ordering.
+Terminal dispatch destruction occurs before result delivery or body cancellation, preserving
+callback-capture release as the earlier cleanup operation.
 Called `PoolStopped` failures poison the pool, including while another shutdown action is
 unwinding. Final hook-capture destruction retains its existing release behavior: outside another
 unwind, shutdown claims and propagates it; during an outer unwind, its panic follows Rust's normal
@@ -125,9 +136,10 @@ An RAII shutdown release guard completes hook detachment if another shutdown act
 Failed construction releases `thread_init`, then releases hooks through the build-error boundary;
 `PoolInner::drop()` acts as a final safety net.
 
-Vicinal catches infrastructure panics only to perform required ownership and synchronization
-cleanup before re-propagating or retaining them. It never suppresses a naturally occurring second
-panic; Rust's normal double-panic behavior remains in effect.
+Vicinal catches infrastructure panics at the highest boundary that can perform required ownership
+and synchronization cleanup. Cold pinned-drop steps use narrow boundaries to finish all remaining
+terminal delivery. Vicinal never suppresses a naturally occurring second panic; Rust's normal
+double-panic behavior remains in effect.
 
 ## Group registration and worker readiness
 

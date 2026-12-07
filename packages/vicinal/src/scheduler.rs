@@ -672,7 +672,7 @@ impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
     fn drop(&mut self) {
         if let Some(observer) = self.observer.take()
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                self.scheduler.inner.runtime.run_observation_finished(
+                PoolRuntime::run_observation_finished(
                     InlineTaskObserver::new(observer),
                     TaskObserverEnd::NotAdmitted,
                 );
@@ -706,16 +706,13 @@ struct PreparedObservedSubmission<F, O: TaskObserver> {
     task: Option<F>,
     // Retained until the task wrapper can own it inline or reports `NotAdmitted`.
     observer: Option<O>,
-    // Reports `NotAdmitted` and releases the concrete observer on every rejection path.
-    runtime: Arc<PoolRuntime>,
 }
 
 impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
-    fn new(task: F, observer: O, runtime: &Arc<PoolRuntime>) -> Self {
+    fn new(task: F, observer: O, _runtime: &Arc<PoolRuntime>) -> Self {
         Self {
             task: Some(task),
             observer: Some(observer),
-            runtime: Arc::clone(runtime),
         }
     }
 
@@ -761,7 +758,7 @@ impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
         let Some(observer) = self.observer.take() else {
             return;
         };
-        self.runtime.run_observation_finished(
+        PoolRuntime::run_observation_finished(
             InlineTaskObserver::new(observer),
             TaskObserverEnd::NotAdmitted,
         );

@@ -433,28 +433,7 @@ fn invoke_task_hook<'a>(
     _pool_name: &'a str,
     build_event: impl FnOnce() -> TaskEvent<'a>,
 ) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-        (hook.0)(build_event());
-    })) {
-        std::panic::resume_unwind(Box::new(TaskHookPanic::new(payload)));
-    }
-}
-
-/// Marks a task-hook panic so cleanup owners can expose its original payload.
-pub(crate) struct TaskHookPanic(Box<dyn std::any::Any + Send>);
-
-impl TaskHookPanic {
-    pub(crate) fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
-        Self(payload)
-    }
-
-    pub(crate) fn payload(&self) -> &Box<dyn std::any::Any + Send> {
-        &self.0
-    }
-
-    pub(crate) fn into_payload(self) -> Box<dyn std::any::Any + Send> {
-        self.0
-    }
+    (hook.0)(build_event());
 }
 
 #[cfg(test)]

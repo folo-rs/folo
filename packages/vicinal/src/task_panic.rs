@@ -8,7 +8,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use tracing::error;
 
-use crate::hooks::{TaskHookPanic, TaskObserverPanic};
 use crate::{PoolRuntime, TASK_LOG_TARGET};
 
 // Ordinary payload chains require at most a few attempts. This finite budget prevents a
@@ -152,19 +151,6 @@ impl PanicFailures {
         self.secondary.append(&mut later.secondary);
     }
 
-    /// Moves the original panic out without dropping the remaining owned failures.
-    pub(crate) fn take_primary(&mut self) -> Box<dyn Any + Send> {
-        self.primary
-            .take()
-            .expect("a failure owner keeps its primary payload until extraction")
-    }
-
-    /// Reconstructs ownership around an already-extracted primary and retained secondaries.
-    pub(crate) fn with_primary(mut self, primary: Box<dyn Any + Send>) -> Self {
-        self.primary = Some(primary);
-        self
-    }
-
     /// Lets diagnostics fail independently of the remaining cleanup work.
     pub(crate) fn record_diagnostic(&mut self, diagnostic: impl FnOnce()) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(diagnostic)) {
@@ -240,11 +226,7 @@ impl Drop for TaskPanic {
 
 /// Extracts a human-readable message from the usual `&str` and `String` panic payloads.
 pub(crate) fn extract_panic_message(payload: &Box<dyn Any + Send>) -> String {
-    if let Some(failure) = payload.downcast_ref::<TaskObserverPanic>() {
-        extract_panic_message(failure.payload())
-    } else if let Some(failure) = payload.downcast_ref::<TaskHookPanic>() {
-        extract_panic_message(failure.payload())
-    } else if let Some(message) = payload.downcast_ref::<&str>() {
+    if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
@@ -375,16 +357,6 @@ mod tests {
         let message = extract_panic_message(&payload);
 
         assert_eq!(message, "unknown panic payload");
-    }
-
-    #[test]
-    fn extract_panic_message_unwraps_callback_markers() {
-        let observer: Box<dyn Any + Send> =
-            Box::new(TaskObserverPanic::new(Box::new("observer marker cause")));
-        let hook: Box<dyn Any + Send> = Box::new(TaskHookPanic::new(Box::new("hook marker cause")));
-
-        assert_eq!(extract_panic_message(&observer), "observer marker cause");
-        assert_eq!(extract_panic_message(&hook), "hook marker cause");
     }
 
     #[test]

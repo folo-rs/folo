@@ -1,6 +1,5 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
-use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -20,7 +19,7 @@ use new_zealand::nz;
 use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::Pool;
-use vicinal::hooks::{TaskEvent, TaskEvents};
+use vicinal::hooks::TaskEvents;
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -50,11 +49,6 @@ const WORK_SEED: u32 = 42;
 /// Standard LCG parameters provide inexpensive deterministic arithmetic.
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
-
-thread_local! {
-    /// Counts completed hooked tasks locally to each worker to avoid shared hot-path state.
-    static FINISHED_HOOK_TASKS: Cell<usize> = const { Cell::new(0) };
-}
 
 /// Selects the worker topology used by the task-hook scaling scenarios.
 #[derive(Clone, Copy, Debug)]
@@ -844,10 +838,6 @@ fn task_hook_scaling(
         let task_count = HOOK_TASKS_PER_WORKER
             .checked_mul(worker_count)
             .expect("bounded benchmark workloads fit in usize");
-        // Each worker executes one gate followed by its fixed measured payload.
-        let finished_tasks_per_worker = HOOK_TASKS_PER_WORKER
-            .checked_add(1)
-            .expect("one gate fits alongside the per-worker payload");
         let finished = Arc::new(Barrier::new(
             worker_count
                 .checked_add(1)
@@ -861,25 +851,8 @@ fn task_hook_scaling(
                     scale,
                     producer: producer.clone(),
                 })
-                .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, {
-                    let finished = Arc::clone(&finished);
-                    move |event| {
-                        black_box(event);
-                        if let TaskEvent::Finished { .. } = event {
-                            FINISHED_HOOK_TASKS.with(|count| {
-                                let next = count
-                                    .get()
-                                    .checked_add(1)
-                                    .expect("one worker's hook count fits in usize");
-                                if next == finished_tasks_per_worker {
-                                    count.set(0);
-                                    finished.wait();
-                                } else {
-                                    count.set(next);
-                                }
-                            });
-                        }
-                    }
+                .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, |event| {
+                    black_box(event);
                 })
                 .build()
                 .unwrap();
@@ -892,6 +865,7 @@ fn task_hook_scaling(
             let scheduler = pool.scheduler();
             let mut handles = Vec::with_capacity(task_count);
             let mut gate_handles = Vec::with_capacity(worker_count);
+            let mut sentinel_handles = Vec::with_capacity(worker_count);
 
             b.iter_custom(|iterations| {
                 let mut elapsed = Duration::ZERO;
@@ -920,21 +894,26 @@ fn task_hook_scaling(
                     for _ in 0..task_count {
                         handles.push(scheduler.spawn(|| black_box(WORK_SEED)));
                     }
+                    for _ in 0..worker_count {
+                        sentinel_handles.push(scheduler.spawn({
+                            let finished = Arc::clone(&finished);
+                            move || finished.wait()
+                        }));
+                    }
 
                     let start = Instant::now();
                     // The barrier releases all gates as one cohort. All producer-side submission
                     // overhead stays unmeasured.
                     release.wait();
 
-                    // Each worker reaches the barrier once, inside its final Finished hook.
-                    // This avoids serially polling or dropping task handles during measurement.
+                    // One sentinel per worker closes measurement after all preceding tasks.
                     finished.wait();
                     elapsed = elapsed
                         .checked_add(start.elapsed())
                         .expect("benchmark elapsed time fits in Duration");
 
-                    // The last hooks finish after the rendezvous. Result delivery and handle
-                    // destruction remain outside timing.
+                    // Payload result delivery completes before the rendezvous. Consuming payload
+                    // handles and awaiting gate and sentinel handles remain outside timing.
                     #[expect(
                         clippy::iter_with_drain,
                         reason = "the benchmark reuses one handle allocation across batches"
@@ -948,6 +927,13 @@ fn task_hook_scaling(
                         reason = "the benchmark reuses one handle allocation across rounds"
                     )]
                     for handle in gate_handles.drain(..) {
+                        block_on(handle).unwrap();
+                    }
+                    #[expect(
+                        clippy::iter_with_drain,
+                        reason = "the benchmark reuses one handle allocation across rounds"
+                    )]
+                    for handle in sentinel_handles.drain(..) {
                         block_on(handle).unwrap();
                     }
                 }
