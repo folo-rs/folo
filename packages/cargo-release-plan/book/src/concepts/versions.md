@@ -128,24 +128,35 @@ Unsupported procedural-macro members are excluded from direct comparison after g
 selection, so a macro implementation change can still select the public facade.
 All publishable packages remain in dependency-first semantic assessment.
 
-A **public origin** is a workspace package defining types exposed by another
-package's public API, directly or through another exposed owner's API. Its
-incompatible version movement requires an incompatible release of the exposing
-package too. This is based on the version relationship, not a guess that the
-particular exposed types were unaffected.
+A **public origin** is a workspace defining package identified conservatively
+from another package's `allowed_external_types` declaration, directly or through
+an exposed owner's declaration. Its incompatible version movement requires an
+incompatible release of an anchored package whose origin list contains it.
+A package without a comparison anchor instead follows the first-publication
+[handling](../operations/first-publication.md); the planner has no prior version
+to compare for origin propagation.
 
-Exposure comes from each package's externally verified
-`allowed_external_types` declarations. Defining crate names can differ from the
-direct dependency through which a type is re-exported. The declarations are
-followed transitively through the defining packages, reachable through normal
-workspace dependencies. Sharing a third package's origin does not make a
-dependency's own types part of the consumer's API.
+The origin list is a conservative propagation input, not an item-level account
+of the package's public API. The externally verified declarations name permitted
+external types, and the tool follows their whole lists transitively through
+defining packages reachable through normal workspace dependencies. Defining crate
+names can differ from the direct dependency through which a type is re-exported.
+Sharing a third package's origin does not make a dependency's own types part of
+the consumer's API.
 
 Private implementation packages do not interrupt breaking-change propagation.
 A re-exported type can expose another dependency through its methods without
 the outer library's allow-list enumerating every such type. Following the defining implementation package's own allow-list preserves that
 consumer contract. Using its whole allow-list can propagate changes from unrelated
 items, and exact-version groups can move an unaffected public member.
+
+External crates are not public origins. A permitted `windows` type, for example,
+still requires independent facade analysis. Reachability through actual exported
+methods, trait implementations, bounds, generics and associated types determines
+whether the changed external identity is part of a supported contract. An internal
+`pub` benchmark helper covered by an implementation package's allow-list does not
+establish facade exposure by itself. Assess its observable promises and released
+content without inventing a public break; uncertainty remains explicit.
 
 Inference or method-call ambiguity introduced by coexisting dependency versions'
 trait implementations is intentionally considered nonbreaking. Implementation

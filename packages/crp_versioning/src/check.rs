@@ -348,17 +348,15 @@ fn render_workspace_diagnostics(
             if !releases_breaking_change(broken) {
                 continue;
             }
-            // A semver-incompatible release changes the identity of the dependency's types for
-            // consumers, so a package re-exporting them cannot stay compatible: a consumer
-            // holding the older dependency can no longer hand its types to this package. That
-            // holds however unrelated the dependency's own breaking change was to the exposed
-            // items, so it is decided from the version move rather than from the diff.
+            // Public origins conservatively follow whole allow-lists, so an incompatible origin
+            // release forces propagation even when the breaking diff is unrelated to a particular
+            // permitted item. The report does not provide an item-level exposure path.
             // Ref: packages/cargo-release-plan/docs/design.md, "Public dependencies".
             let anchor = broken.anchor().expect(
                 "only a package that releases a breaking change reaches here, which requires an anchor to compare against",
             );
             let text = format!(
-                "{}: exposes types from defining package {} directly or through an exposed owner's API and must release a breaking change of its own, because {} moves from {} to an incompatible {}. {}",
+                "{}: has allow-list-derived public origin {} and must release a breaking change of its own under the public-origin propagation rule, because {} moves from {} to an incompatible {}. {}",
                 quote_path(&package.name),
                 quote_path(origin),
                 quote_path(origin),
@@ -978,11 +976,10 @@ mod tests {
         }
     }
 
-    /// A package exposing a dependency that breaks must break too.
+    /// A package with an allow-list-derived public origin that breaks must break too.
     ///
-    /// The dependency's incompatible release changes the identity of the types this package
-    /// re-exports, so staying on a compatible version would publish a contract its consumers
-    /// cannot satisfy.
+    /// The whole allow-list is deliberately conservative, so the rule does not require an
+    /// item-level exposure path to propagate an incompatible origin release.
     #[test]
     fn a_public_dependency_releasing_a_breaking_change_forces_one_on_its_dependent() {
         // `lib` moves 1.1.0 -> 2.0.0, which is incompatible.
@@ -1003,9 +1000,14 @@ mod tests {
         );
 
         assert!(
-            text.contains("must release a breaking change of its own"),
+            text.contains("has allow-list-derived public origin lib"),
             "{text}"
         );
+        assert!(
+            text.contains("under the public-origin propagation rule"),
+            "{text}"
+        );
+        assert!(!text.contains("exposes types from"), "{text}");
     }
 
     /// The same dependency does not force anything when it is not publicly exposed.

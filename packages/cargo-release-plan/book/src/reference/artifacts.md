@@ -97,10 +97,12 @@ Changed entries distinguish:
 | `lockfile` | Changed binary installation dependency identity. |
 
 Dependencies record `name`, `req` and `exact_pin`. `public_origins` is the sorted
-set of defining workspace package names exposed directly or through another
-exposed owner's API. It is independent of the dependency paths supplying the
-types and is required even when empty. `consumer_contract` is true for a library
-offering a supported API for direct consumers, rather than declaring `private-api = true`.
+set of defining workspace package names derived conservatively from whole
+`allowed_external_types` declarations, directly or transitively through another
+listed owner. It is independent of the dependency paths supplying the types and
+is not an item-level inventory proving which types the supported API reaches. It
+is required even when empty. `consumer_contract` is true for a library offering
+a supported API for direct consumers, rather than declaring `private-api = true`.
 `proc_macro` independently records Cargo's procedural-macro library target kind.
 Both booleans are required. A public macro can have both true while remaining unsupported
 for direct comparison. Neither flag removes semantic, dependency or publication obligations.

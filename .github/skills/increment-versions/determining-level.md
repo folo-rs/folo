@@ -52,6 +52,17 @@ through exported items, not only the names in `pub use`. A facade's unchanged so
 or report status does not prove that its dependency-supplied API is unchanged.
 Use source changes, documented promises and relevant consumer tests.
 
+Treat `allowed_external_types` as a permission list, not as an inventory of the
+facade's reachable API. A private implementation may list a type for an internal
+`pub` benchmark helper without exposing that helper through the supported facade.
+Inspect the actual exported items and their methods, trait implementations, bounds,
+generics and associated types to decide whether the changed identity is reachable.
+If it is reachable from a supported contract, assess the resulting break normally.
+If it is only in an unexposed implementation helper, choose the impact from the
+affected promises and released content; use `patch` when no stronger effect applies.
+Do not invent a public break from the allow-list alone. State any remaining
+uncertainty explicitly.
+
 The checker has a [cross-crate limitation](https://github.com/obi1kenobi/cargo-semver-checks/issues/638):
 dependency definitions are not fully present in a facade's rustdoc JSON. A passing facade
 comparison therefore does not establish compatibility of those definitions.
@@ -108,17 +119,23 @@ features disabled loses the item. Removing a feature is breaking when it withdra
 or public items a consumer could reach. Adding a new opt-in feature is not breaking; it is a
 compatible capability.
 
-A package also takes `breaking` when a defining package in its `public_origins`
-releases an incompatible version, whatever its own diff shows. This report field
-follows verified allow-list declarations transitively through exposed owners,
-including private implementation packages. It does not attribute the identity of
-every dependency transporting those types.
+An anchored package also takes `breaking` when a defining package in its
+`public_origins` releases an incompatible version, whatever its own diff shows.
+This conservative, transitive field is built from whole workspace-package
+`allowed_external_types` lists, including private implementation packages. It
+over-approximates item-level exposure deliberately: an incompatible listed origin
+propagates even when its breaking source change touches an unrelated item. Do not
+weaken or bypass this workspace-origin rule. For a package with no comparison
+anchor, the planner has no prior version to compare, so do not assign this
+propagated impact; follow the [first-publication handling](#no-increment) instead.
 
-An incompatible origin version changes the identity of its types for consumers,
-even when its breaking source change touches an unrelated item. Conversely,
-sharing a compatible third package's types does not make an unrelated dependency
-break propagate. Use the report's origins rather than inferring public exposure
-from ordinary dependency edges.
+This propagation does not inspect an item-level facade path and does not include
+external defining crates. For example, a `windows` entry is not a `public_origins`
+entry because `windows` is external to the workspace. Assess an external identity
+change independently by tracing actual reachability through the supported facade.
+The presence of an allow-list entry alone is not proof that the identity is exposed.
+Use the report's origins rather than inferring workspace-origin propagation from
+ordinary dependency edges or version requirements.
 
 Inference or method-call ambiguity caused solely by coexisting dependency versions'
 trait implementations is intentionally considered nonbreaking. This exception does

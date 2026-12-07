@@ -303,9 +303,9 @@ impl<'a> Proposal<'a> {
                 {
                     verbose.note(|| {
                         format!(
-                            "Package {} is raised to semantic impact 'breaking' because its public \
-                             API exposes defining package {} directly or through an exposed \
-                             owner's API, whose resolved version {} is incompatible with anchor {}.",
+                            "Package {} is raised to semantic impact 'breaking' because its \
+                             allow-list-derived public origin {} has resolved version {}, which \
+                             is incompatible with anchor {}.",
                             quote_path(name),
                             quote_path(origin),
                             versions
@@ -492,9 +492,9 @@ struct InsufficientIncrement {
     minimum: Version,
 }
 
-/// Finished proposals obey the release gate's public dependency compatibility requirement.
+/// Finished proposals obey the release gate's public-origin propagation requirement.
 #[ohno::error]
-#[display("package {} does not release the breaking change required by its public dependency", package.quoted())]
+#[display("package {} does not release the breaking change required by a public-origin propagation rule", package.quoted())]
 struct UnpropagatedPublicDependency {
     package: String,
 }
@@ -502,12 +502,28 @@ struct UnpropagatedPublicDependency {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::sync::Mutex;
+
     use serde_json::json;
 
     use super::*;
     use crate::propose::tests::{
         assert_versions, depends, entries, generate, helper, needs, package, report,
     };
+
+    /// Captures verbose proposal notes without consulting a process output stream.
+    #[derive(Debug, Default)]
+    struct Recording {
+        /// Serialized text preserves each complete diagnostic produced by the proposal.
+        text: Mutex<String>,
+    }
+
+    impl crp_diag::DiagnosticSink for Recording {
+        fn write(&self, text: &str) -> std::io::Result<()> {
+            self.text.lock().unwrap().push_str(text);
+            Ok(())
+        }
+    }
 
     #[test]
     fn proposal_publication_orders_acquisition_and_cleans_failed_writes() {
@@ -668,6 +684,7 @@ mod tests {
 
     #[test]
     fn verbose_public_propagation_explains_the_dependency_anchor() {
+        let recording = Recording::default();
         let report = report(
             vec![
                 depends(package("app", "1.0.0", Some("1.0.0")), "lib", true),
@@ -681,13 +698,23 @@ mod tests {
             .public_impacts(
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                Verbose::new(true, &crp_diag::Discard),
+                Verbose::new(true, &recording),
             )
             .unwrap();
         assert_eq!(
             impacts,
             BTreeMap::from([("app".to_owned(), SemanticImpact::Breaking)])
         );
+        let text = recording.text.lock().unwrap();
+        assert!(
+            text.contains("allow-list-derived public origin lib"),
+            "{text}"
+        );
+        assert!(
+            text.contains("resolved version 2.0.0, which is incompatible with anchor 1.0.0"),
+            "{text}"
+        );
+        assert!(!text.contains("public API exposes"), "{text}");
     }
 
     #[test]
