@@ -71,10 +71,10 @@ growth fails. It has no configured maximum. Once a worker enters
 
 A policy can configure a worker with `Worker::on_update(callback)`. This builder method takes
 a `FnMut()` callback and returns the worker. The callback runs on the worker's own thread and
-applies the policy's current state, first on entry to `run()` before the
-application's `thread_init`, and again when the group has a pending update. For example, a
-policy can pin the calling thread to the processors in a shared set. The pool does not need
-to understand the state or what the callback does with it.
+applies the policy's current state, first after any in-progress policy binding completes
+successfully and before the application's `thread_init`, and again when the group has a pending
+update. For example, a policy can pin the calling thread to the processors in a shared set. The
+pool does not need to understand the state or what the callback does with it.
 
 The policy changes its state first, then calls `WorkerGroup::enqueue_update()`. This wakes idle
 workers and asks each worker with a callback to refresh before it starts another task. It does

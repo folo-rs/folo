@@ -57,10 +57,14 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
     }));
 }
 
-/// Marker-wrapped hook failures retain their string cause in cleanup diagnostics.
+/// The first infrastructure diagnostic retains the hook panic's string cause.
 pub(crate) fn wrapped_hook_cleanup(capture: &TracingCapture) {
     let first_entry = capture.snapshot().len();
     let pool = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
         .worker_policy(WorkersPerProcessor::new(nz!(1)))
         .on_task(TaskEvents::ADMITTED, |_| panic!("wrapped hook cause"))
         .build()

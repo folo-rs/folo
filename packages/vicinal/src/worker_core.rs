@@ -132,11 +132,14 @@ fn execute_task<P>(
         Ok(false) => {
             let handling_selected_failure =
                 cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
-            let cleanup_runtime = cleanup_runtime.filter(|_| handling_selected_failure);
-            let cleanup = discard_task_after_failure(
-                cleanup_runtime,
-                task.expect("cancellation retains the dequeued task"),
-            );
+            let task = task.expect("cancellation retains the dequeued task");
+            let cleanup = if handling_selected_failure {
+                discard_task_after_failure(cleanup_runtime, task)
+            } else {
+                panic::catch_unwind(AssertUnwindSafe(|| drop(task)))
+                    .err()
+                    .map(PanicFailures::new)
+            };
             match cleanup {
                 Some(cleanup) => Err(WorkerTaskFailure::Cancellation {
                     cleanup,
