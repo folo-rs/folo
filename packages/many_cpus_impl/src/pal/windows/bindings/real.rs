@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
     GetMaximumProcessorCount, GetMaximumProcessorGroupCount, GetNumaHighestNodeNumber,
     GetThreadGroupAffinity,
 };
-use windows::core::{BOOL, HRESULT, PCWSTR, Result, s, w};
+use windows::core::{BOOL, PCWSTR, Result, s, w};
 
 use crate::pal::windows::Bindings;
 
@@ -518,7 +518,7 @@ fn supports_numa_node_ex() -> bool {
     matches!(
         result,
         Err(error)
-            if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+            if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
                 && required_length != 0
     )
 }
