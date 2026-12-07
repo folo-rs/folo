@@ -22,7 +22,7 @@ use crate::hooks::{TaskOutcome, WorkerEvent};
 /// infrastructure-failure boundary at the invoking task operation. A second incidental panic
 /// during unwinding uses Rust's normal double-panic behavior and can terminate the process.
 /// Dropping the observed task builder without spawning also reports
-/// [`TaskObserverEnd::NotAdmitted`]. If that callback causes the first pool failure outside an
+/// [`TaskCompletion::NotAdmitted`]. If that callback causes the first pool failure outside an
 /// existing unwind, the drop propagates its panic. During an existing unwind, the pool records
 /// the first failure instead. Later callback failures do not replace the first failure.
 pub trait TaskObserver: Send + 'static {
@@ -43,16 +43,16 @@ pub trait TaskObserver: Send + 'static {
 
     /// Invoked once when the task reaches its terminal disposition.
     ///
-    /// Runs on the worker thread for [`TaskObserverEnd::Returned`] and
-    /// [`TaskObserverEnd::Panicked`], or on whichever thread drains or rejects the task for
-    /// [`TaskObserverEnd::Cancelled`] and [`TaskObserverEnd::NotAdmitted`].
-    fn finished(self, outcome: TaskObserverEnd);
+    /// Runs on the worker thread for [`TaskCompletion::Returned`] and
+    /// [`TaskCompletion::Panicked`], or on whichever thread drains or rejects the task for
+    /// [`TaskCompletion::Cancelled`] and [`TaskCompletion::NotAdmitted`].
+    fn finished(self, outcome: TaskCompletion);
 }
 
 /// Terminal disposition reported to [`TaskObserver::finished`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
-pub enum TaskObserverEnd {
+pub enum TaskCompletion {
     /// The task was never admitted into a queue (for example, due to shutdown or poisoning).
     NotAdmitted,
 
@@ -66,7 +66,7 @@ pub enum TaskObserverEnd {
     Panicked,
 }
 
-impl From<TaskOutcome> for TaskObserverEnd {
+impl From<TaskOutcome> for TaskCompletion {
     #[inline]
     fn from(outcome: TaskOutcome) -> Self {
         match outcome {
@@ -85,7 +85,7 @@ pub(crate) trait TaskExecutionObserver: Send + 'static {
     fn run_started<R>(&mut self, worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R;
 
     /// Reports a terminal outcome once.
-    fn finished(self, outcome: TaskObserverEnd);
+    fn finished(self, outcome: TaskCompletion);
 }
 
 /// Stores a caller-provided observer inline in a task's pooled storage.
@@ -110,7 +110,7 @@ impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
         body()
     }
 
-    fn finished(self, outcome: TaskObserverEnd) {
+    fn finished(self, outcome: TaskCompletion) {
         TaskObserver::finished(self.observer, outcome);
     }
 }
@@ -125,7 +125,7 @@ impl TaskExecutionObserver for NoTaskObserver {
         body()
     }
 
-    fn finished(self, _outcome: TaskObserverEnd) {}
+    fn finished(self, _outcome: TaskCompletion) {}
 }
 
 #[cfg(test)]
@@ -142,7 +142,7 @@ mod tests {
     use crate::hooks::PoolHooksConfig;
     use crate::worker_policy::WorkerGroups;
 
-    assert_impl_all!(TaskObserverEnd: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(TaskCompletion: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 
     #[test]
     fn guard_double_panic_keeps_natural_behavior() {
@@ -166,7 +166,7 @@ mod tests {
                 PanickingGuard
             }
 
-            fn finished(self, _outcome: TaskObserverEnd) {}
+            fn finished(self, _outcome: TaskCompletion) {}
         }
 
         let mut observer = InlineTaskObserver::new(GuardObserver {

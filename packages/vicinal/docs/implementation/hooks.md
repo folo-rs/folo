@@ -17,7 +17,7 @@ dropping a cloned callback.
   It retains the selected group's dispatch state before `enqueue_result`, then emits
   `TaskEvent::Admitted` directly after admission succeeds so concurrent shutdown cannot detach
   the registration in between.
-* A post-admission task event (`STARTED`, `FINISHED`, or `CANCELLED`) or a caller-provided task
+* A post-admission task event (`STARTED`, `COMPLETED`, or `CANCELLED`) or a caller-provided task
   observer makes `Scheduler` wrap the body in `ObservedTask<B, O>`. The concrete observer is
   stored inline with the body inside one heterogeneous slot allocated from the selected worker
   group's `plurality::MultiPool`, preserving static dispatch. See [task storage] for the allocation
@@ -72,11 +72,12 @@ callback failures are discarded. Observer destructor panics remain subject to th
 operation's established cleanup boundary rather than being treated as another called observer
 method.
 
-Normal task-body panics become `TaskObserverEnd::Panicked` inside the observed body. Panics from
-called observer methods remain infrastructure failures. Observer and guard destructor panics
-retain the cleanup boundary's established infrastructure behavior. If a guard fails after body
-execution, the wrapper records the body's outcome and still delivers `observer.finished(Returned | Panicked)`
-from task cleanup. A second panic during that unwind uses Rust's normal double-panic behavior.
+Normal task-body panics become `TaskOutcome::Panicked` inside the observed body and convert to
+`TaskCompletion::Panicked` for observer delivery. Panics from called observer methods remain
+infrastructure failures. Observer and guard destructor panics retain the cleanup boundary's
+established infrastructure behavior. If a guard fails after body execution, the wrapper records
+the body's outcome and still delivers `observer.finished(Returned | Panicked)` from task cleanup.
+A second panic during that unwind uses Rust's normal double-panic behavior.
 
 ## Panic routing and callback release
 
@@ -155,10 +156,10 @@ Scopes normally use thread-local storage; when that storage is unavailable durin
 teardown, the registry holds per-thread scopes until selection finishes. Both paths release
 their storage before invoking callbacks.
 Each group tracks completion of its `GroupAdded` notification with a condition variable;
-workers wait on that gate before emitting `WorkerReady`, and `WorkerGroupState::signal_shutdown`
+workers wait on that gate before emitting `WorkerJoined`, and `WorkerGroupState::signal_shutdown`
 wakes waiting workers so dropping the pool from inside `GroupAdded` exits cleanly without
 deadlock. Consequently, a selection that adds a group must return before waiting for that group's
-`WorkerReady`; waiting inside `select_group` cannot complete because the deferred callback itself
+`WorkerJoined`; waiting inside `select_group` cannot complete because the deferred callback itself
 does not run until the selection returns. Pools without a lifecycle hook bypass both the
 thread-local deferral scope and the worker gate.
 

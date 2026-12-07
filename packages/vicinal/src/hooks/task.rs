@@ -16,7 +16,7 @@ pub(crate) type TaskHook = AssertUnwindSafe<Arc<dyn Fn(TaskEvent<'_>) + Send + S
 /// Per-task lifecycle transition reported to [`PoolBuilder::on_task`](crate::PoolBuilder::on_task).
 ///
 /// Additional event variants may be added in future versions; match expressions should handle
-/// unknown variants. Only Vicinal constructs the `Started` and `Finished` variants; match their
+/// unknown variants. Only Vicinal constructs the `Started` and `Completed` variants; match their
 /// fields with `..` to allow for additional metadata.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -57,11 +57,11 @@ pub enum TaskEvent<'a> {
     /// fn event<'a>(
     ///     task: TaskInfo<'a>, worker: WorkerEvent<'a>, outcome: TaskOutcome,
     /// ) -> TaskEvent<'a> {
-    ///     TaskEvent::Finished { task, worker, outcome }
+    ///     TaskEvent::Completed { task, worker, outcome }
     /// }
     /// ```
     #[non_exhaustive]
-    Finished {
+    Completed {
         /// Metadata for the task.
         task: TaskInfo<'a>,
         /// Metadata for the executing worker.
@@ -95,13 +95,13 @@ impl TaskEvents {
     pub const STARTED: Self = Self(1 << 1);
 
     /// Worker finished executing the task closure (returned or panicked).
-    pub const FINISHED: Self = Self(1 << 2);
+    pub const COMPLETED: Self = Self(1 << 2);
 
     /// Admitted task was cancelled before its closure began executing.
     pub const CANCELLED: Self = Self(1 << 3);
 
-    /// All terminal task events ([`Self::FINISHED`] and [`Self::CANCELLED`]).
-    pub const TERMINAL: Self = Self(Self::FINISHED.0 | Self::CANCELLED.0);
+    /// All terminal task events ([`Self::COMPLETED`] and [`Self::CANCELLED`]).
+    pub const TERMINAL: Self = Self(Self::COMPLETED.0 | Self::CANCELLED.0);
 
     /// All task events.
     pub const ALL: Self = Self(Self::ADMITTED.0 | Self::STARTED.0 | Self::TERMINAL.0);
@@ -175,17 +175,6 @@ impl TaskPriority {
     }
 }
 
-/// Result-delivery mode of a submitted task.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum TaskKind {
-    /// Submitted with a [`JoinHandle`](crate::JoinHandle) to observe the result.
-    Joined,
-
-    /// Submitted without a result channel (`*_and_forget`).
-    FireAndForget,
-}
-
 /// Execution outcome of a task that started running on a worker.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -203,21 +192,14 @@ pub struct TaskInfo<'a> {
     pool_name: &'a str,
     group_id: WorkerGroupId,
     priority: TaskPriority,
-    kind: TaskKind,
 }
 
 impl<'a> TaskInfo<'a> {
-    pub(crate) fn new(
-        pool_name: &'a str,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) -> Self {
+    pub(crate) fn new(pool_name: &'a str, group_id: WorkerGroupId, priority: TaskPriority) -> Self {
         Self {
             pool_name,
             group_id,
             priority,
-            kind,
         }
     }
 
@@ -241,13 +223,6 @@ impl<'a> TaskInfo<'a> {
     pub fn priority(&self) -> TaskPriority {
         self.priority
     }
-
-    /// Whether the task was submitted with a [`JoinHandle`](crate::JoinHandle) or fire-and-forget.
-    #[must_use]
-    #[inline]
-    pub fn kind(&self) -> TaskKind {
-        self.kind
-    }
 }
 
 #[cfg(test)]
@@ -261,7 +236,6 @@ mod tests {
 
     assert_impl_all!(TaskEvents: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(TaskPriority: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
-    assert_impl_all!(TaskKind: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(TaskOutcome: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(TaskInfo<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(TaskEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
@@ -272,14 +246,14 @@ mod tests {
         assert!(mask.is_empty());
         assert!(!mask.contains(TaskEvents::ADMITTED));
 
-        mask |= TaskEvents::ADMITTED | TaskEvents::FINISHED;
+        mask |= TaskEvents::ADMITTED | TaskEvents::COMPLETED;
         assert!(!mask.is_empty());
         assert!(mask.contains(TaskEvents::ADMITTED));
-        assert!(mask.contains(TaskEvents::FINISHED));
+        assert!(mask.contains(TaskEvents::COMPLETED));
         assert!(!mask.contains(TaskEvents::STARTED));
         assert!(!mask.contains(TaskEvents::CANCELLED));
         assert!(TaskEvents::ALL.contains(TaskEvents::TERMINAL));
-        assert!(TaskEvents::TERMINAL.contains(TaskEvents::FINISHED));
+        assert!(TaskEvents::TERMINAL.contains(TaskEvents::COMPLETED));
         assert!(TaskEvents::TERMINAL.contains(TaskEvents::CANCELLED));
     }
 }

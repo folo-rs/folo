@@ -18,7 +18,7 @@ readiness or a reservation. Worker participation remains the separate metric exp
 worker lifecycle handshake.
 
 `Worker::run()` enters pool participation, waits for policy binding to return, runs the optional policy update and the application's
-initializer, emits `WorkerReady`, then enters the worker loop. Only construction waits for
+initializer, emits `WorkerJoined`, then enters the worker loop. Only construction waits for
 binding-time initialization or cancellation, whether or not the caller supplied an eager
 selection. Shutdown waits for participating workers to leave `run()`, not for their policy-owned
 OS threads to exit.
@@ -69,7 +69,7 @@ under this mutex.
 Eager binding first seeds every selected
 group's permitted processor set, then reserves and starts every selected worker. The builder
 closes the binding reservation phase after `WorkerPolicy::bind()` returns and waits for each
-reservation to reach the end of `thread_init()` (and `WorkerReady`) or be cancelled by dropping
+reservation to reach the end of `thread_init()` (and `WorkerJoined`) or be cancelled by dropping
 the unrun `Worker`.
 Callbacks can overlap across groups. A callback panic stops all groups and ends the reservation
 wait. The builder still waits for participating workers to leave before converting the selected
@@ -116,10 +116,12 @@ exit paths.
 
 Panics from called hooks and observer methods enter the same infrastructure boundary. A group-start
 coordination guard completes `GroupAdded` state even when notification unwinds. Worker exit
-accounting uses a separate RAII guard so a `WorkerLeaving` failure cannot leave the shutdown
-waiter stranded. Terminal result and cancellation guards preserve joined channel delivery before
-the worker publishes a called callback failure; destructor failure follows its owning cleanup
-boundary.
+accounting first removes group participation, then emits `WorkerLeft`. This normally happens
+after the work loop ends, but a `WorkerJoined` callback panic causes it before the worker enters
+that loop. A separate runtime RAII guard keeps the shutdown waiter blocked until the callback
+finishes and prevents a callback failure from stranding it. Terminal result and cancellation guards
+preserve joined channel delivery before the worker publishes a called callback failure; destructor
+failure follows its owning cleanup boundary.
 
 The first infrastructure failure records its original payload and closes admission as a single
 decision with respect to submissions. Do this before tracing, dropping captures or waking code

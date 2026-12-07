@@ -851,7 +851,7 @@ fn task_hook_scaling(
                     scale,
                     producer: producer.clone(),
                 })
-                .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, |event| {
+                .on_task(TaskEvents::STARTED | TaskEvents::COMPLETED, |event| {
                     black_box(event);
                 })
                 .build()

@@ -296,19 +296,19 @@ impl WorkerGroup {
                 (thread_init.0)();
             }
 
-            // Wait for `GroupAdded` to finish before emitting `WorkerReady`. If shutdown
+            // Wait for `GroupAdded` to finish before emitting `WorkerJoined`. If shutdown
             // interrupts the wait (for example when `GroupAdded` itself drops the pool), exit
-            // without emitting `WorkerReady` so pool destruction cannot deadlock waiting for
+            // without emitting `WorkerJoined` so pool destruction cannot deadlock waiting for
             // this worker.
             if self.state.wait_for_group_added(&self.runtime).is_break() {
                 self.trace_worker_exiting(worker_index);
                 return Ok(());
             }
 
-            // Emit `WorkerReady` after initialization and before unblocking the builder's
-            // binding barrier so eager-build callers see `WorkerReady` before `build()` returns.
-            exit.phase = WorkerExitPhase::Ready;
-            self.runtime.notify_worker_ready(self.id);
+            // Emit `WorkerJoined` after initialization and before unblocking the builder's
+            // binding barrier so eager-build callers see `WorkerJoined` before `build()` returns.
+            exit.phase = WorkerExitPhase::Joined;
+            self.runtime.notify_worker_joined(self.id);
 
             #[cfg(test)]
             let binding_pending = reservation.is_binding_pending();
@@ -621,18 +621,18 @@ impl Debug for WorkerGroup {
 enum WorkerExitPhase {
     /// Registered with the runtime, before group participation was recorded.
     Registered,
-    /// Participating in the group, before `WorkerReady` was emitted.
+    /// Participating in the group, before `WorkerJoined` was emitted.
     Participating,
-    /// `WorkerReady` was emitted, so `WorkerLeaving` must pair with it on exit.
-    Ready,
+    /// `WorkerJoined` was emitted, so `WorkerLeft` must pair with it on exit.
+    Joined,
 }
 
-/// Releases worker lifecycle accounting and emits `WorkerLeaving` if startup or execution
+/// Releases worker lifecycle accounting and emits `WorkerLeft` if startup or execution
 /// completes or unwinds.
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
     phase: WorkerExitPhase,
-    // WorkerLeaving is cleanup of the primary cause only if that cause stopped this worker.
+    // WorkerLeft is cleanup of the primary cause only if that cause stopped this worker.
     handling_failure: bool,
     #[cfg(test)]
     initialized: bool,
@@ -640,40 +640,47 @@ struct WorkerExitGuard<'a> {
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
-        let accounting = WorkerExitAccounting {
+        let mut accounting = WorkerExitAccounting {
             group: self.group,
             phase: self.phase,
+            group_released: false,
             #[cfg(test)]
             initialized: self.initialized,
         };
-        if self.phase == WorkerExitPhase::Ready {
-            // Emit before `mark_worker_finished` / `end_worker` so shutdown barriers do not
-            // unblock until every ready worker has reported leaving.
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                self.group.runtime.notify_worker_leaving(self.group.id);
-            })) {
-                let failures = PanicFailures::new(payload);
-                if self.handling_failure {
-                    _ = self.group.runtime.fail_cleanup_hook(failures);
-                } else {
-                    self.group.runtime.fail(failures);
-                }
+        accounting.release_group_participation();
+
+        if self.phase == WorkerExitPhase::Joined
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                self.group.runtime.notify_worker_left(self.group.id);
+            }))
+        {
+            let failures = PanicFailures::new(payload);
+            if self.handling_failure {
+                _ = self.group.runtime.fail_cleanup_hook(failures);
+            } else {
+                self.group.runtime.fail(failures);
             }
         }
         drop(accounting);
     }
 }
 
-/// Releases worker participation even when `WorkerLeaving` notification unwinds.
+/// Releases worker participation even when `WorkerLeft` notification unwinds.
 struct WorkerExitAccounting<'a> {
     group: &'a WorkerGroup,
     phase: WorkerExitPhase,
+    group_released: bool,
     #[cfg(test)]
     initialized: bool,
 }
 
-impl Drop for WorkerExitAccounting<'_> {
-    fn drop(&mut self) {
+impl WorkerExitAccounting<'_> {
+    /// Removes the worker from group participation before reporting `WorkerLeft`.
+    fn release_group_participation(&mut self) {
+        if self.group_released {
+            return;
+        }
+
         #[cfg(test)]
         if self.initialized {
             self.group
@@ -684,10 +691,17 @@ impl Drop for WorkerExitAccounting<'_> {
 
         if matches!(
             self.phase,
-            WorkerExitPhase::Participating | WorkerExitPhase::Ready
+            WorkerExitPhase::Participating | WorkerExitPhase::Joined
         ) {
             self.group.mark_worker_finished();
         }
+        self.group_released = true;
+    }
+}
+
+impl Drop for WorkerExitAccounting<'_> {
+    fn drop(&mut self) {
+        self.release_group_participation();
         self.group.runtime.end_worker();
     }
 }
@@ -703,7 +717,7 @@ fn worker_entry(
 }
 
 /// Tracks `LifecycleEvent::GroupAdded` delivery for one worker group so workers never emit
-/// `WorkerReady` before `GroupAdded` completes while remaining interruptible by shutdown.
+/// `WorkerJoined` before `GroupAdded` completes while remaining interruptible by shutdown.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GroupAddedState {
     /// Notification has not started yet (either deferred in `select_group` or about to run).
@@ -712,7 +726,7 @@ enum GroupAddedState {
     Notifying,
     /// Notification completed (or no lifecycle hook was configured when the group was created).
     Done,
-    /// Selection unwound before `GroupAdded` ran; workers exit without emitting `WorkerReady`.
+    /// Selection unwound before `GroupAdded` ran; workers exit without emitting `WorkerJoined`.
     Aborted,
 }
 
@@ -744,7 +758,7 @@ pub(crate) struct WorkerGroupState {
     // was registered when this group was created). Workers check this with Acquire before
     // falling back to the condition variable.
     group_added_done: AtomicBool,
-    // Coordinates `GroupAdded` delivery with worker startup so `WorkerReady` never precedes
+    // Coordinates `GroupAdded` delivery with worker startup so `WorkerJoined` never precedes
     // `GroupAdded`, while remaining interruptible by `signal_shutdown`.
     group_added_state: Mutex<GroupAddedState>,
     group_added_changed: Condvar,
@@ -926,7 +940,7 @@ impl WorkerGroupState {
     /// Marks a deferred `GroupAdded` notification aborted without invoking the hook.
     ///
     /// Called when `BoundPolicy::select_group` unwinds so any worker spawned before the panic
-    /// wakes and exits without emitting `WorkerReady` or `WorkerLeaving` for the unannounced group.
+    /// wakes and exits without emitting `WorkerJoined` or `WorkerLeft` for the unannounced group.
     pub(crate) fn abort_deferred_group_added(&self) {
         self.abort_group_added(GroupAddedState::Pending);
     }

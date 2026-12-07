@@ -9,7 +9,7 @@ use std::thread;
 use events_once::{PooledReceiver, PooledSender};
 use tracing::trace;
 
-use crate::hooks::{InlineTaskObserver, TaskKind, TaskObserver, TaskObserverEnd, TaskPriority};
+use crate::hooks::{InlineTaskObserver, TaskCompletion, TaskObserver, TaskPriority};
 use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
 use crate::worker_policy::WorkerGroupId;
@@ -251,14 +251,8 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = state.result_channel_pool.rent();
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
-            &self.inner.runtime,
-            state,
-            group,
-            priority,
-            TaskKind::Joined,
-            true,
-        );
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, state, group, priority, true);
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -305,14 +299,8 @@ impl Scheduler {
         let group = self.inner.select_group();
         let state = self.inner.groups.resolve(group);
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
-            &self.inner.runtime,
-            state,
-            group,
-            priority,
-            TaskKind::FireAndForget,
-            true,
-        );
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, state, group, priority, true);
         let (task, observer) = prepared
             .take()
             .expect("wrapping consumes a prepared observed submission exactly once")
@@ -363,14 +351,8 @@ impl Scheduler {
         let (sender, receiver) = state.result_channel_pool.rent();
 
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
-            &self.inner.runtime,
-            state,
-            group,
-            priority,
-            TaskKind::Joined,
-            false,
-        );
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, state, group, priority, false);
 
         let mut submission = if observation.needs_wrapper() {
             let wrapped = wrap_task_with_hooks(
@@ -429,14 +411,8 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
 
         let priority = TaskPriority::from_urgent(urgent);
-        let mut observation = PreparedTaskHooks::prepare(
-            &self.inner.runtime,
-            state,
-            group,
-            priority,
-            TaskKind::FireAndForget,
-            false,
-        );
+        let mut observation =
+            PreparedTaskHooks::prepare(&self.inner.runtime, state, group, priority, false);
 
         let mut submission = if observation.needs_wrapper() {
             let wrapped = wrap_task_and_forget_with_hooks(
@@ -689,7 +665,7 @@ impl<O: TaskObserver> Drop for ObservedTaskBuilder<'_, O> {
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                 PoolRuntime::run_observation_finished(
                     InlineTaskObserver::new(observer),
-                    TaskObserverEnd::NotAdmitted,
+                    TaskCompletion::NotAdmitted,
                 );
             }))
         {
@@ -775,7 +751,7 @@ impl<F, O: TaskObserver> PreparedObservedSubmission<F, O> {
         };
         PoolRuntime::run_observation_finished(
             InlineTaskObserver::new(observer),
-            TaskObserverEnd::NotAdmitted,
+            TaskCompletion::NotAdmitted,
         );
     }
 }
@@ -813,7 +789,6 @@ struct PreparedTaskHooks<'a> {
     runtime: &'a PoolRuntime,
     group: WorkerGroupId,
     priority: TaskPriority,
-    kind: TaskKind,
     // Group-local dispatch retained before enqueue so shutdown cannot detach `Admitted`.
     dispatch: Option<Arc<TaskDispatch>>,
     admitted: bool,
@@ -828,7 +803,6 @@ impl<'a> PreparedTaskHooks<'a> {
         state: &WorkerGroupState,
         group: WorkerGroupId,
         priority: TaskPriority,
-        kind: TaskKind,
         caller_observer: bool,
     ) -> Self {
         let admitted = runtime.has_admitted_task_hook();
@@ -842,7 +816,6 @@ impl<'a> PreparedTaskHooks<'a> {
             runtime,
             group,
             priority,
-            kind,
             dispatch,
             admitted,
             worker_events,
@@ -883,7 +856,7 @@ impl<'a> PreparedTaskHooks<'a> {
 
         if was_admitted && let Some(dispatch) = self.dispatch.as_ref() {
             let callback = catch_unwind(AssertUnwindSafe(|| {
-                dispatch.notify_admitted(self.group, self.priority, self.kind);
+                dispatch.notify_admitted(self.group, self.priority);
             }))
             .err();
             if let Some(payload) = callback {
@@ -988,8 +961,8 @@ mod tests {
 
     use super::PreparedTaskHooks;
     use crate::hooks::{
-        PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig, TaskKind, TaskObserver,
-        TaskObserverEnd, TaskPriority, WorkerEvent,
+        PoolHooksConfig, TaskCompletion, TaskEvent, TaskEvents, TaskHookConfig, TaskObserver,
+        TaskPriority, WorkerEvent,
     };
     use crate::metrics::CLOCK;
     use crate::pool_inner::{
@@ -1013,7 +986,7 @@ mod tests {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
 
-        fn finished(self, _outcome: TaskObserverEnd) {}
+        fn finished(self, _outcome: TaskCompletion) {}
     }
 
     assert_impl_all!(Scheduler: Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
@@ -1041,14 +1014,14 @@ mod tests {
             }
         }
 
-        struct RecordingObserver(Arc<Mutex<Vec<TaskObserverEnd>>>);
+        struct RecordingObserver(Arc<Mutex<Vec<TaskCompletion>>>);
 
         impl TaskObserver for RecordingObserver {
             type Guard<'a> = ();
 
             fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
+            fn finished(self, outcome: TaskCompletion) {
                 self.0.lock().unwrap().push(outcome);
             }
         }
@@ -1060,7 +1033,7 @@ mod tests {
             let policy = TestPolicy::new(0);
             let pool = Pool::builder()
                 .worker_policy(policy.clone())
-                .on_task(TaskEvents::FINISHED, move |_| {
+                .on_task(TaskEvents::COMPLETED, move |_| {
                     _ = &capture;
                 })
                 .build()
@@ -1096,10 +1069,7 @@ mod tests {
             release_tx.send(()).unwrap();
             submitter.join().unwrap();
             assert!(released.load(Ordering::Acquire));
-            assert_eq!(
-                *outcomes.lock().unwrap(),
-                vec![TaskObserverEnd::NotAdmitted]
-            );
+            assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::NotAdmitted]);
         });
     }
 
@@ -1283,14 +1253,8 @@ mod tests {
         let groups = WorkerGroups::new(Arc::clone(&runtime));
         let group = groups.add("unused-hook").id();
         let state = groups.resolve(group);
-        let hooks = PreparedTaskHooks::prepare(
-            &runtime,
-            state,
-            group,
-            TaskPriority::Regular,
-            TaskKind::Joined,
-            false,
-        );
+        let hooks =
+            PreparedTaskHooks::prepare(&runtime, state, group, TaskPriority::Regular, false);
         runtime.release_hooks();
         let mut result: Result<(), SubmissionFailure> = Err(SubmissionFailure::from_failures(
             Some(PanicFailures::new(Box::new("claimed submission failure"))),
@@ -1622,7 +1586,7 @@ mod tests {
 
             fn started(&mut self, _: WorkerEvent<'_>) {}
 
-            fn finished(self, _: TaskObserverEnd) {}
+            fn finished(self, _: TaskCompletion) {}
         }
 
         let pool = fake_pool();

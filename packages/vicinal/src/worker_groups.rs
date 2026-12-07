@@ -550,7 +550,7 @@ impl Drop for DeferredGroupAddedGuard<'_> {
             return;
         }
         // `select_group` unwound before returning. Workers spawned before the panic must wake
-        // and exit without delivering `GroupAdded` or emitting `WorkerReady`.
+        // and exit without delivering `GroupAdded` or emitting `WorkerJoined`.
         _ = self.remove_frame(true);
     }
 }
@@ -615,7 +615,7 @@ mod tests {
                 None,
                 PoolHooksConfig {
                     task: TaskHookConfig::new(
-                        TaskEvents::FINISHED,
+                        TaskEvents::COMPLETED,
                         AssertUnwindSafe(Arc::new(move |_| {
                             _ = &capture;
                         })),

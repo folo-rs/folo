@@ -310,10 +310,10 @@ impl PoolBuilder {
     /// propagate.
     ///
     /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work or
-    /// [`LifecycleEvent::WorkerReady`] events from any group whose `GroupAdded` callback has not
+    /// [`LifecycleEvent::WorkerJoined`] events from any group whose `GroupAdded` callback has not
     /// completed, including its own. It must not wait for its group's workers to initialize or
     /// for initialization of workers reserved during binding.
-    /// A [`LifecycleEvent::WorkerReady`] callback reached during eager pool construction
+    /// A [`LifecycleEvent::WorkerJoined`] callback reached during eager pool construction
     /// must not wait for that construction to return: the worker reports readiness before the
     /// builder's initialization wait completes. A callback running on a worker must not
     /// synchronously shut down its own pool.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::hooks::{
     GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskEvent, TaskEvents, TaskHook,
-    TaskInfo, TaskKind, TaskOutcome, TaskPriority, WorkerEvent,
+    TaskInfo, TaskOutcome, TaskPriority, WorkerEvent,
 };
 use crate::worker_policy::WorkerGroupId;
 
@@ -113,17 +113,17 @@ impl PoolHooks {
         })
     }
 
-    /// Emits `LifecycleEvent::WorkerReady` if a lifecycle hook is installed.
-    pub(crate) fn notify_worker_ready(&self, pool_name: &str, group_id: WorkerGroupId) {
+    /// Emits `LifecycleEvent::WorkerJoined` if a lifecycle hook is installed.
+    pub(crate) fn notify_worker_joined(&self, pool_name: &str, group_id: WorkerGroupId) {
         self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::WorkerReady(WorkerEvent::new(pool_name, group_id))
+            LifecycleEvent::WorkerJoined(WorkerEvent::new(pool_name, group_id))
         });
     }
 
-    /// Emits `LifecycleEvent::WorkerLeaving` if a lifecycle hook is installed.
-    pub(crate) fn notify_worker_leaving(&self, pool_name: &str, group_id: WorkerGroupId) {
+    /// Emits `LifecycleEvent::WorkerLeft` if a lifecycle hook is installed.
+    pub(crate) fn notify_worker_left(&self, pool_name: &str, group_id: WorkerGroupId) {
         self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::WorkerLeaving(WorkerEvent::new(pool_name, group_id))
+            LifecycleEvent::WorkerLeft(WorkerEvent::new(pool_name, group_id))
         });
     }
 
@@ -195,51 +195,40 @@ pub(crate) struct TaskHookSnapshot {
 
 impl TaskHookSnapshot {
     /// Emits `TaskEvent::Admitted` when the submission selected it.
-    pub(crate) fn notify_admitted(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
+    pub(crate) fn notify_admitted(&self, group_id: WorkerGroupId, priority: TaskPriority) {
         if self.events.contains(TaskEvents::ADMITTED)
             && let Some(hook) = self.hook.as_ref()
         {
             invoke_task_hook(hook, &self.pool_name, || TaskEvent::Admitted {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                task: TaskInfo::new(&self.pool_name, group_id, priority),
             });
         }
     }
 
     /// Emits `TaskEvent::Started` when the submission selected it.
-    pub(crate) fn notify_started(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
+    pub(crate) fn notify_started(&self, group_id: WorkerGroupId, priority: TaskPriority) {
         if self.events.contains(TaskEvents::STARTED)
             && let Some(hook) = self.hook.as_ref()
         {
             invoke_task_hook(hook, &self.pool_name, || TaskEvent::Started {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                task: TaskInfo::new(&self.pool_name, group_id, priority),
                 worker: WorkerEvent::new(&self.pool_name, group_id),
             });
         }
     }
 
-    /// Emits `TaskEvent::Finished` when the submission selected it.
-    pub(crate) fn notify_finished(
+    /// Emits `TaskEvent::Completed` when the submission selected it.
+    pub(crate) fn notify_completed(
         &self,
         group_id: WorkerGroupId,
         priority: TaskPriority,
-        kind: TaskKind,
         outcome: TaskOutcome,
     ) {
-        if self.events.contains(TaskEvents::FINISHED)
+        if self.events.contains(TaskEvents::COMPLETED)
             && let Some(hook) = self.hook.as_ref()
         {
-            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Finished {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+            invoke_task_hook(hook, &self.pool_name, || TaskEvent::Completed {
+                task: TaskInfo::new(&self.pool_name, group_id, priority),
                 worker: WorkerEvent::new(&self.pool_name, group_id),
                 outcome,
             });
@@ -247,17 +236,12 @@ impl TaskHookSnapshot {
     }
 
     /// Emits `TaskEvent::Cancelled` when the submission selected it.
-    pub(crate) fn notify_cancelled(
-        &self,
-        group_id: WorkerGroupId,
-        priority: TaskPriority,
-        kind: TaskKind,
-    ) {
+    pub(crate) fn notify_cancelled(&self, group_id: WorkerGroupId, priority: TaskPriority) {
         if self.events.contains(TaskEvents::CANCELLED)
             && let Some(hook) = self.hook.as_ref()
         {
             invoke_task_hook(hook, &self.pool_name, || TaskEvent::Cancelled {
-                task: TaskInfo::new(&self.pool_name, group_id, priority, kind),
+                task: TaskInfo::new(&self.pool_name, group_id, priority),
             });
         }
     }
@@ -453,7 +437,7 @@ mod tests {
             let snapshot = hooks
                 .retain_task_hook_snapshot(&Arc::from("test"))
                 .expect("task hook is installed before release");
-            snapshot.notify_admitted(group_id, TaskPriority::Regular, TaskKind::Joined);
+            snapshot.notify_admitted(group_id, TaskPriority::Regular);
             assert_eq!(task_calls.load(Ordering::Relaxed), 1);
 
             let dispatcher = thread::spawn({
@@ -465,11 +449,7 @@ mod tests {
                         }
                         if let Some(snapshot) = hooks.retain_task_hook_snapshot(&Arc::from("test"))
                         {
-                            snapshot.notify_admitted(
-                                group_id,
-                                TaskPriority::Regular,
-                                TaskKind::Joined,
-                            );
+                            snapshot.notify_admitted(group_id, TaskPriority::Regular);
                         }
                     }
                 }

@@ -14,7 +14,7 @@ use tracing::subscriber::with_default;
 use tracing::{Event, Metadata, Subscriber};
 
 use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
-use crate::hooks::{LifecycleEvent, TaskEvents, TaskObserver, TaskObserverEnd, WorkerEvent};
+use crate::hooks::{LifecycleEvent, TaskCompletion, TaskEvents, TaskObserver, WorkerEvent};
 use crate::{PanicFailures, Pool, init_task};
 
 #[test]
@@ -25,7 +25,7 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
         let pool = Pool::builder()
             .hardware(hardware())
             .worker_policy(policy.clone())
-            .on_task(TaskEvents::FINISHED, move |_| {
+            .on_task(TaskEvents::COMPLETED, move |_| {
                 finished.send(()).unwrap();
                 panic!("finished hook");
             })
@@ -35,7 +35,7 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
         let scheduler = pool.scheduler();
         scheduler.spawn_and_forget(move || {
             // The task is already running when a separate boundary closes admission. Its
-            // normal Finished event is not part of cleanup of that failure.
+            // normal Completed event is not part of cleanup of that failure.
             runtime.fail(PanicFailures::new(Box::new("independent failure")));
         });
         policy.group().add_worker().run();
@@ -54,8 +54,8 @@ fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
 
         fn started(&mut self, _: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Cancelled);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Cancelled);
             panic!("cancellation observer");
         }
     }
@@ -84,7 +84,7 @@ fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
 }
 
 #[test]
-fn worker_leaving_preserves_the_ready_failure_it_cleans_up() {
+fn worker_left_preserves_the_ready_failure_it_cleans_up() {
     with_watchdog(|| {
         let policy = TestPolicy::new(0);
         let poisoned = AtomicBool::new(false);
@@ -92,9 +92,9 @@ fn worker_leaving_preserves_the_ready_failure_it_cleans_up() {
             .hardware(hardware())
             .worker_policy(policy.clone())
             .on_lifecycle(move |event| match event {
-                LifecycleEvent::WorkerReady(_) => panic!("ready failure"),
+                LifecycleEvent::WorkerJoined(_) => panic!("ready failure"),
                 LifecycleEvent::PoolPoisoned(_) => poisoned.store(true, Ordering::Relaxed),
-                LifecycleEvent::WorkerLeaving(_) => {
+                LifecycleEvent::WorkerLeft(_) => {
                     // Both events run on this worker. A leaving panic must not pass this
                     // test by becoming the first failure in the absence of the ready panic.
                     assert!(poisoned.load(Ordering::Relaxed));
@@ -114,7 +114,7 @@ fn worker_leaving_preserves_the_ready_failure_it_cleans_up() {
 }
 
 #[test]
-fn worker_leaving_follows_the_reason_the_worker_was_stopped() {
+fn worker_left_follows_the_reason_the_worker_was_stopped() {
     with_watchdog(|| {
         for clean_stop_first in [false, true] {
             let policy = TestPolicy::new(0);
@@ -123,7 +123,7 @@ fn worker_leaving_follows_the_reason_the_worker_was_stopped() {
                 .hardware(hardware())
                 .worker_policy(policy.clone())
                 .on_lifecycle(move |event| {
-                    if matches!(event, LifecycleEvent::WorkerLeaving(_)) {
+                    if matches!(event, LifecycleEvent::WorkerLeft(_)) {
                         leaving.send(()).unwrap();
                         panic!("leaving failure");
                     }
@@ -133,7 +133,7 @@ fn worker_leaving_follows_the_reason_the_worker_was_stopped() {
             let scheduler = pool.scheduler();
             let runtime = Arc::clone(&pool.inner.runtime);
             scheduler.spawn_and_forget(move || {
-                // Both cases are poisoned when WorkerLeaving runs. Only a stop actually
+                // Both cases are poisoned when WorkerLeft runs. Only a stop actually
                 // requested by failure publication makes the callback cleanup of that cause.
                 if clean_stop_first {
                     runtime.stop_workers();

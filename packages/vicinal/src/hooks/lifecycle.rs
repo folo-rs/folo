@@ -16,10 +16,14 @@ pub enum LifecycleEvent<'a> {
     GroupAdded(GroupEvent<'a>),
 
     /// A worker thread finished initialization and is ready to execute tasks.
-    WorkerReady(WorkerEvent<'a>),
+    WorkerJoined(WorkerEvent<'a>),
 
-    /// A worker thread is exiting after having reached [`WorkerReady`](Self::WorkerReady).
-    WorkerLeaving(WorkerEvent<'a>),
+    /// A worker left group participation after reaching [`WorkerJoined`](Self::WorkerJoined).
+    ///
+    /// The event is emitted after the worker leaves group participation. This normally follows
+    /// work-loop exit, but can happen earlier when `WorkerJoined` notification panics before the
+    /// worker enters that loop.
+    WorkerLeft(WorkerEvent<'a>),
 
     /// The pool transitioned from healthy to poisoned after an infrastructure failure.
     PoolPoisoned(PoolEvent<'a>),

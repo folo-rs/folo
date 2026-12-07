@@ -35,7 +35,7 @@ The pool calls `bind()` once, consuming the configured `WorkerPolicy` and passin
 pool settings in a `BindContext`. The call returns the `BoundPolicy` shared by schedulers.
 For each submission that reaches routing, `BoundPolicy::select_group()` returns a
 `WorkerGroupId` belonging to the pool. Selection may add groups and workers, but it must return
-before waiting for a newly added group's `WorkerReady`: the deferred `GroupAdded` callback completes
+before waiting for a newly added group's `WorkerJoined`: the deferred `GroupAdded` callback completes
 only after selection returns, and workers wait for that callback before reporting readiness.
 Selection does not guarantee admission.
 

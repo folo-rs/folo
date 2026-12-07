@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use ohno::AppError;
 use vicinal::hooks::{
-    LifecycleEvent, TaskEvent, TaskEvents, TaskObserver, TaskObserverEnd, TaskOutcome, WorkerEvent,
+    LifecycleEvent, TaskCompletion, TaskEvent, TaskEvents, TaskObserver, TaskOutcome, WorkerEvent,
 };
 use vicinal::worker_policy::WorkerGroupId;
 use vicinal::{Pool, TaskError};
@@ -27,7 +27,7 @@ impl TaskObserver for TimingObserver {
         self.started = Some((worker.group_id(), wait, now));
     }
 
-    fn finished(self, outcome: TaskObserverEnd) {
+    fn finished(self, outcome: TaskCompletion) {
         if let Some((group_id, wait, start)) = self.started {
             let exec = start.elapsed();
             println!(
@@ -54,11 +54,11 @@ async fn main() -> Result<(), AppError> {
                     group.pool_name()
                 );
             }
-            LifecycleEvent::WorkerReady(worker) => {
-                println!("[lifecycle] worker ready on group {}", worker.group_id());
+            LifecycleEvent::WorkerJoined(worker) => {
+                println!("[lifecycle] worker joined group {}", worker.group_id());
             }
-            LifecycleEvent::WorkerLeaving(worker) => {
-                println!("[lifecycle] worker leaving group {}", worker.group_id());
+            LifecycleEvent::WorkerLeft(worker) => {
+                println!("[lifecycle] worker left group {}", worker.group_id());
             }
             LifecycleEvent::PoolPoisoned(pool) => {
                 println!("[lifecycle] pool poisoned: {}", pool.pool_name());
@@ -68,16 +68,16 @@ async fn main() -> Result<(), AppError> {
             }
             _ => {}
         })
-        .on_task(TaskEvents::FINISHED, {
+        .on_task(TaskEvents::COMPLETED, {
             let completed = Arc::clone(&completed);
             move |event| {
-                if let TaskEvent::Finished {
+                if let TaskEvent::Completed {
                     outcome: TaskOutcome::Returned,
                     ..
                 } = event
                 {
                     // The counter publishes no other data, and each awaited result follows
-                    // its Finished callback, so relaxed atomic increments suffice.
+                    // its Completed callback, so relaxed atomic increments suffice.
                     completed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -114,7 +114,7 @@ async fn main() -> Result<(), AppError> {
 
     println!(
         "total returned tasks counted by on_task: {}",
-        // Both results were awaited, so their Finished callbacks have already incremented
+        // Both results were awaited, so their Completed callbacks have already incremented
         // the counter. The load does not synchronize any other data.
         completed.load(Ordering::Relaxed)
     );

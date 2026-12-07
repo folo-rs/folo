@@ -23,12 +23,12 @@ use new_zealand::nz;
 use tracing::Span;
 use tracing::span::Entered;
 use vicinal::hooks::{
-    LifecycleEvent, TaskEvent, TaskEvents, TaskKind, TaskObserver, TaskObserverEnd, TaskOutcome,
-    TaskPriority, WorkerEvent,
+    LifecycleEvent, TaskCompletion, TaskEvent, TaskEvents, TaskObserver, TaskOutcome, TaskPriority,
+    WorkerEvent,
 };
 use vicinal::policies::WorkersPerSystem;
 use vicinal::worker_policy::{
-    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+    BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
 use vicinal::{Pool, Scheduler};
 
@@ -41,11 +41,11 @@ enum RecordedLifecycle {
         pool_name: String,
         group_id: WorkerGroupId,
     },
-    WorkerReady {
+    WorkerJoined {
         pool_name: String,
         group_id: WorkerGroupId,
     },
-    WorkerLeaving {
+    WorkerLeft {
         pool_name: String,
         group_id: WorkerGroupId,
     },
@@ -64,11 +64,11 @@ fn record_lifecycle(log: &Arc<Mutex<Vec<RecordedLifecycle>>>, event: LifecycleEv
             pool_name: e.pool_name().to_owned(),
             group_id: e.group_id(),
         },
-        LifecycleEvent::WorkerReady(e) => RecordedLifecycle::WorkerReady {
+        LifecycleEvent::WorkerJoined(e) => RecordedLifecycle::WorkerJoined {
             pool_name: e.pool_name().to_owned(),
             group_id: e.group_id(),
         },
-        LifecycleEvent::WorkerLeaving(e) => RecordedLifecycle::WorkerLeaving {
+        LifecycleEvent::WorkerLeft(e) => RecordedLifecycle::WorkerLeft {
             pool_name: e.pool_name().to_owned(),
             group_id: e.group_id(),
         },
@@ -146,7 +146,7 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
             .thread_init({
                 let init_ran = Arc::clone(&init_ran);
                 move || {
-                    // `WorkerReady` runs on the same worker thread after `thread_init`; Release pairs
+                    // `WorkerJoined` runs on the same worker thread after `thread_init`; Release pairs
                     // with the Acquire load below.
                     init_ran.store(true, Ordering::Release);
                 }
@@ -156,7 +156,7 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
                 let init_ran = Arc::clone(&init_ran);
                 let init_seen_at_ready = Arc::clone(&init_seen_at_ready);
                 move |event| {
-                    if matches!(event, LifecycleEvent::WorkerReady(_)) {
+                    if matches!(event, LifecycleEvent::WorkerJoined(_)) {
                         // Publish the worker-thread observation before eager `build()` unblocks.
                         init_seen_at_ready
                             .store(init_ran.load(Ordering::Acquire), Ordering::Release);
@@ -167,7 +167,7 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
             .build()
             .unwrap();
 
-        // Eager build waits for binding-reserved workers, so GroupAdded and WorkerReady have
+        // Eager build waits for binding-reserved workers, so GroupAdded and WorkerJoined have
         // already fired before `build()` returns.
         assert!(init_seen_at_ready.load(Ordering::Acquire));
         {
@@ -185,7 +185,7 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
             assert_eq!(group_pool, "lifecycle-order");
             assert_eq!(
                 second,
-                &RecordedLifecycle::WorkerReady {
+                &RecordedLifecycle::WorkerJoined {
                     pool_name: "lifecycle-order".to_owned(),
                     group_id: *group_id,
                 }
@@ -207,7 +207,7 @@ fn lifecycle_hook_observes_eager_group_worker_and_shutdown_order() {
         };
         assert_eq!(
             *third,
-            RecordedLifecycle::WorkerLeaving {
+            RecordedLifecycle::WorkerLeft {
                 pool_name: "lifecycle-order".to_owned(),
                 group_id,
             }
@@ -240,8 +240,8 @@ fn lifecycle_hook_emits_pool_poisoned_and_skips_worker_events_when_thread_init_p
         _ = build_result.unwrap_err();
 
         let recorded = events.lock().unwrap();
-        // GroupAdded happened during binding, then thread_init panicked before WorkerReady.
-        // PoolPoisoned must fire once; WorkerReady, WorkerLeaving, and PoolStopped must not.
+        // GroupAdded happened during binding, then thread_init panicked before WorkerJoined.
+        // PoolPoisoned must fire once; WorkerJoined, WorkerLeft, and PoolStopped must not.
         assert_eq!(
             recorded
                 .iter()
@@ -251,8 +251,8 @@ fn lifecycle_hook_emits_pool_poisoned_and_skips_worker_events_when_thread_init_p
         );
         assert!(!recorded.iter().any(|e| matches!(
             e,
-            RecordedLifecycle::WorkerReady { .. }
-                | RecordedLifecycle::WorkerLeaving { .. }
+            RecordedLifecycle::WorkerJoined { .. }
+                | RecordedLifecycle::WorkerLeft { .. }
                 | RecordedLifecycle::PoolStopped { .. }
         )));
     });
@@ -282,15 +282,43 @@ fn lifecycle_hook_callback_panic_fails_construction() {
 }
 
 #[test]
-fn worker_leaving_panic_poisons_after_worker_accounting() {
+fn worker_left_runs_after_group_departure_and_poisons_on_panic() {
     testing::with_watchdog(|| {
-        let processors = SystemHardware::current().processors();
+        #[derive(Debug)]
+        struct ObservableWorkerPolicy {
+            group: Arc<Mutex<Option<WorkerGroup>>>,
+        }
+
+        impl WorkerPolicy for ObservableWorkerPolicy {
+            fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+                let group = context.groups().add("observable");
+                let worker = group.add_worker();
+                *self.group.lock().unwrap() = Some(group.clone());
+                _ = thread::spawn(move || worker.run());
+                Ok(NoWorkerBound(group.id()))
+            }
+        }
+
+        let group = Arc::new(Mutex::new(None));
+        let worker_count_at_left = Arc::new(AtomicUsize::new(usize::MAX));
         let pool = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-            .eager(processors)
-            .on_lifecycle(|event| {
-                if matches!(event, LifecycleEvent::WorkerLeaving(_)) {
-                    panic!("worker leaving callback panic");
+            .worker_policy(ObservableWorkerPolicy {
+                group: Arc::clone(&group),
+            })
+            .on_lifecycle({
+                let group = Arc::clone(&group);
+                let worker_count_at_left = Arc::clone(&worker_count_at_left);
+                move |event| {
+                    if matches!(event, LifecycleEvent::WorkerLeft(_)) {
+                        let count = group
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .expect("binding publishes the group before the worker starts")
+                            .worker_count();
+                        worker_count_at_left.store(count, Ordering::Release);
+                        panic!("worker left callback panic");
+                    }
                 }
             })
             .build()
@@ -298,6 +326,7 @@ fn worker_leaving_panic_poisons_after_worker_accounting() {
         let scheduler = pool.scheduler();
 
         drop(pool);
+        assert_eq!(worker_count_at_left.load(Ordering::Acquire), 0);
 
         let payload = catch_unwind(AssertUnwindSafe(|| {
             scheduler.spawn(|| ());
@@ -305,7 +334,7 @@ fn worker_leaving_panic_poisons_after_worker_accounting() {
         .unwrap_err();
         assert_eq!(
             payload.downcast_ref::<&str>(),
-            Some(&"worker leaving callback panic")
+            Some(&"worker left callback panic")
         );
     });
 }
@@ -393,8 +422,8 @@ fn reentrant_pool_poisoned_panic_does_not_interrupt_shutdown_cleanup() {
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::Cancelled);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::Cancelled);
                 panic!("queued observer cleanup panic");
             }
         }
@@ -406,8 +435,8 @@ fn reentrant_pool_poisoned_panic_does_not_interrupt_shutdown_cleanup() {
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::NotAdmitted);
                 panic!("later observer panic");
             }
         }
@@ -545,20 +574,16 @@ impl BoundPolicy for NoWorkerBound {
 enum RecordedTask {
     Admitted {
         priority: TaskPriority,
-        kind: TaskKind,
     },
     Started {
         priority: TaskPriority,
-        kind: TaskKind,
     },
-    Finished {
+    Completed {
         priority: TaskPriority,
-        kind: TaskKind,
         outcome: TaskOutcome,
     },
     Cancelled {
         priority: TaskPriority,
-        kind: TaskKind,
     },
 }
 
@@ -567,20 +592,16 @@ fn record_task(log: &Arc<Mutex<Vec<RecordedTask>>>, event: TaskEvent<'_>) {
     let entry = match event {
         TaskEvent::Admitted { task } => RecordedTask::Admitted {
             priority: task.priority(),
-            kind: task.kind(),
         },
         TaskEvent::Started { task, .. } => RecordedTask::Started {
             priority: task.priority(),
-            kind: task.kind(),
         },
-        TaskEvent::Finished { task, outcome, .. } => RecordedTask::Finished {
+        TaskEvent::Completed { task, outcome, .. } => RecordedTask::Completed {
             priority: task.priority(),
-            kind: task.kind(),
             outcome,
         },
         TaskEvent::Cancelled { task } => RecordedTask::Cancelled {
             priority: task.priority(),
-            kind: task.kind(),
         },
         other => panic!("unexpected task event: {other:?}"),
     };
@@ -629,24 +650,20 @@ fn task_hook_observes_joined_and_fire_and_forget_outcomes() {
         drop(pool);
 
         let recorded = events.lock().unwrap();
-        assert!(recorded.contains(&RecordedTask::Finished {
+        assert!(recorded.contains(&RecordedTask::Completed {
             priority: TaskPriority::Regular,
-            kind: TaskKind::Joined,
             outcome: TaskOutcome::Returned,
         }));
-        assert!(recorded.contains(&RecordedTask::Finished {
+        assert!(recorded.contains(&RecordedTask::Completed {
             priority: TaskPriority::Urgent,
-            kind: TaskKind::Joined,
             outcome: TaskOutcome::Panicked,
         }));
-        assert!(recorded.contains(&RecordedTask::Finished {
+        assert!(recorded.contains(&RecordedTask::Completed {
             priority: TaskPriority::Regular,
-            kind: TaskKind::FireAndForget,
             outcome: TaskOutcome::Returned,
         }));
-        assert!(recorded.contains(&RecordedTask::Finished {
+        assert!(recorded.contains(&RecordedTask::Completed {
             priority: TaskPriority::Urgent,
-            kind: TaskKind::FireAndForget,
             outcome: TaskOutcome::Panicked,
         }));
         assert_eq!(
@@ -691,15 +708,13 @@ fn task_hook_emits_cancelled_for_admitted_tasks_drained_at_shutdown() {
         let recorded = events.lock().unwrap();
         assert!(recorded.contains(&RecordedTask::Cancelled {
             priority: TaskPriority::Regular,
-            kind: TaskKind::Joined,
         }));
         assert!(recorded.contains(&RecordedTask::Cancelled {
             priority: TaskPriority::Urgent,
-            kind: TaskKind::FireAndForget,
         }));
         assert!(!recorded.iter().any(|e| matches!(
             e,
-            RecordedTask::Started { .. } | RecordedTask::Finished { .. }
+            RecordedTask::Started { .. } | RecordedTask::Completed { .. }
         )));
     });
 }
@@ -864,7 +879,7 @@ fn task_hook_respects_event_filter_and_none_clears_hook() {
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let events = Arc::clone(&events);
                 move |event| record_task(&events, event)
             })
@@ -876,9 +891,8 @@ fn task_hook_respects_event_filter_and_none_clears_hook() {
 
         assert_eq!(
             *events.lock().unwrap(),
-            vec![RecordedTask::Finished {
+            vec![RecordedTask::Completed {
                 priority: TaskPriority::Regular,
-                kind: TaskKind::Joined,
                 outcome: TaskOutcome::Returned,
             }]
         );
@@ -919,7 +933,7 @@ fn task_hook_callback_panic_poisons_submission() {
                     let label = match event {
                         TaskEvent::Admitted { .. } => "admitted",
                         TaskEvent::Started { .. } => "started",
-                        TaskEvent::Finished { .. } => "finished",
+                        TaskEvent::Completed { .. } => "finished",
                         TaskEvent::Cancelled { .. } => "cancelled",
                         _ => "other",
                     };
@@ -953,8 +967,8 @@ fn cancelled_observer_and_task_hook_panics_finish_normal_cleanup() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Cancelled);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Cancelled);
             self.calls.lock().unwrap().push("observer");
             panic!("cancelled observer panic");
         }
@@ -1004,8 +1018,8 @@ fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Returned);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Returned);
             self.calls.lock().unwrap().push("observer");
             panic!("finished observer panic");
         }
@@ -1017,7 +1031,7 @@ fn finished_observer_and_task_hook_panics_finish_normal_cleanup() {
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let calls = Arc::clone(&calls);
                 move |_| {
                     calls.lock().unwrap().push("hook");
@@ -1054,8 +1068,8 @@ fn observer_panic_closes_admission_before_finished_hook_reentry() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Returned);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Returned);
             panic!("finished observer panic");
         }
     }
@@ -1068,7 +1082,7 @@ fn observer_panic_closes_admission_before_finished_hook_reentry() {
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let scheduler_slot = Arc::clone(&scheduler_slot);
                 let hook_ran = Arc::clone(&hook_ran);
                 let reentrant_payload = Arc::clone(&reentrant_payload);
@@ -1120,8 +1134,8 @@ fn observer_panic_stops_workers_before_blocked_finished_hook_returns() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Returned);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Returned);
             self.finishing.store(true, Ordering::Release);
             panic!("finished observer panic");
         }
@@ -1146,12 +1160,12 @@ fn observer_panic_stops_workers_before_blocked_finished_hook_returns() {
             .eager(hardware.processors())
             .on_lifecycle({
                 move |event| {
-                    if matches!(event, LifecycleEvent::WorkerLeaving(_)) {
+                    if matches!(event, LifecycleEvent::WorkerLeft(_)) {
                         _ = worker_left.send(());
                     }
                 }
             })
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let finishing = Arc::clone(&finishing);
                 let hook_blocked = Arc::clone(&hook_blocked);
                 let wait_for_hook = Arc::clone(&wait_for_hook);
@@ -1238,24 +1252,24 @@ fn terminal_callback_failure_precedes_synchronous_result_waker_reentry() {
     }
 
     for observer_panics in [true, false] {
-        struct FinishedObserver {
+        struct CompletedObserver {
             panic: bool,
         }
 
-        impl TaskObserver for FinishedObserver {
+        impl TaskObserver for CompletedObserver {
             type Guard<'a> = ();
 
             fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::Returned);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::Returned);
                 assert!(!self.panic, "terminal observer panic");
             }
         }
 
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-            .on_task(TaskEvents::FINISHED, move |_| {
+            .on_task(TaskEvents::COMPLETED, move |_| {
                 assert!(observer_panics, "terminal hook panic");
             })
             .build()
@@ -1263,7 +1277,7 @@ fn terminal_callback_failure_precedes_synchronous_result_waker_reentry() {
         let scheduler = pool.scheduler();
         let mut handle = scheduler
             .task()
-            .observe(FinishedObserver {
+            .observe(CompletedObserver {
                 panic: observer_panics,
             })
             .spawn(|| 13);
@@ -1455,14 +1469,14 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
                 ACTIVE_CORRELATION.set(self.correlation.get());
             }
 
-            fn finished(self, outcome: TaskObserverEnd) {
+            fn finished(self, outcome: TaskCompletion) {
                 ACTIVE_CORRELATION.set(0);
                 let label = match outcome {
-                    TaskObserverEnd::Returned => "observer_finished_returned",
-                    TaskObserverEnd::Panicked => "observer_finished_panicked",
-                    TaskObserverEnd::Cancelled => "observer_finished_cancelled",
-                    TaskObserverEnd::NotAdmitted => "observer_finished_not_admitted",
-                    other => unreachable!("unexpected TaskObserverEnd variant: {other:?}"),
+                    TaskCompletion::Returned => "observer_finished_returned",
+                    TaskCompletion::Panicked => "observer_finished_panicked",
+                    TaskCompletion::Cancelled => "observer_finished_cancelled",
+                    TaskCompletion::NotAdmitted => "observer_finished_not_admitted",
+                    other => unreachable!("unexpected TaskCompletion variant: {other:?}"),
                 };
                 self.trace.lock().unwrap().push(label);
             }
@@ -1473,14 +1487,14 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::STARTED | TaskEvents::FINISHED, {
+            .on_task(TaskEvents::STARTED | TaskEvents::COMPLETED, {
                 let trace = Arc::clone(&trace);
                 move |event| match event {
                     TaskEvent::Started { .. } => {
                         trace.lock().unwrap().push("on_task_started");
                     }
-                    TaskEvent::Finished { .. } => {
-                        trace.lock().unwrap().push("on_task_finished");
+                    TaskEvent::Completed { .. } => {
+                        trace.lock().unwrap().push("on_task_completed");
                     }
                     _ => {}
                 }
@@ -1527,14 +1541,14 @@ fn task_observer_propagates_context_and_brackets_with_on_task() {
                 "observer_started",
                 "body",
                 "observer_finished_returned",
-                "on_task_finished",
+                "on_task_completed",
             ]
         );
     });
 }
 
 struct OutcomeObserver {
-    outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+    outcomes: Arc<Mutex<Vec<TaskCompletion>>>,
 }
 
 impl TaskObserver for OutcomeObserver {
@@ -1542,7 +1556,7 @@ impl TaskObserver for OutcomeObserver {
 
     fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-    fn finished(self, outcome: TaskObserverEnd) {
+    fn finished(self, outcome: TaskCompletion) {
         self.outcomes.lock().unwrap().push(outcome);
     }
 }
@@ -1569,7 +1583,7 @@ fn task_observer_reports_panicked_outcome() {
             .unwrap_err()
             .is_panic()
         );
-        assert_eq!(*outcomes.lock().unwrap(), vec![TaskObserverEnd::Panicked]);
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::Panicked]);
         drop(pool);
     });
 }
@@ -1593,7 +1607,7 @@ fn task_observer_reports_cancelled_outcome() {
         let error = block_on(handle).unwrap_err();
         assert!(error.is_cancel());
         assert_eq!(error.into_body().unwrap()(), 1);
-        assert_eq!(*outcomes.lock().unwrap(), vec![TaskObserverEnd::Cancelled]);
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::Cancelled]);
     });
 }
 
@@ -1607,8 +1621,8 @@ fn cancelled_observer_panic_is_exposed_after_shutdown_drain() {
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::Cancelled);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::Cancelled);
                 panic!("cancelled observer panic");
             }
         }
@@ -1663,10 +1677,7 @@ fn task_observer_reports_not_admitted_outcome() {
             .spawn(|| 5);
 
         assert!(block_on(handle).unwrap_err().is_cancel());
-        assert_eq!(
-            *outcomes.lock().unwrap(),
-            vec![TaskObserverEnd::NotAdmitted]
-        );
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::NotAdmitted]);
     });
 }
 
@@ -1682,26 +1693,23 @@ fn abandoned_task_builder_reports_not_admitted_once() {
         outcomes: Arc::clone(&outcomes),
     }));
 
-    assert_eq!(
-        *outcomes.lock().unwrap(),
-        vec![TaskObserverEnd::NotAdmitted]
-    );
+    assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::NotAdmitted]);
     assert!(!pool.is_poisoned());
 }
 
 #[test]
 fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
-    struct FinishedPanicObserver {
+    struct CompletedPanicObserver {
         calls: Arc<AtomicUsize>,
     }
 
-    impl TaskObserver for FinishedPanicObserver {
+    impl TaskObserver for CompletedPanicObserver {
         type Guard<'a> = ();
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::NotAdmitted);
             self.calls.fetch_add(1, Ordering::Relaxed);
             panic!("observer callback panic");
         }
@@ -1716,8 +1724,8 @@ fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::NotAdmitted);
             self.calls.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1736,7 +1744,7 @@ fn abandoned_task_builder_reports_callback_and_incidental_destructor_panics() {
         .unwrap();
 
     let payload = catch_unwind(AssertUnwindSafe(|| {
-        drop(pool.scheduler().task().observe(FinishedPanicObserver {
+        drop(pool.scheduler().task().observe(CompletedPanicObserver {
             calls: Arc::clone(&callback_calls),
         }));
     }))
@@ -1780,8 +1788,8 @@ fn abandoned_task_builder_claims_callback_panic_before_reentrant_notification() 
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::NotAdmitted);
             panic!("observer callback panic");
         }
     }
@@ -1853,8 +1861,8 @@ fn abandoned_task_builder_callback_does_not_replace_an_earlier_failure() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::NotAdmitted);
             panic_any(DroppedFailure(Arc::clone(&self.drops)));
         }
     }
@@ -1903,8 +1911,8 @@ fn abandoned_task_builder_callback_poisons_during_outer_unwind() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::NotAdmitted);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::NotAdmitted);
             panic!("abandoned observer during outer unwind");
         }
     }
@@ -2031,10 +2039,7 @@ fn shutdown_between_routing_and_admission_reports_only_not_admitted() {
         let error = block_on(handle).unwrap_err();
         assert!(error.is_cancel());
         assert_eq!(error.into_body().unwrap()(), "recoverable body");
-        assert_eq!(
-            *outcomes.lock().unwrap(),
-            vec![TaskObserverEnd::NotAdmitted]
-        );
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::NotAdmitted]);
         assert!(task_events.lock().unwrap().is_empty());
     });
 }
@@ -2111,10 +2116,7 @@ fn task_builder_covers_unobserved_and_all_observed_submission_variants() {
         urgent_rx.recv().unwrap();
         drop(pool);
 
-        assert_eq!(
-            *outcomes.lock().unwrap(),
-            vec![TaskObserverEnd::Returned; 4]
-        );
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::Returned; 4]);
     });
 }
 
@@ -2139,7 +2141,7 @@ fn routing_failure_notifies_observer_after_claiming_primary_poison() {
 
     struct ReentrantObserver {
         scheduler: Arc<OnceLock<Scheduler>>,
-        outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+        outcomes: Arc<Mutex<Vec<TaskCompletion>>>,
         reentered: Arc<AtomicBool>,
     }
 
@@ -2148,7 +2150,7 @@ fn routing_failure_notifies_observer_after_claiming_primary_poison() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
+        fn finished(self, outcome: TaskCompletion) {
             self.outcomes.lock().unwrap().push(outcome);
             let scheduler = self.scheduler.get().unwrap();
             let rejected = catch_unwind(AssertUnwindSafe(|| {
@@ -2195,7 +2197,7 @@ fn routing_failure_notifies_observer_after_claiming_primary_poison() {
     assert!(rejected.is_err());
     assert_eq!(
         *outcomes.lock().unwrap(),
-        vec![TaskObserverEnd::NotAdmitted, TaskObserverEnd::NotAdmitted]
+        vec![TaskCompletion::NotAdmitted, TaskCompletion::NotAdmitted]
     );
     drop(pool);
 }
@@ -2246,7 +2248,7 @@ fn reentrant_submission_from_group_added_on_lazy_policy_does_not_deadlock() {
             .unwrap();
         let ready_idx = recorded
             .iter()
-            .position(|e| matches!(e, RecordedLifecycle::WorkerReady { .. }))
+            .position(|e| matches!(e, RecordedLifecycle::WorkerJoined { .. }))
             .unwrap();
         assert!(group_idx < ready_idx);
     });
@@ -2546,7 +2548,7 @@ fn fire_and_forget_panicking_payload_drop_still_runs_terminal_hooks() {
             .name("faf-payload-drop")
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let task_events = Arc::clone(&task_events);
                 move |event| record_task(&task_events, event)
             })
@@ -2570,13 +2572,12 @@ fn fire_and_forget_panicking_payload_drop_still_runs_terminal_hooks() {
 
         assert_eq!(
             *observer_outcomes.lock().unwrap(),
-            vec![TaskObserverEnd::Panicked]
+            vec![TaskCompletion::Panicked]
         );
         assert_eq!(
             *task_events.lock().unwrap(),
-            vec![RecordedTask::Finished {
+            vec![RecordedTask::Completed {
                 priority: TaskPriority::Regular,
-                kind: TaskKind::FireAndForget,
                 outcome: TaskOutcome::Panicked,
             }]
         );
@@ -2657,7 +2658,7 @@ fn group_owned_task_hook_drop_on_release_propagates_and_poisons_pool() {
         let capture = PanickingHookDrop;
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-            .on_task(TaskEvents::FINISHED, move |_| {
+            .on_task(TaskEvents::COMPLETED, move |_| {
                 _ = &capture;
             })
             .build()
@@ -2690,7 +2691,7 @@ fn task_observer_started_and_finished_panics_poison_pool() {
                 panic!("observer started panic");
             }
 
-            fn finished(self, _outcome: TaskObserverEnd) {
+            fn finished(self, _outcome: TaskCompletion) {
                 self.finished_calls.fetch_add(1, Ordering::Relaxed);
                 panic!("observer finished panic");
             }
@@ -2742,7 +2743,7 @@ fn task_observer_destructor_panic_follows_worker_failure_boundary() {
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-            fn finished(self, _outcome: TaskObserverEnd) {}
+            fn finished(self, _outcome: TaskCompletion) {}
         }
 
         impl Drop for PanickingDropObserver {
@@ -2805,15 +2806,15 @@ fn task_observer_finished_panic_poisons_after_result_delivery() {
             }
         }
 
-        struct FinishedPanicObserver;
+        struct CompletedPanicObserver;
 
-        impl TaskObserver for FinishedPanicObserver {
+        impl TaskObserver for CompletedPanicObserver {
             type Guard<'a> = ();
 
             fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::Returned);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::Returned);
                 panic!("observer finished panic");
             }
         }
@@ -2837,7 +2838,7 @@ fn task_observer_finished_panic_poisons_after_result_delivery() {
                     }
                 }
             })
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let finished_calls = Arc::clone(&finished_calls);
                 let events = Arc::clone(&events);
                 let hook_rejected = Arc::clone(&hook_rejected);
@@ -2858,7 +2859,7 @@ fn task_observer_finished_panic_poisons_after_result_delivery() {
         let (release_tx, release_rx) = mpsc::channel();
         let mut handle = scheduler
             .task()
-            .observe(FinishedPanicObserver)
+            .observe(CompletedPanicObserver)
             .spawn(move || {
                 release_rx.recv().unwrap();
                 93
@@ -2938,8 +2939,8 @@ fn task_observer_holds_non_send_borrowing_guard_across_execution() {
                 }
             }
 
-            fn finished(self, outcome: TaskObserverEnd) {
-                assert_eq!(outcome, TaskObserverEnd::Returned);
+            fn finished(self, outcome: TaskCompletion) {
+                assert_eq!(outcome, TaskCompletion::Returned);
                 self.trace.lock().unwrap().push("finished");
             }
         }
@@ -2990,7 +2991,7 @@ fn task_observer_panicking_guard_drop_poisons_after_terminal_delivery() {
         }
 
         struct PanickingGuardObserver {
-            outcomes: Arc<Mutex<Vec<TaskObserverEnd>>>,
+            outcomes: Arc<Mutex<Vec<TaskCompletion>>>,
             drop_calls: Arc<AtomicUsize>,
         }
 
@@ -3004,7 +3005,7 @@ fn task_observer_panicking_guard_drop_poisons_after_terminal_delivery() {
                 }
             }
 
-            fn finished(self, outcome: TaskObserverEnd) {
+            fn finished(self, outcome: TaskCompletion) {
                 self.outcomes.lock().unwrap().push(outcome);
             }
         }
@@ -3017,7 +3018,7 @@ fn task_observer_panicking_guard_drop_poisons_after_terminal_delivery() {
             .name("panicking-guard-drop")
             .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
             .eager(processors)
-            .on_task(TaskEvents::FINISHED, {
+            .on_task(TaskEvents::COMPLETED, {
                 let finished_calls = Arc::clone(&finished_calls);
                 move |_| {
                     finished_calls.fetch_add(1, Ordering::Relaxed);
@@ -3046,7 +3047,7 @@ fn task_observer_panicking_guard_drop_poisons_after_terminal_delivery() {
         }))
         .unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"guard drop panic"));
-        assert_eq!(*outcomes.lock().unwrap(), vec![TaskObserverEnd::Returned]);
+        assert_eq!(*outcomes.lock().unwrap(), vec![TaskCompletion::Returned]);
         assert_eq!(drop_calls.load(Ordering::Relaxed), 1);
         assert_eq!(finished_calls.load(Ordering::Relaxed), 1);
     });
@@ -3079,7 +3080,7 @@ fn group_added_failure_precedes_reentrant_capture_failure() {
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, _outcome: TaskObserverEnd) {
+        fn finished(self, _outcome: TaskCompletion) {
             self.0.store(true, Ordering::Relaxed);
             panic_any(ObserverFailure);
         }
@@ -3173,7 +3174,7 @@ fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
 
         let pool_slot: Arc<Mutex<Option<Pool>>> = Arc::new(Mutex::new(None));
         let group_added_ran = Arc::new(AtomicBool::new(false));
-        let worker_ready_ran = Arc::new(AtomicBool::new(false));
+        let worker_joined_ran = Arc::new(AtomicBool::new(false));
 
         let pool = Pool::builder()
             .name("group-added-drops-pool")
@@ -3183,7 +3184,7 @@ fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
             .on_lifecycle({
                 let pool_slot = Arc::clone(&pool_slot);
                 let group_added_ran = Arc::clone(&group_added_ran);
-                let worker_ready_ran = Arc::clone(&worker_ready_ran);
+                let worker_joined_ran = Arc::clone(&worker_joined_ran);
                 move |event| match event {
                     LifecycleEvent::GroupAdded(_) => {
                         group_added_ran.store(true, Ordering::Relaxed);
@@ -3191,8 +3192,8 @@ fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
                         // without deadlocking.
                         drop(pool_slot.lock().unwrap().take());
                     }
-                    LifecycleEvent::WorkerReady(_) => {
-                        worker_ready_ran.store(true, Ordering::Relaxed);
+                    LifecycleEvent::WorkerJoined(_) => {
+                        worker_joined_ran.store(true, Ordering::Relaxed);
                     }
                     _ => {}
                 }
@@ -3208,7 +3209,7 @@ fn group_added_dropping_pool_does_not_deadlock_starting_worker() {
         let _handle = scheduler.spawn(|| 1);
 
         assert!(group_added_ran.load(Ordering::Relaxed));
-        assert!(!worker_ready_ran.load(Ordering::Relaxed));
+        assert!(!worker_joined_ran.load(Ordering::Relaxed));
     });
 }
 
@@ -3245,7 +3246,7 @@ fn group_added_panic_poisoned_before_worker_wakes() {
                 let ready = Arc::clone(&ready);
                 move |event| match event {
                     LifecycleEvent::GroupAdded(_) => panic!("group added callback panic"),
-                    LifecycleEvent::WorkerReady(_) => {
+                    LifecycleEvent::WorkerJoined(_) => {
                         ready.fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {}
@@ -3302,8 +3303,8 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
 
         let worker_handle = Arc::new(Mutex::new(None));
         let group_added_count = Arc::new(AtomicUsize::new(0));
-        let worker_ready_count = Arc::new(AtomicUsize::new(0));
-        let worker_leaving_count = Arc::new(AtomicUsize::new(0));
+        let worker_joined_count = Arc::new(AtomicUsize::new(0));
+        let worker_left_count = Arc::new(AtomicUsize::new(0));
         let poisoned_count = Arc::new(AtomicUsize::new(0));
 
         let pool = Pool::builder()
@@ -3313,18 +3314,18 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
             })
             .on_lifecycle({
                 let group_added_count = Arc::clone(&group_added_count);
-                let worker_ready_count = Arc::clone(&worker_ready_count);
-                let worker_leaving_count = Arc::clone(&worker_leaving_count);
+                let worker_joined_count = Arc::clone(&worker_joined_count);
+                let worker_left_count = Arc::clone(&worker_left_count);
                 let poisoned_count = Arc::clone(&poisoned_count);
                 move |event| match event {
                     LifecycleEvent::GroupAdded(_) => {
                         group_added_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    LifecycleEvent::WorkerReady(_) => {
-                        worker_ready_count.fetch_add(1, Ordering::Relaxed);
+                    LifecycleEvent::WorkerJoined(_) => {
+                        worker_joined_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    LifecycleEvent::WorkerLeaving(_) => {
-                        worker_leaving_count.fetch_add(1, Ordering::Relaxed);
+                    LifecycleEvent::WorkerLeft(_) => {
+                        worker_left_count.fetch_add(1, Ordering::Relaxed);
                     }
                     LifecycleEvent::PoolPoisoned(_) => {
                         poisoned_count.fetch_add(1, Ordering::Relaxed);
@@ -3352,8 +3353,8 @@ fn select_group_panic_after_group_add_does_not_invoke_group_added() {
         drop(pool);
 
         assert_eq!(group_added_count.load(Ordering::Relaxed), 0);
-        assert_eq!(worker_ready_count.load(Ordering::Relaxed), 0);
-        assert_eq!(worker_leaving_count.load(Ordering::Relaxed), 0);
+        assert_eq!(worker_joined_count.load(Ordering::Relaxed), 0);
+        assert_eq!(worker_left_count.load(Ordering::Relaxed), 0);
         assert_eq!(poisoned_count.load(Ordering::Relaxed), 1);
     });
 }
@@ -3410,8 +3411,8 @@ fn post_admission_trace_panic_delivers_admitted_and_cancelled_without_workers() 
 
         fn started(&mut self, _worker: WorkerEvent<'_>) {}
 
-        fn finished(self, outcome: TaskObserverEnd) {
-            assert_eq!(outcome, TaskObserverEnd::Cancelled);
+        fn finished(self, outcome: TaskCompletion) {
+            assert_eq!(outcome, TaskCompletion::Cancelled);
             panic!("cancellation observer panic");
         }
     }

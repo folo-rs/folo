@@ -208,7 +208,7 @@ impl BoundBuiltInPolicy {
                 // Start workers only after OnceLock publishes the route so a reentrant
                 // submission cannot deadlock on the slot. `PoolInner::select_group` defers
                 // `GroupAdded` until this call returns, and worker readiness ensures
-                // `GroupAdded` completes before `WorkerReady`.
+                // `GroupAdded` completes before `WorkerJoined`.
                 self.start_lazy_workers(
                     created
                         .as_ref()
@@ -275,7 +275,7 @@ impl BoundBuiltInPolicy {
         // Start workers only after OnceLock publishes the route so a reentrant submission
         // cannot deadlock on the slot. `PoolInner::select_group` defers `GroupAdded` until
         // this call returns, and worker readiness ensures `GroupAdded` completes before
-        // `WorkerReady`.
+        // `WorkerJoined`.
         self.start_lazy_workers(created.then_some((&route.group, target.group, &route.affinity)));
         self.expand_if_needed(route, members, target);
         route.group.id()

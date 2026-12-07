@@ -19,8 +19,8 @@ use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{
-    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskExecutionObserver, TaskHookSnapshot,
-    TaskObserverEnd,
+    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskCompletion, TaskExecutionObserver,
+    TaskHookSnapshot,
 };
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
@@ -144,12 +144,12 @@ impl PoolRuntime {
         self.hooks.retain_lifecycle_hook(&self.pool_name)
     }
 
-    pub(crate) fn notify_worker_ready(&self, group_id: WorkerGroupId) {
-        self.hooks.notify_worker_ready(&self.pool_name, group_id);
+    pub(crate) fn notify_worker_joined(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_joined(&self.pool_name, group_id);
     }
 
-    pub(crate) fn notify_worker_leaving(&self, group_id: WorkerGroupId) {
-        self.hooks.notify_worker_leaving(&self.pool_name, group_id);
+    pub(crate) fn notify_worker_left(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_left(&self.pool_name, group_id);
     }
 
     pub(crate) fn notify_pool_stopped(&self) {
@@ -190,7 +190,7 @@ impl PoolRuntime {
             .task_event_mask()
             .intersection(
                 crate::hooks::TaskEvents::STARTED
-                    | crate::hooks::TaskEvents::FINISHED
+                    | crate::hooks::TaskEvents::COMPLETED
                     | crate::hooks::TaskEvents::CANCELLED,
             )
             .is_empty()
@@ -199,7 +199,7 @@ impl PoolRuntime {
     /// Runs the consuming terminal callback and identifies its panic as an observer failure.
     pub(crate) fn run_observation_finished<O: TaskExecutionObserver>(
         observer: O,
-        outcome: TaskObserverEnd,
+        outcome: TaskCompletion,
     ) {
         observer.finished(outcome);
     }

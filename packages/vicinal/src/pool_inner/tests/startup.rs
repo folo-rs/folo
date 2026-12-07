@@ -65,7 +65,7 @@ impl BoundPolicy for GatedSelectionPolicy {
 #[derive(Debug, Eq, PartialEq)]
 enum StartupEvent {
     SelectionEntered,
-    SubmissionFinished,
+    SubmissionCompleted,
     WorkerWaiting,
     WorkerExited,
     WorkerPanicked,
@@ -75,7 +75,7 @@ enum StartupEvent {
 #[derive(Debug, Eq, PartialEq)]
 enum ShutdownEvent {
     Waiting,
-    Finished,
+    Completed,
 }
 
 /// Fails exactly at custom policy selection after the pool has bound that policy.
@@ -242,7 +242,7 @@ fn shutdown_waits_for_worker_but_not_for_policy_selection() {
         );
         let starter = spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| block_on(scheduler.spawn(|| 42))));
-            events.send(StartupEvent::SubmissionFinished).unwrap();
+            events.send(StartupEvent::SubmissionCompleted).unwrap();
             result
         });
 
@@ -276,7 +276,7 @@ fn shutdown_waits_for_worker_but_not_for_policy_selection() {
         );
         let shutdown = spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| drop(pool)));
-            shutdown_events.send(ShutdownEvent::Finished).unwrap();
+            shutdown_events.send(ShutdownEvent::Completed).unwrap();
             result
         });
         let first = shutdown_progress.recv();
