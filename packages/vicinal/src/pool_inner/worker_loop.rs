@@ -12,12 +12,26 @@ use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
 use crate::{
     IterationResult, NEVER_POISONED, PanicFailures, PoolRuntime, WorkerCore, WorkerGroupState,
+    metrics,
 };
 
 /// Keeps worker failure publication pending until the task's remaining cleanup has completed.
 enum ExecutionPublication<'a> {
     Reserved(ReservedCallbackFailure<'a>),
     Secondary(PanicFailures),
+}
+
+/// Publishes pending worker metrics during normal return or unwinding.
+struct WorkerMetricsExitPush {
+    has_unpushed_metrics: bool,
+}
+
+impl Drop for WorkerMetricsExitPush {
+    fn drop(&mut self) {
+        if self.has_unpushed_metrics {
+            metrics::push_worker_metrics();
+        }
+    }
 }
 
 /// Runs one worker through policy updates, task dispatch and wake/lost-notification handling.
@@ -35,12 +49,11 @@ pub(crate) fn worker_loop_with(
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> bool {
+    let mut metrics_exit_push = WorkerMetricsExitPush {
+        has_unpushed_metrics: false,
+    };
     let pool_id = runtime.pool_id();
-    let core = WorkerCore::new(
-        &state.urgent_queue,
-        &state.regular_queue,
-        &state.shutdown_flag,
-    );
+    let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
     loop {
         if refresh_update(state, &mut revision, update).is_break() {
             break;
@@ -57,19 +70,22 @@ pub(crate) fn worker_loop_with(
         );
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(WorkerTaskFailure::Execution(publication, cleanup)) => match publication {
-                ExecutionPublication::Reserved(reservation) => {
-                    reservation.finish(cleanup);
-                    return true;
-                }
-                ExecutionPublication::Secondary(failures) => {
-                    if let Some(cleanup) = cleanup {
-                        runtime.fail_task_cleanup(cleanup);
+            Err(WorkerTaskFailure::Execution(publication, cleanup)) => {
+                metrics_exit_push.has_unpushed_metrics = true;
+                match publication {
+                    ExecutionPublication::Reserved(reservation) => {
+                        reservation.finish(cleanup);
+                        return true;
                     }
-                    runtime.fail(failures);
-                    return false;
+                    ExecutionPublication::Secondary(failures) => {
+                        if let Some(cleanup) = cleanup {
+                            runtime.fail_task_cleanup(cleanup);
+                        }
+                        runtime.fail(failures);
+                        return false;
+                    }
                 }
-            },
+            }
             Err(WorkerTaskFailure::Cancellation {
                 cleanup,
                 handling_selected_failure,
@@ -80,6 +96,7 @@ pub(crate) fn worker_loop_with(
 
         match outcome {
             IterationResult::ExecutedUrgent | IterationResult::ExecutedRegular => {
+                metrics_exit_push.has_unpushed_metrics = true;
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id,
@@ -90,13 +107,17 @@ pub(crate) fn worker_loop_with(
             }
             IterationResult::Shutdown => break,
             IterationResult::WaitingForWork => {
+                if metrics_exit_push.has_unpushed_metrics {
+                    metrics::push_worker_metrics();
+                    metrics_exit_push.has_unpushed_metrics = false;
+                }
+
                 listener!(state.wake_event => listener);
 
                 // A change between the worker core's empty observation and listener
                 // registration cannot notify this listener. Recheck every possible change
                 // after registration; only an unchanged state is allowed to sleep.
-                if !state.urgent_queue.lock().expect(NEVER_POISONED).is_empty()
-                    || !state.regular_queue.lock().expect(NEVER_POISONED).is_empty()
+                if !state.queues.lock().expect(NEVER_POISONED).is_empty()
                     || state.shutdown_flag.load(Ordering::Acquire)
                     || state.update_revision.load(Ordering::Acquire) != revision
                 {
@@ -180,7 +201,7 @@ mod tests {
                 observed: Arc::clone(&observed),
             },
         );
-        state.regular_queue.lock().unwrap().push_back(task);
+        state.queues.lock().unwrap().push(task, false);
         state.update_revision.store(1, Ordering::Release);
 
         let mut revision = 0;
@@ -198,11 +219,7 @@ mod tests {
                 applied.store(calls.into(), Ordering::Release);
             }
         }));
-        let core = WorkerCore::new(
-            &state.urgent_queue,
-            &state.regular_queue,
-            &state.shutdown_flag,
-        );
+        let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
         let runtime = PoolRuntime::new(
             0,
             "updates".to_string(),
@@ -239,13 +256,16 @@ mod tests {
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let slot = crate::alloc_uninit_task_slot();
-        state.regular_queue.lock().unwrap().push_back(init_task(
-            slot,
-            ObserveUpdate {
-                applied: Arc::clone(&applied),
-                observed: Arc::clone(&observed),
-            },
-        ));
+        state.queues.lock().unwrap().push(
+            init_task(
+                slot,
+                ObserveUpdate {
+                    applied: Arc::clone(&applied),
+                    observed: Arc::clone(&observed),
+                },
+            ),
+            false,
+        );
         state.update_revision.store(1, Ordering::Release);
 
         let mut revision = 0;
@@ -259,11 +279,7 @@ mod tests {
                 runtime.stop_workers();
             }
         }));
-        let core = WorkerCore::new(
-            &state.urgent_queue,
-            &state.regular_queue,
-            &state.shutdown_flag,
-        );
+        let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
 
         let outcome = core
             .run_one_iteration_with(

@@ -40,7 +40,10 @@ impl<'a> GroupSample<'a> {
     fn capture(groups: &'a WorkerGroups, id: WorkerGroupId) -> Self {
         let state = groups.resolve(id);
         let worker_count = state.worker_count();
-        let (regular_queue_len, urgent_queue_len) = queue_depths(state);
+        let queues = state.queues.lock().expect(NEVER_POISONED);
+        let (regular_queue_len, urgent_queue_len) = queues.queue_depths();
+        let admitted_tasks = queues.admitted_tasks();
+        drop(queues);
 
         Self {
             id,
@@ -48,7 +51,7 @@ impl<'a> GroupSample<'a> {
             worker_count,
             regular_queue_len,
             urgent_queue_len,
-            admitted_tasks: state.admitted_tasks(),
+            admitted_tasks,
         }
     }
 
@@ -117,26 +120,6 @@ impl Debug for GroupSample<'_> {
             .field("admitted_tasks", &self.admitted_tasks)
             .finish_non_exhaustive()
     }
-}
-
-/// Captures queue lengths independently so neither queue waits for both observations.
-fn queue_depths(state: &WorkerGroupState) -> (usize, usize) {
-    // Inspection permits weakly consistent observations, so a stalled queue must not prevent
-    // submissions or dequeues on the other queue while its metric is unavailable.
-    let regular_queue_len = {
-        // A regular-queue poison indicates an internal invariant failure: this guard covers only
-        // length observation. Task movement, execution, destruction and formatting stay outside.
-        let regular = state.regular_queue.lock().expect(NEVER_POISONED);
-        regular.len()
-    };
-    let urgent_queue_len = {
-        // The urgent queue has the same independent poison invariant; inspection must not invoke
-        // caller code while holding either queue guard.
-        let urgent = state.urgent_queue.lock().expect(NEVER_POISONED);
-        urgent.len()
-    };
-
-    (regular_queue_len, urgent_queue_len)
 }
 
 #[cfg(test)]
@@ -479,9 +462,7 @@ mod tests {
     impl std::fmt::Write for LockProbe<'_> {
         fn write_str(&mut self, s: &str) -> FmtResult {
             let state = self.groups.resolve(self.id);
-            let regular = state.regular_queue.try_lock();
-            let urgent = state.urgent_queue.try_lock();
-            if regular.is_err() || urgent.is_err() {
+            if state.queues.try_lock().is_err() {
                 return Err(FmtError);
             }
 

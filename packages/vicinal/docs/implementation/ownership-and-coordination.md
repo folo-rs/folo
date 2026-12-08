@@ -25,15 +25,14 @@ group registry or allocating. `Pool::inspect_groups()` captures the registry's g
 copying every ID once while holding the append-only registry lock, returning an iterator that owns
 that vector and borrows the registry. It never snapshots `WorkerGroup` records or handles.
 Iterating streams the captured IDs, resolves one state at a time and returns a `GroupSample` after
-copying its numeric observations. The queue depths are sampled independently so inspection never
-holds one queue while waiting for the other. These observations are weakly consistent and may
-represent different instants under concurrent activity. Queue locks are released before the sample
-can expose the policy-provided description to caller formatting code.
+copying its numeric observations. Queue depths and the cumulative admission count come from one
+queue-mutex scope so each group sample observes those related values consistently. The queue lock
+is released before the sample can expose the policy-provided description to caller formatting code.
 
-Each group stores a relaxed cumulative admission counter. Successful queue insertion increments it
-while holding the queue mutex before releasing the lock and notifying workers; unsuccessful
-shutdown rejection does not. Poison-state inspection calls only the runtime's observational
-predicate and cannot transfer or report the retained failure payload.
+Each group stores both priority queues and its cumulative admission count behind one mutex.
+Successful queue insertion increments the counter in that same scope before releasing the lock and
+notifying workers; unsuccessful shutdown rejection does not. Poison-state inspection calls only
+the runtime's observational predicate and cannot transfer or report the retained failure payload.
 
 For binding-time startup, a policy borrows the group to synchronously reserve a
 `vicinal::worker_policy::Worker`, then moves only that reserved value into the policy-owned
@@ -77,9 +76,9 @@ needs the text, outside pool locks. Group lookup and the first infrastructure-fa
 not invoke the formatter: one uses the group's identity, and the other must work even when policy
 code fails.
 
-Each group owns its queues, wake and shutdown signals, result channels and participation state.
-Task storage belongs to the submitting thread and crosses to workers through pooled handles. Workers
-consume only their group's queues.
+Each group owns its queues, wake and shutdown signals, and participation state. Task and result
+channel storage belongs to the submitting thread and crosses to workers through pooled handles.
+Workers consume only their group's queues.
 Processor groups use direct indexed lookup. Regional groups use compact slots for the
 populated regions, with binary search over sorted IDs; storage does not scale with the
 highest region ID. Regions without eligible processors have no slot. System pools have a

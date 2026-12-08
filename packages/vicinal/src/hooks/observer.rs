@@ -6,6 +6,7 @@ use std::sync::Arc;
 use pin_project::pin_project;
 use plurality::{Box as PoolBox, MultiPool, coerce};
 
+use crate::TaskDispatch;
 use crate::hooks::{TaskInfo, WorkerEvent};
 
 /// Observes one task through execution or cancellation.
@@ -112,13 +113,17 @@ pub(crate) type ErasedTaskObserverHandle = PoolBox<dyn ErasedTaskObserver>;
 
 /// Factory and per-task allocation bridge stored once in pool hooks.
 pub(crate) trait TaskObserverFactory: Send + Sync {
-    fn create_and_allocate(&self, info: TaskInfo<'_>, reservation: &mut dyn TaskAllocation);
+    fn create_and_allocate(
+        &self,
+        info: TaskInfo<'_>,
+        reservation: &mut dyn TaskAllocation,
+    ) -> ErasedTaskObserverHandle;
 }
 
 /// Reserves and initializes a concrete task around an erased observer.
 pub(crate) trait TaskAllocation {
     fn reserve(&mut self, pool: &MultiPool);
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle);
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>);
 }
 
 /// Concrete type-erased observer factory.
@@ -141,7 +146,11 @@ where
     F: Fn(TaskInfo<'_>) -> O + Send + Sync + 'static,
     O: TaskObserver,
 {
-    fn create_and_allocate(&self, info: TaskInfo<'_>, reservation: &mut dyn TaskAllocation) {
+    fn create_and_allocate(
+        &self,
+        info: TaskInfo<'_>,
+        reservation: &mut dyn TaskAllocation,
+    ) -> ErasedTaskObserverHandle {
         let mut observer_slot = crate::with_task_pool(|pool| {
             let observer_slot = pool.alloc_uninit_box::<ObserverSlot<O>>();
             reservation.reserve(pool);
@@ -158,7 +167,7 @@ where
         }
         // SAFETY: The immediately preceding write initializes this exact slot.
         let observer = unsafe { observer_slot.assume_init() };
-        reservation.initialize(PoolBox::unsize(observer, coerce!(dyn ErasedTaskObserver)));
+        PoolBox::unsize(observer, coerce!(dyn ErasedTaskObserver))
     }
 }
 

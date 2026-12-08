@@ -6,7 +6,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
-use events_once::PooledSender;
+use events_once::{EventLake, PooledReceiver, PooledSender};
 use fast_time::{Clock, Instant};
 use pin_project::{pin_project, pinned_drop};
 use plurality::{Box as PoolBox, MultiPool, coerce};
@@ -26,9 +26,22 @@ thread_local! {
     /// free lock-free from any worker thread and retain pool chunks via atomic refcounting
     /// if the submitting thread exits before its tasks finish.
     static TASK_POOL: MultiPool = MultiPool::new();
+
+    /// Per-submitting-thread heterogeneous pool for joined-task result channels.
+    ///
+    /// Separating submitting threads avoids contention on the lake's allocation lock. Rented
+    /// endpoints retain their plurality storage after this thread exits and the lake is destroyed.
+    static RESULT_EVENT_LAKE: EventLake = EventLake::new();
 }
 
 pub(crate) const TASK_LOG_TARGET: &str = module_path!();
+
+/// Rents one joined-task result channel from the current thread's reusable event storage.
+pub(crate) fn rent_result_channel<T: Send + 'static>() -> (PooledSender<T>, PooledReceiver<T>) {
+    RESULT_EVENT_LAKE
+        .try_with(EventLake::rent)
+        .unwrap_or_else(|_| EventLake::new().rent())
+}
 
 /// Runs one allocation operation against the current thread's reusable task storage.
 pub(crate) fn with_task_pool<R>(f: impl FnOnce(&MultiPool) -> R) -> R {
@@ -490,7 +503,6 @@ pub(crate) struct JoinedReservation<'a, R: Send + 'static, F: FnOnce() -> R + Se
     spawn_time: Instant,
     slot: Option<UninitTaskHandle<ObservedTask<ObservedJoinedBody<F, R>>>>,
     handle: Option<ErasedTaskHandle>,
-    dispatch: Arc<TaskDispatch>,
 }
 
 impl<'a, R, F> JoinedReservation<'a, R, F>
@@ -502,7 +514,6 @@ where
         body: &'a mut Option<F>,
         sender: PooledSender<TaskResult<R>>,
         spawn_time: Instant,
-        dispatch: Arc<TaskDispatch>,
     ) -> Self {
         Self {
             body,
@@ -510,7 +521,6 @@ where
             spawn_time,
             slot: None,
             handle: None,
-            dispatch,
         }
     }
     pub(crate) fn into_handle(mut self) -> ErasedTaskHandle {
@@ -528,7 +538,8 @@ where
     fn reserve(&mut self, pool: &MultiPool) {
         self.slot = Some(pool.alloc_uninit_box());
     }
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
+
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>) {
         let task = ObservedTask {
             body: Some(ObservedJoinedBody {
                 task: self
@@ -544,7 +555,7 @@ where
             observer: Some(observer),
             pending_terminal: None,
             admitted: false,
-            dispatch: Some(Arc::clone(&self.dispatch)),
+            dispatch: Some(dispatch),
         };
         self.handle = Some(init_task(
             self.slot.take().expect("allocation reserves one task slot"),
@@ -558,21 +569,15 @@ pub(crate) struct ForgetReservation<'a, F: FnOnce() + Send + 'static> {
     spawn_time: Instant,
     slot: Option<UninitTaskHandle<ObservedTask<ObservedForgetBody<F>>>>,
     handle: Option<ErasedTaskHandle>,
-    dispatch: Arc<TaskDispatch>,
 }
 
 impl<'a, F: FnOnce() + Send + 'static> ForgetReservation<'a, F> {
-    pub(crate) fn new(
-        body: &'a mut Option<F>,
-        spawn_time: Instant,
-        dispatch: Arc<TaskDispatch>,
-    ) -> Self {
+    pub(crate) fn new(body: &'a mut Option<F>, spawn_time: Instant) -> Self {
         Self {
             body,
             spawn_time,
             slot: None,
             handle: None,
-            dispatch,
         }
     }
     pub(crate) fn into_handle(mut self) -> ErasedTaskHandle {
@@ -586,7 +591,8 @@ impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
     fn reserve(&mut self, pool: &MultiPool) {
         self.slot = Some(pool.alloc_uninit_box());
     }
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
+
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>) {
         let task = ObservedTask {
             body: Some(ObservedForgetBody {
                 task: self
@@ -598,7 +604,7 @@ impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
             observer: Some(observer),
             pending_terminal: None,
             admitted: false,
-            dispatch: Some(Arc::clone(&self.dispatch)),
+            dispatch: Some(dispatch),
         };
         self.handle = Some(init_task(
             self.slot.take().expect("allocation reserves one task slot"),

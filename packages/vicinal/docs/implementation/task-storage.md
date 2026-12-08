@@ -7,6 +7,10 @@ allocations on one thread rather than adding synchronization for a non-target wo
 routes task layouts to reusable slots. An owning handle can be queued, executed, and released on
 another thread without accessing that thread-local pool object.
 
+Joined-task result channels come from a separate `EventLake` owned by that submitting thread.
+This removes contention between submitting threads. As with task storage, rented endpoint handles
+retain the lake's backing plurality storage after their submitting thread exits.
+
 Unhooked tasks reserve and initialize one task box. Hooked tasks reserve two uninitialized boxes
 from the submitting thread's pool in one thread-local lookup: an `ObserverSlot<O>` and an
 `ObservedTask<B>`. The submitting thread leaves the lookup before invoking the observer factory or
@@ -37,6 +41,5 @@ formatting them into a new message or requiring recovery payloads to be `Sync`. 
 the resulting value through standard `Error + Send + Sync + 'static` bounds. A panicking recovery
 payload destructor propagates its panic before conversion returns.
 
-Result channels use a separate typed pool. Normal execution, panic results, and cancellation all
-retain the original channel behavior while observed tasks add the observer box and pending terminal
-handoff.
+Normal execution, panic results, and cancellation all retain the original channel behavior while
+observed tasks add the observer box and pending terminal handoff.

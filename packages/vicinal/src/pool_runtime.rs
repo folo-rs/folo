@@ -1,7 +1,6 @@
 //! Pool-wide terminal state shared by every policy-created worker group.
 
 use std::any::Any;
-use std::collections::VecDeque;
 use std::mem::replace;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -13,16 +12,12 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Result as ThreadResult;
 
-use events_once::EventLake;
 use tracing::error;
 
 use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskObserverHook};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
-use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
-    extract_panic_message,
-};
+use crate::{NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState, extract_panic_message};
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
@@ -63,7 +58,6 @@ pub(crate) struct PoolRuntime {
     failure: Mutex<FailureState>,
     // Only construction waits for a publisher; reentrant submissions must never wait on it.
     failure_published: Condvar,
-    pub(crate) result_channel_pool: EventLake,
 }
 
 impl PoolRuntime {
@@ -97,7 +91,6 @@ impl PoolRuntime {
             before_failure_publication_finish: OnceLock::new(),
             failure: Mutex::new(FailureState::Vacant),
             failure_published: Condvar::new(),
-            result_channel_pool: EventLake::new(),
         })
     }
 
@@ -801,16 +794,12 @@ struct WorkerLifecycle {
     binding_workers: usize,
 }
 
-fn drain_queue(
-    queue: &Mutex<VecDeque<ErasedTaskHandle>>,
+fn drain_registered_group(
+    group: &WorkerGroupState,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
-    loop {
-        let task = queue.lock().expect(NEVER_POISONED).pop_front();
-        let Some(task) = task else {
-            return;
-        };
-
+    let (urgent, regular) = group.queues.lock().expect(NEVER_POISONED).drain_all();
+    for task in urgent.into_iter().chain(regular) {
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
         // invoked while another destructor is unwinding.
         let result = catch_unwind(AssertUnwindSafe(|| drop(task)));
@@ -823,8 +812,7 @@ fn drain_registered_groups(
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
     for group in groups {
-        drain_queue(&group.urgent_queue, record_failure);
-        drain_queue(&group.regular_queue, record_failure);
+        drain_registered_group(&group, record_failure);
     }
 }
 

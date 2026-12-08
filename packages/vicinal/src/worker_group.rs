@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
+use std::mem::take;
 #[cfg(test)]
 use std::num::NonZero;
 use std::ops::ControlFlow;
@@ -13,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -23,7 +24,6 @@ use std::thread::Builder;
 use std::thread::JoinHandle;
 
 use event_listener::Event;
-use events_once::EventLake;
 #[cfg(test)]
 use many_cpus::ProcessorSet;
 use tracing::{debug, error};
@@ -203,15 +203,7 @@ impl WorkerGroup {
     /// happens before its admission to a queue.
     #[must_use]
     pub fn queue_len(&self) -> usize {
-        // Both queues are held to prevent workers from changing the observed total between
-        // the two lengths. Existing queue operations lock at most one queue at a time.
-        let urgent = self.state.urgent_queue.lock().expect(NEVER_POISONED);
-        let regular = self.state.regular_queue.lock().expect(NEVER_POISONED);
-
-        urgent
-            .len()
-            .checked_add(regular.len())
-            .expect("both queue allocations coexist in one addressable process space")
+        self.state.queues.lock().expect(NEVER_POISONED).len()
     }
 
     pub(crate) fn execute_worker(
@@ -710,6 +702,65 @@ enum GroupAddedState {
     Aborted,
 }
 
+/// Owns a worker group's pending tasks and cumulative admission count.
+///
+/// All values change together under the group's queue mutex. Task handles leave this scope before
+/// execution or destruction so user-provided destructors cannot re-enter queue operations.
+pub(crate) struct TaskQueues {
+    urgent: VecDeque<ErasedTaskHandle>,
+    regular: VecDeque<ErasedTaskHandle>,
+    admitted_tasks: u64,
+}
+
+impl TaskQueues {
+    pub(crate) fn new() -> Self {
+        Self {
+            urgent: VecDeque::new(),
+            regular: VecDeque::new(),
+            admitted_tasks: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, task: ErasedTaskHandle, urgent: bool) {
+        if urgent {
+            self.urgent.push_back(task);
+        } else {
+            self.regular.push_back(task);
+        }
+        self.admitted_tasks = self.admitted_tasks.wrapping_add(1);
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<(ErasedTaskHandle, bool)> {
+        self.urgent
+            .pop_front()
+            .map(|task| (task, true))
+            .or_else(|| self.regular.pop_front().map(|task| (task, false)))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.regular.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.urgent
+            .len()
+            .checked_add(self.regular.len())
+            .expect("both queue allocations coexist in one addressable process space")
+    }
+
+    pub(crate) fn queue_depths(&self) -> (usize, usize) {
+        (self.regular.len(), self.urgent.len())
+    }
+
+    pub(crate) fn admitted_tasks(&self) -> u64 {
+        self.admitted_tasks
+    }
+
+    pub(crate) fn drain_all(&mut self) -> (VecDeque<ErasedTaskHandle>, VecDeque<ErasedTaskHandle>) {
+        (take(&mut self.urgent), take(&mut self.regular))
+    }
+}
+
 /// Owns the queues and shared state of one worker group.
 ///
 /// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
@@ -717,14 +768,14 @@ enum GroupAddedState {
 pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
 
-    pub(crate) urgent_queue: Mutex<VecDeque<ErasedTaskHandle>>,
-    pub(crate) regular_queue: Mutex<VecDeque<ErasedTaskHandle>>,
+    pub(crate) queues: Mutex<TaskQueues>,
     pub(crate) wake_event: Event,
     pub(crate) shutdown_flag: AtomicBool,
     pub(crate) update_revision: AtomicUsize,
 
-    pub(crate) result_channel_pool: EventLake,
-    pub(crate) admitted_tasks: AtomicU64,
+    // Pool task-hook registration is fixed while groups serve submissions. Caching that fact
+    // avoids taking the dispatch mutex for every unhooked spawn.
+    has_task_hook: bool,
     task_dispatch: Mutex<Option<Arc<TaskDispatch>>>,
     #[cfg(test)]
     after_task_dispatch: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
@@ -776,21 +827,27 @@ impl WorkerGroupState {
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
     ) -> Self {
-        Self::with_dispatch(description, needs_group_added_notification, None)
+        Self::with_dispatch(description, needs_group_added_notification, false, None)
     }
 
     /// Creates group state with stable runtime observation owned once by the group.
     pub(crate) fn new_with_runtime(
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
-        _runtime: &Arc<PoolRuntime>,
+        runtime: &Arc<PoolRuntime>,
     ) -> Self {
-        Self::with_dispatch(description, needs_group_added_notification, None)
+        Self::with_dispatch(
+            description,
+            needs_group_added_notification,
+            runtime.has_task_hook(),
+            None,
+        )
     }
 
     fn with_dispatch(
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
+        has_task_hook: bool,
         task_dispatch: Option<Arc<TaskDispatch>>,
     ) -> Self {
         let initial_state = if needs_group_added_notification {
@@ -800,13 +857,11 @@ impl WorkerGroupState {
         };
         Self {
             description: WorkerGroupDescription::new(description),
-            urgent_queue: Mutex::new(VecDeque::new()),
-            regular_queue: Mutex::new(VecDeque::new()),
+            queues: Mutex::new(TaskQueues::new()),
             wake_event: Event::new(),
             shutdown_flag: AtomicBool::new(false),
             update_revision: AtomicUsize::new(0),
-            result_channel_pool: EventLake::new(),
-            admitted_tasks: AtomicU64::new(0),
+            has_task_hook,
             task_dispatch: Mutex::new(task_dispatch),
             #[cfg(test)]
             after_task_dispatch: OnceLock::new(),
@@ -834,6 +889,11 @@ impl WorkerGroupState {
             #[cfg(test)]
             initialization_changed: Condvar::new(),
         }
+    }
+
+    /// Reports whether this group participates in hooked task submission.
+    pub(crate) fn has_task_hook(&self) -> bool {
+        self.has_task_hook
     }
 
     /// Retains the group-local dispatch allocation for an observed submission.
@@ -988,12 +1048,6 @@ impl WorkerGroupState {
         }
     }
 
-    pub(crate) fn record_task_admitted(&self) {
-        // This is a value-only monotonic observation counter; no other state is published
-        // through it, so Relaxed is sufficient.
-        self.admitted_tasks.fetch_add(1, Ordering::Relaxed);
-    }
-
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
     // transition, which cannot be detected deterministically without a real-time timeout.
     #[cfg_attr(test, mutants::skip)]
@@ -1005,11 +1059,6 @@ impl WorkerGroupState {
             .expect("worker initialization state remains valid");
         self.initialization_changed.notify_all();
         drop(progress);
-    }
-
-    pub(crate) fn admitted_tasks(&self) -> u64 {
-        // Pair with record_task_admitted(): inspection reads only the counter value.
-        self.admitted_tasks.load(Ordering::Relaxed)
     }
 
     pub(crate) fn worker_count(&self) -> usize {

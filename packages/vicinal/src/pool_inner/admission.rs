@@ -165,17 +165,12 @@ impl PoolInner {
         task: ErasedTaskHandle,
         urgent: bool,
     ) -> Result<AdmissionOutcome, SubmissionFailure> {
-        let queue = if urgent {
-            &state.urgent_queue
-        } else {
-            &state.regular_queue
-        };
         let mut task = Some(task);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let mut queue = queue.lock().expect(NEVER_POISONED);
+            let mut queues = state.queues.lock().expect(NEVER_POISONED);
 
             if self.runtime.is_poisoned() {
-                drop(queue);
+                drop(queues);
                 panic!("worker pool is poisoned");
             }
             if self.runtime.is_shutdown() {
@@ -191,11 +186,10 @@ impl PoolInner {
             if TRACK_ADMISSION {
                 prepared.as_pin_mut().mark_admitted();
             }
-            queue.push_back(prepared);
+            queues.push(prepared, urgent);
             // Keep the queue locked until the observation is published so a worker cannot
             // finish an admitted task before inspection can record the admission.
-            state.record_task_admitted();
-            drop(queue);
+            drop(queues);
             state.wake_event.notify(1.additional());
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {

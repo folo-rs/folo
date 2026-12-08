@@ -13,7 +13,8 @@ use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, ForgetReservation, JoinHandle, JoinedReservation, PoolInner,
     TaskAdmissionTracking, TaskDispatch, TaskResult, VicinalTask, WorkerGroupState,
-    cancel_joined_task, discard_task_after_failure, init_task, wrap_task, wrap_task_and_forget,
+    cancel_joined_task, discard_task_after_failure, init_task, rent_result_channel, wrap_task,
+    wrap_task_and_forget,
 };
 
 /// A clonable handle for spawning tasks on a pool.
@@ -114,7 +115,7 @@ impl Scheduler {
     {
         if self.inner.runtime.is_shutdown() {
             trace!(target: POOL_LOG_TARGET, pool_id = self.inner.pool_id, "abandoned task during shutdown");
-            let (sender, receiver) = self.inner.runtime.result_channel_pool.rent();
+            let (sender, receiver) = rent_result_channel();
             cancel_joined_task(
                 task.take()
                     .expect("shutdown cancellation consumes the body"),
@@ -129,14 +130,13 @@ impl Scheduler {
             return Err(self.inner.reject_after_selection(task));
         }
         let state = self.inner.groups.resolve(group);
-        let (sender, receiver) = state.result_channel_pool.rent();
+        let (sender, receiver) = rent_result_channel();
         let priority = TaskPriority::from_urgent(urgent);
 
-        let submission = if self.inner.runtime.has_task_hook()
+        let submission = if state.has_task_hook()
             && let Some(dispatch) = state.retain_task_dispatch()
         {
-            let mut reservation =
-                JoinedReservation::new(task, sender, spawn_time, Arc::clone(&dispatch));
+            let mut reservation = JoinedReservation::new(task, sender, spawn_time);
             reservation = self.create_and_allocate(
                 dispatch,
                 group,
@@ -185,10 +185,10 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let priority = TaskPriority::from_urgent(urgent);
 
-        if self.inner.runtime.has_task_hook()
+        if state.has_task_hook()
             && let Some(dispatch) = state.retain_task_dispatch()
         {
-            let reservation = ForgetReservation::new(task, spawn_time, Arc::clone(&dispatch));
+            let reservation = ForgetReservation::new(task, spawn_time);
             let reservation = self.create_and_allocate(
                 dispatch,
                 group,
@@ -223,18 +223,21 @@ impl Scheduler {
     where
         T: TaskAllocation,
     {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        let allocation = catch_unwind(AssertUnwindSafe(|| {
             let info = TaskInfo::new(dispatch.pool_name(), group, priority, caller, body_size);
             dispatch
                 .factory()
-                .create_and_allocate(info, &mut reservation);
-        })) {
+                .create_and_allocate(info, &mut reservation)
+        }));
+        if let Err(payload) = allocation {
             // Claim the factory failure before disposing retained dispatch state. Dropping the
             // factory capture can reenter the scheduler and must observe this poison first.
             let failures = self.inner.runtime.fail_for_submission(payload);
             let cleanup = discard_task_after_failure((reservation, dispatch));
             return Err(SubmissionFailure::new(failures, cleanup));
         }
+        let observer = allocation.expect("successful factory invocation retains its observer");
+        reservation.initialize(observer, dispatch);
 
         Ok(reservation)
     }

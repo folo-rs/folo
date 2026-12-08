@@ -1,11 +1,13 @@
 //! Worker thread logic for executing tasks from queues.
 
-use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
-use std::sync::atomic::{self, AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::{self, Ordering};
 
 use crate::hooks::WorkerEvent;
+use crate::worker_group::TaskQueues;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, discard_task_after_failure,
 };
@@ -16,26 +18,26 @@ use crate::{
 /// single iteration be driven directly by tests without spawning a thread or constructing a
 /// pool. Priority between the two queues lives here and nowhere else.
 pub(crate) struct WorkerCore<'a> {
-    urgent_queue: &'a Mutex<VecDeque<ErasedTaskHandle>>,
-    regular_queue: &'a Mutex<VecDeque<ErasedTaskHandle>>,
+    queues: &'a Mutex<TaskQueues>,
+    #[cfg(test)]
     shutdown_flag: &'a AtomicBool,
 }
 
 impl<'a> WorkerCore<'a> {
-    pub(crate) fn new(
-        urgent_queue: &'a Mutex<VecDeque<ErasedTaskHandle>>,
-        regular_queue: &'a Mutex<VecDeque<ErasedTaskHandle>>,
-        shutdown_flag: &'a AtomicBool,
-    ) -> Self {
+    pub(crate) fn new(queues: &'a Mutex<TaskQueues>, _shutdown_flag: &'a AtomicBool) -> Self {
         Self {
-            urgent_queue,
-            regular_queue,
-            shutdown_flag,
+            queues,
+            #[cfg(test)]
+            shutdown_flag: _shutdown_flag,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn run_one_iteration(&self) -> IterationResult {
+        if self.shutdown_before_iteration() {
+            return IterationResult::Shutdown;
+        }
+
         let runtime = PoolRuntime::new(
             0,
             "test".to_owned(),
@@ -60,6 +62,10 @@ impl<'a> WorkerCore<'a> {
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
+        if self.shutdown_before_iteration() {
+            return Ok(IterationResult::Shutdown);
+        }
+
         let runtime = PoolRuntime::new(
             0,
             "test".to_owned(),
@@ -76,6 +82,9 @@ impl<'a> WorkerCore<'a> {
         )
     }
 
+    // The worker loop checks shutdown before calling this method and refreshes lifecycle updates
+    // again in `before_task` after dequeue. Keeping a separate pre-pop check here would duplicate
+    // the worker loop's check without eliminating the required post-dequeue cancellation point.
     // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn run_one_iteration_with_worker<P>(
@@ -85,34 +94,33 @@ impl<'a> WorkerCore<'a> {
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
-        // We first check with Relaxed to minimize overhead, as this will be called often.
-        if self.shutdown_flag.load(Ordering::Relaxed) {
-            // Acquire ordering synchronizes with Release in signal_shutdown, ensuring we see
-            // the latest value of the shutdown flag after all prior writes from the signaler.
-            atomic::fence(Ordering::Acquire);
-
-            return Ok(IterationResult::Shutdown);
-        }
-
-        let task = self.urgent_queue.lock().expect(NEVER_POISONED).pop_front();
-        if let Some(task) = task {
+        let queued = self.queues.lock().expect(NEVER_POISONED).pop();
+        if let Some((task, urgent)) = queued {
             if !execute_task(task, cleanup_runtime, worker, before_task, stop_pool)? {
                 return Ok(IterationResult::Shutdown);
             }
 
-            return Ok(IterationResult::ExecutedUrgent);
-        }
-
-        let task = self.regular_queue.lock().expect(NEVER_POISONED).pop_front();
-        if let Some(task) = task {
-            if !execute_task(task, cleanup_runtime, worker, before_task, stop_pool)? {
-                return Ok(IterationResult::Shutdown);
-            }
-
-            return Ok(IterationResult::ExecutedRegular);
+            return Ok(if urgent {
+                IterationResult::ExecutedUrgent
+            } else {
+                IterationResult::ExecutedRegular
+            });
         }
 
         Ok(IterationResult::WaitingForWork)
+    }
+
+    /// Checks shutdown for test entry points that do not have a worker-loop precheck.
+    #[cfg(test)]
+    fn shutdown_before_iteration(&self) -> bool {
+        // Relaxed observation is sufficient for the hot decision because the following fence
+        // synchronizes with Release in signal_shutdown before returning the observed stop.
+        if self.shutdown_flag.load(Ordering::Relaxed) {
+            atomic::fence(Ordering::Acquire);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -241,22 +249,20 @@ mod tests {
 
     #[test]
     fn empty_queues_no_shutdown_returns_waiting() {
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         assert_eq!(core.run_one_iteration(), IterationResult::WaitingForWork);
     }
 
     #[test]
     fn empty_queues_with_shutdown_returns_shutdown() {
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(true);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         assert_eq!(core.run_one_iteration(), IterationResult::Shutdown);
     }
@@ -264,24 +270,22 @@ mod tests {
     #[test]
     fn boundary_shutdown_abandons_dequeued_task_outside_queue_lock() {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
 
-        for queue in [&regular, &urgent] {
-            queue
+        for urgent in [false, true] {
+            queues
                 .lock()
                 .unwrap()
-                .push_back(alloc_task(&pool, CountingTask::new(&COUNTER)));
-            let core = WorkerCore::new(&urgent, &regular, &shutdown);
+                .push(alloc_task(&pool, CountingTask::new(&COUNTER)), urgent);
+            let core = WorkerCore::new(&queues, &shutdown);
 
             assert_eq!(
                 core.run_one_iteration_with(
                     None,
                     || {
-                        drop(urgent.try_lock().unwrap());
-                        drop(regular.try_lock().unwrap());
+                        drop(queues.try_lock().unwrap());
                         false
                     },
                     |_| -> ((), bool) { panic!("clean shutdown must not poison the pool") },
@@ -296,8 +300,7 @@ mod tests {
 
     #[test]
     fn cancellation_reports_cleanup_ownership_of_selected_failure() {
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -306,16 +309,19 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        regular.lock().unwrap().push_back(alloc_task(
-            &pool,
-            OnDrop(Some(Box::new({
-                move || {
-                    panic_any("cancellation callback failure");
-                }
-            }))),
-        ));
+        queues.lock().unwrap().push(
+            alloc_task(
+                &pool,
+                OnDrop(Some(Box::new({
+                    move || {
+                        panic_any("cancellation callback failure");
+                    }
+                }))),
+            ),
+            false,
+        );
         assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         let failure = core
             .run_one_iteration_with(
@@ -341,8 +347,7 @@ mod tests {
 
     #[test]
     fn selected_execution_failure_precedes_clean_stop_reason_for_cleanup() {
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -351,11 +356,11 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        regular
+        queues
             .lock()
             .unwrap()
-            .push_back(alloc_task(&pool, OnDrop(None)));
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+            .push(alloc_task(&pool, OnDrop(None)), false);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         let failure = core
             .run_one_iteration_with(
@@ -388,8 +393,7 @@ mod tests {
 
     #[test]
     fn secondary_execution_failure_cleans_dequeued_task_without_selected_scope() {
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -398,12 +402,12 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        regular
+        queues
             .lock()
             .unwrap()
-            .push_back(alloc_task(&pool, OnDrop(None)));
+            .push(alloc_task(&pool, OnDrop(None)), false);
         assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         let failure = core
             .run_one_iteration_with(
@@ -432,24 +436,25 @@ mod tests {
         /// Identifies the injected pinning failure while task cleanup crosses the boundary.
         struct AffinityFailure;
 
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
 
-        for queue in [&urgent, &regular] {
-            queue.lock().unwrap().push_back(alloc_task(
-                &pool,
-                OnDrop(Some(Box::new(|| panic_any(PanickingPayload)))),
-            ));
-            let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        for urgent in [true, false] {
+            queues.lock().unwrap().push(
+                alloc_task(
+                    &pool,
+                    OnDrop(Some(Box::new(|| panic_any(PanickingPayload)))),
+                ),
+                urgent,
+            );
+            let core = WorkerCore::new(&queues, &shutdown);
 
             let failure = core
                 .run_one_iteration_with(
                     None,
                     || {
-                        drop(urgent.try_lock().unwrap());
-                        drop(regular.try_lock().unwrap());
+                        drop(queues.try_lock().unwrap());
                         panic_any(AffinityFailure);
                     },
                     |failures| (failures.into_primary(), true),
@@ -460,7 +465,7 @@ mod tests {
             };
             assert!(payload.is::<AffinityFailure>());
             assert!(cleanup.primary().is::<PanickingPayload>());
-            assert!(queue.lock().unwrap().is_empty());
+            assert!(queues.lock().unwrap().is_empty());
             assert!(pool.is_empty());
         }
     }
@@ -510,14 +515,13 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
-        urgent.lock().unwrap().push_back(task);
+        queues.lock().unwrap().push(task, true);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         assert_eq!(core.run_one_iteration(), IterationResult::ExecutedUrgent);
         assert_eq!(COUNTER.load(Ordering::Relaxed), 1);
@@ -531,16 +535,15 @@ mod tests {
         REGULAR_COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let urgent_task = alloc_task(&pool, CountingTask::new(&URGENT_COUNTER));
         let regular_task = alloc_task(&pool, CountingTask::new(&REGULAR_COUNTER));
-        urgent.lock().unwrap().push_back(urgent_task);
-        regular.lock().unwrap().push_back(regular_task);
+        queues.lock().unwrap().push(urgent_task, true);
+        queues.lock().unwrap().push(regular_task, false);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         // First iteration should execute urgent task only.
         assert_eq!(core.run_one_iteration(), IterationResult::ExecutedUrgent);
@@ -554,14 +557,13 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
-        regular.lock().unwrap().push_back(task);
+        queues.lock().unwrap().push(task, false);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         assert_eq!(core.run_one_iteration(), IterationResult::ExecutedRegular);
         assert_eq!(COUNTER.load(Ordering::Relaxed), 1);
@@ -573,14 +575,13 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let urgent = Mutex::new(VecDeque::new());
-        let regular = Mutex::new(VecDeque::new());
+        let queues = Mutex::new(TaskQueues::new());
         let shutdown = AtomicBool::new(true);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
-        regular.lock().unwrap().push_back(task);
+        queues.lock().unwrap().push(task, false);
 
-        let core = WorkerCore::new(&urgent, &regular, &shutdown);
+        let core = WorkerCore::new(&queues, &shutdown);
 
         // Shutdown takes priority over regular tasks.
         assert_eq!(core.run_one_iteration(), IterationResult::Shutdown);

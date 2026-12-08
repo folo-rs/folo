@@ -1,8 +1,8 @@
 # Queue and worker lifecycle
 
-Normal and urgent queues are independent. A worker removes a task while holding only the
-corresponding queue lock, then executes it after releasing the lock. User task code
-therefore runs without any group-state lock held.
+Normal and urgent queues share one group-local mutex with the cumulative admission count. A worker
+removes an urgent task when one is available, otherwise a normal task, and executes it after
+releasing the mutex. User task code therefore runs without any group-state lock held.
 Each enqueue wakes an additional sleeping worker: notification coalescing must not leave
 idle workers asleep while an already notified worker enters a blocking task.
 
