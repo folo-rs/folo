@@ -14,5 +14,5 @@ formatters. Only caller formatting invokes the policy formatter, outside queue s
 the text can change, be empty or duplicate without affecting group identity.
 
 Inspection cannot add workers, admit work, route tasks or change shutdown and failure ownership.
-`Pool::is_poisoned()` only observes the current state: it neither takes the original infrastructure
+`Pool::is_poisoned()` only observes the current state: it neither takes the recorded infrastructure
 failure nor emits a report.

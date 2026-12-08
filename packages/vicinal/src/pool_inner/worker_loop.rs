@@ -25,7 +25,7 @@ enum ExecutionPublication<'a> {
 ///
 /// Chosen as a power of two large enough to keep push-mode atomic activity out of short bursts
 /// and idle-pool paths while still publishing metrics regularly under sustained overload.
-const METRIC_PUSH_TASK_INTERVAL: u32 = 1024;
+const MAX_UNPUSHED_TASKS: u32 = 1024;
 
 /// Publishes pending worker metrics during normal return or unwinding.
 struct WorkerMetricsExitPush {
@@ -170,7 +170,7 @@ pub(crate) fn worker_loop_with(
             IterationResult::ExecutedUrgent | IterationResult::ExecutedRegular => {
                 metrics_exit_push.unpushed_tasks =
                     metrics_exit_push.unpushed_tasks.saturating_add(1);
-                if metrics_exit_push.unpushed_tasks >= METRIC_PUSH_TASK_INTERVAL {
+                if metrics_exit_push.unpushed_tasks >= MAX_UNPUSHED_TASKS {
                     metrics::push_worker_metrics();
                     metrics_exit_push.unpushed_tasks = 0;
                 }

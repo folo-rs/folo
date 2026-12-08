@@ -102,12 +102,15 @@
 //! # Handling errors
 //!
 //! Worker-infrastructure failures close admission and permanently poison the entire pool. Vicinal
-//! emits an error event when the first failure occurs. Tasks drained before execution return
-//! cancellation errors; joined cancellations retain their bodies and fire-and-forget cancellations
-//! release their captures. Executing tasks may finish. Because worker groups observe poisoning
-//! independently, an already-queued task can still begin on a worker that has not observed the
-//! transition. If the original panic has not already propagated to its caller, the first submission
-//! encountering poisoning resumes it, even during failure cleanup or notification. Later
+//! emits an error event when a failure records the pool's poison cause. Once a panic payload is
+//! recorded in the poison slot, later failures do not overwrite it; before a cause is recorded,
+//! concurrent failures or a panic during failure handling can win that slot. Tasks drained before
+//! execution return cancellation errors; joined cancellations retain their bodies and
+//! fire-and-forget cancellations release their captures. Executing tasks may finish. Because
+//! worker groups observe poisoning independently, an already-queued task can still begin on a
+//! worker that has not observed the transition. If the recorded panic has not already propagated
+//! to its caller, the first submission encountering poisoning resumes it, even during failure
+//! cleanup or notification. Later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
 //! `Scheduler::spawn*` variant shares this claim. Dropping the pool runs shutdown cleanup for
 //! queued tasks and initialization state, whose failures continue normal cleanup poisoning and

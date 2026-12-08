@@ -52,15 +52,16 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure closes admission and permanently poisons the entire pool. If the
-/// original panic has not already propagated to its caller, the first scheduler submission
-/// encountering
-/// poisoning resumes it, even during failure cleanup or notification. Subsequent submissions
-/// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
-/// available after the pool owner is dropped. Queued task and initializer cleanup continue to
-/// poison through shutdown, and a retained scheduler can claim that cause. Bound-policy
-/// cleanup occurs only when the last pool handle, including every scheduler, releases its
-/// shared owner, so no retained scheduler can claim a policy-destructor failure.
+/// An infrastructure failure closes admission and permanently poisons the entire pool. Once a
+/// panic payload is recorded in the poison slot, later failures do not overwrite it; before a
+/// cause is recorded, concurrent failures or a panic during failure handling can win that slot.
+/// If the recorded panic has not already propagated to its caller, the first scheduler submission
+/// encountering poisoning resumes it, even during failure cleanup or notification. Subsequent
+/// submissions use a generic poisoned-pool panic. The claim is shared by all submission variants
+/// and remains available after the pool owner is dropped. Queued task and initializer cleanup
+/// continue to poison through shutdown, and a retained scheduler can claim that cause.
+/// Bound-policy cleanup occurs only when the last pool handle, including every scheduler, releases
+/// its shared owner, so no retained scheduler can claim a policy-destructor failure.
 /// Hook and observer callback and destructor behavior follows the contracts on their
 /// registration and observation APIs.
 ///
@@ -126,7 +127,7 @@ impl Pool {
     /// Returns whether this pool is currently poisoned.
     ///
     /// This is an observation only. Checking whether a pool is poisoned does not claim or report
-    /// its original infrastructure failure.
+    /// its recorded infrastructure failure.
     #[must_use]
     #[inline]
     pub fn is_poisoned(&self) -> bool {

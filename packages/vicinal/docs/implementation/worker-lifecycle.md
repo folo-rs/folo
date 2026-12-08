@@ -133,20 +133,23 @@ reporting finish afterward, so synchronous wakers awakened by joined-result deli
 poisoned state and can claim the original failure. Destructor failures follow their owning cleanup
 boundary.
 
-The first infrastructure failure records its original payload and closes admission as a single
-decision with respect to submissions. Do this before tracing, dropping captures or waking code
-that can re-enter the pool. Keep a diagnostic description independent of payload ownership,
-release the failure lock, then emit the error event at the failure site. That way reporting
-does not require another API call, and a subscriber cannot deadlock the pool or replace its
-cause. Use the panic message when available; arbitrary Rust panic payloads need not be printable.
+Whichever infrastructure failure reaches the poison slot first records its payload and closes
+admission as a single decision with respect to submissions. Once recorded, that cause is never
+overwritten; before a payload is saved in the poison slot, concurrent failures or a panic raised
+while handling an earlier failure can win the slot. Do this before tracing, dropping captures or
+waking code that can re-enter the pool. Keep a diagnostic description independent of payload
+ownership, release the failure lock, then emit the error event at the failure site. That way
+reporting does not require another API call, and a subscriber cannot deadlock the pool or replace
+its cause. Use the panic message when available; arbitrary Rust panic payloads need not be
+printable.
 
 Once a pool exists, a boundary that can directly propagate its own failure claims it before
-running callbacks that could reenter. Otherwise, a submission can take the original payload
+running callbacks that could reenter. Otherwise, a submission can take the recorded payload
 exactly once across all schedulers, including while failure cleanup or notification is still
 running. Retain the poisoned state after transfer so every other submission rejects work without
 reporting the same payload again. Pool destruction does not claim an already-recorded cause:
-schedulers can outlive the pool. Secondary failures get separate diagnostics where possible,
-not ownership of the first cause.
+schedulers can outlive the pool. Secondary failures after the poison slot is populated get
+separate diagnostics where possible, without overwriting the recorded cause.
 
 Construction waits for failure reporting to finish even if the publisher is a policy thread
 that never ran a worker. Submissions never wait for reporting: a callback can itself submit.

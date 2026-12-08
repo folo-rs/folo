@@ -60,17 +60,20 @@ worker that has not yet observed its group's signal. Joined handles for cancelle
 their bodies; they do not carry the failure that poisoned the pool. A panic in a task body is a
 task failure and does not poison the pool.
 
-Vicinal emits an error-level tracing event when the first infrastructure failure poisons the
-pool, even if nobody submits another task. With tracing enabled, the application can identify
-the pool and see the panic message when the payload carries one. Recording the event does not
-consume the original panic payload.
+Vicinal emits an error-level tracing event when an infrastructure failure records the pool's
+poison cause, even if nobody submits another task. With tracing enabled, the application can
+identify the pool and see the panic message when the payload carries one. Recording the event
+does not consume the recorded panic payload.
 
-Some operations propagate a detected panic directly to their caller. Otherwise, the first
-submission encountering the poisoned state resumes the original panic, including during failure
-cleanup or notification. Once the original panic has been reported, submissions to the poisoned
-pool panic with a generic message. This applies across scheduler clones, task priorities and
-fire-and-forget calls. A worker panic after a submission returns cannot retroactively fail the
-call. Later failures during cleanup, callbacks or tracing do not replace the first cause.
+Once a panic payload is recorded in the pool's poison slot, later failures during cleanup,
+callbacks or tracing do not overwrite it. Before a payload is recorded, concurrent failures or
+a panic raised while handling an earlier failure can win that slot; poisoning guarantees no
+overwrites rather than a global ordering across failures. Some operations propagate a detected
+panic directly to their caller. Otherwise, the first submission encountering the poisoned state
+resumes the recorded panic, including during failure cleanup or notification. Once that recorded
+panic has been reported, submissions to the poisoned pool panic with a generic message. This
+applies across scheduler clones, task priorities and fire-and-forget calls. A worker panic after
+a submission returns cannot retroactively fail the call.
 
 An observer factory runs only after routing succeeds. If it creates an observer, terminal
 callbacks and observer cleanup follow the submission, worker, or shutdown boundary that owns the
