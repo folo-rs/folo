@@ -368,19 +368,32 @@ impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
         if this.body.is_none() {
             return;
         }
-        let mut cleanup = ObservedTaskCleanup::new(
-            this.body,
-            this.observer,
-            this.pending_terminal,
-            *this.admitted,
-            runtime,
-        );
         let start = CLOCK.with_borrow_mut(Clock::now);
         let delay = start.saturating_duration_since(*this.spawn_time);
         SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
-        cleanup.run_started(worker, start);
-        cleanup.finish_terminal();
-        cleanup.disarm();
+        // If `started` or its guard destructor panics, unwind directly to `execute_task` so
+        // the worker reserves the original cause and poisons the pool before calling `cancel`
+        // to run `completed` and deliver the joined result or cancellation.
+        let observer = this
+            .observer
+            .as_mut()
+            .expect("observed execution retains an observer");
+        observer.as_pin_mut().run_started(worker, &mut || {
+            let body = this
+                .body
+                .take()
+                .expect("observed execution consumes one body");
+            let (outcome, completion) = body.run();
+            *this.pending_terminal = Some(PendingTerminal::new(completion, outcome));
+            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+        });
+        let pending = this
+            .pending_terminal
+            .take()
+            .expect("body completion is installed before guard drop");
+        complete_observed_task(this.observer, pending.outcome, || pending.finish(), runtime);
+        drop(this.observer.take());
     }
 
     fn cancel(self: Pin<&mut Self>, runtime: &PoolRuntime) {
@@ -428,85 +441,6 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
             cancellation.cancel();
         }
         drop(this.observer.take());
-    }
-}
-
-/// Preserves observed-task cleanup while an observer callback or guard unwinds.
-struct ObservedTaskCleanup<'a, B: ObservedBody> {
-    body: &'a mut Option<B>,
-    observer: &'a mut Option<ErasedTaskObserverHandle>,
-    pending_terminal: &'a mut Option<PendingTerminal<B>>,
-    admitted: bool,
-    runtime: &'a PoolRuntime,
-    armed: bool,
-}
-
-impl<'a, B: ObservedBody> ObservedTaskCleanup<'a, B> {
-    fn new(
-        body: &'a mut Option<B>,
-        observer: &'a mut Option<ErasedTaskObserverHandle>,
-        pending_terminal: &'a mut Option<PendingTerminal<B>>,
-        admitted: bool,
-        runtime: &'a PoolRuntime,
-    ) -> Self {
-        Self {
-            body,
-            observer,
-            pending_terminal,
-            admitted,
-            runtime,
-            armed: true,
-        }
-    }
-
-    fn run_started(&mut self, worker: WorkerEvent<'_>, start: Instant) {
-        let observer = self
-            .observer
-            .as_mut()
-            .expect("observed execution retains an observer");
-        observer.as_pin_mut().run_started(worker, &mut || {
-            let body = self
-                .body
-                .take()
-                .expect("observed execution consumes one body");
-            let (outcome, completion) = body.run();
-            *self.pending_terminal = Some(PendingTerminal::new(completion, outcome));
-            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
-            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
-        });
-    }
-
-    fn finish_terminal(&mut self) {
-        let pending = self
-            .pending_terminal
-            .take()
-            .expect("body completion is installed before guard drop");
-        complete_observed_task(
-            self.observer,
-            pending.outcome,
-            || pending.finish(),
-            self.runtime,
-        );
-        drop(self.observer.take());
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-        drop(self.observer.take());
-    }
-}
-
-impl<B: ObservedBody> Drop for ObservedTaskCleanup<'_, B> {
-    fn drop(&mut self) {
-        if self.armed {
-            cancel_observed_task(
-                self.body,
-                self.observer,
-                self.pending_terminal,
-                self.admitted,
-                self.runtime,
-            );
-        }
     }
 }
 

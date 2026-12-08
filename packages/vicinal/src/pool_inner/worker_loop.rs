@@ -20,14 +20,22 @@ enum ExecutionPublication<'a> {
     Secondary(PanicFailures),
 }
 
+/// Maximum number of consecutive executed tasks before a busy worker pushes accumulated
+/// thread-local metrics without waiting for the queue to drain.
+///
+/// Chosen as a power of two large enough to keep push-mode atomic activity out of short bursts
+/// and idle-pool paths while still publishing metrics regularly under sustained overload.
+const METRIC_PUSH_TASK_INTERVAL: u32 = 1024;
+
 /// Publishes pending worker metrics during normal return or unwinding.
 struct WorkerMetricsExitPush {
-    has_unpushed_metrics: bool,
+    /// Number of executed tasks whose worker-local metrics have not yet been pushed.
+    unpushed_tasks: u32,
 }
 
 impl Drop for WorkerMetricsExitPush {
     fn drop(&mut self) {
-        if self.has_unpushed_metrics {
+        if self.unpushed_tasks > 0 {
             metrics::push_worker_metrics();
         }
     }
@@ -48,9 +56,7 @@ pub(crate) fn worker_loop_with(
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> bool {
-    let mut metrics_exit_push = WorkerMetricsExitPush {
-        has_unpushed_metrics: false,
-    };
+    let mut metrics_exit_push = WorkerMetricsExitPush { unpushed_tasks: 0 };
     let pool_id = runtime.pool_id();
     let mut needs_top_refresh = true;
     loop {
@@ -82,10 +88,10 @@ pub(crate) fn worker_loop_with(
                 continue;
             }
 
-            if metrics_exit_push.has_unpushed_metrics {
+            if metrics_exit_push.unpushed_tasks > 0 {
                 drop(queues);
                 metrics::push_worker_metrics();
-                metrics_exit_push.has_unpushed_metrics = false;
+                metrics_exit_push.unpushed_tasks = 0;
                 queues = state.queues.lock().expect(NEVER_POISONED);
             }
 
@@ -136,7 +142,8 @@ pub(crate) fn worker_loop_with(
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(WorkerTaskFailure::Execution(publication, cleanup)) => {
-                metrics_exit_push.has_unpushed_metrics = true;
+                metrics_exit_push.unpushed_tasks =
+                    metrics_exit_push.unpushed_tasks.saturating_add(1);
                 match publication {
                     ExecutionPublication::Reserved(reservation) => {
                         reservation.finish(cleanup);
@@ -161,7 +168,12 @@ pub(crate) fn worker_loop_with(
 
         match outcome {
             IterationResult::ExecutedUrgent | IterationResult::ExecutedRegular => {
-                metrics_exit_push.has_unpushed_metrics = true;
+                metrics_exit_push.unpushed_tasks =
+                    metrics_exit_push.unpushed_tasks.saturating_add(1);
+                if metrics_exit_push.unpushed_tasks >= METRIC_PUSH_TASK_INTERVAL {
+                    metrics::push_worker_metrics();
+                    metrics_exit_push.unpushed_tasks = 0;
+                }
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id,

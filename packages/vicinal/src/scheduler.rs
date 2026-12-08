@@ -129,6 +129,18 @@ impl Scheduler {
         if self.inner.runtime.is_poisoned() {
             return Err(self.inner.reject_after_selection(task));
         }
+        if self.inner.runtime.is_shutdown() {
+            // Shutdown may have started while `select_group` ran; cancel before invoking the
+            // task observer factory or allocating task storage.
+            trace!(target: POOL_LOG_TARGET, pool_id = self.inner.pool_id, "abandoned task during shutdown");
+            let (sender, receiver) = rent_result_channel();
+            cancel_joined_task(
+                task.take()
+                    .expect("shutdown cancellation consumes the body"),
+                sender,
+            );
+            return Ok(JoinHandle::new(receiver));
+        }
         let state = self.inner.groups.resolve(group);
         let (sender, receiver) = rent_result_channel();
         let priority = TaskPriority::from_urgent(urgent);
@@ -179,6 +191,16 @@ impl Scheduler {
         let group = self.inner.select_group();
         if self.inner.runtime.is_poisoned() {
             return Err(self.inner.reject_after_selection(task));
+        }
+        if self.inner.runtime.is_shutdown() {
+            // Shutdown may have started while `select_group` ran; cancel before invoking the
+            // task observer factory or allocating task storage.
+            trace!(target: POOL_LOG_TARGET, pool_id = self.inner.pool_id, "abandoned task during shutdown");
+            drop(
+                task.take()
+                    .expect("shutdown cancellation consumes the body"),
+            );
+            return Ok(());
         }
         let state = self.inner.groups.resolve(group);
         let priority = TaskPriority::from_urgent(urgent);

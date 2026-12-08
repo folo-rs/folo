@@ -533,6 +533,7 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
+        let runtime_ref = Arc::clone(&runtime);
         let groups = crate::worker_policy::WorkerGroups::new(runtime);
         let group = groups.add("test");
 
@@ -540,7 +541,7 @@ mod tests {
             .with_borrow_mut(|_| {
                 execute_task(
                     task,
-                    None,
+                    Some(runtime_ref.as_ref()),
                     WorkerEvent::new("test", group.id()),
                     || true,
                     |failures| (failures.into_primary(), true),
