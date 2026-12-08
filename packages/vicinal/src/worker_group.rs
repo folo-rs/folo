@@ -23,7 +23,6 @@ use std::thread::Builder;
 #[cfg(test)]
 use std::thread::JoinHandle;
 
-use event_listener::Event;
 #[cfg(test)]
 use many_cpus::ProcessorSet;
 use tracing::{debug, error};
@@ -35,7 +34,7 @@ use crate::pool_inner::{POOL_LOG_TARGET, worker_loop_with};
 use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{
-    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, TaskDispatch,
+    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime,
     extract_panic_message,
 };
 
@@ -158,7 +157,12 @@ impl WorkerGroup {
         // Release publishes policy state written before this method. Each worker acquires the
         // revision before invoking its callback on its own thread.
         self.state.update_revision.fetch_add(1, Ordering::Release);
-        self.state.wake_event.notify(usize::MAX);
+        let queues = self.state.queues.lock().expect(NEVER_POISONED);
+        let should_notify = queues.waiting_workers > 0;
+        drop(queues);
+        if should_notify {
+            self.state.wake_condvar.notify_all();
+        }
     }
 
     /// Lets the cancellation fixture wait for a live builder readiness wait.
@@ -710,6 +714,9 @@ pub(crate) struct TaskQueues {
     urgent: VecDeque<ErasedTaskHandle>,
     regular: VecDeque<ErasedTaskHandle>,
     admitted_tasks: u64,
+    /// Counts workers blocked in or re-acquiring from `wake_condvar` so notifications can be
+    /// omitted when no worker can be waiting for them.
+    pub(crate) waiting_workers: usize,
 }
 
 impl TaskQueues {
@@ -718,6 +725,7 @@ impl TaskQueues {
             urgent: VecDeque::new(),
             regular: VecDeque::new(),
             admitted_tasks: 0,
+            waiting_workers: 0,
         }
     }
 
@@ -737,6 +745,7 @@ impl TaskQueues {
             .or_else(|| self.regular.pop_front().map(|task| (task, false)))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.urgent.is_empty() && self.regular.is_empty()
     }
@@ -769,16 +778,11 @@ pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
 
     pub(crate) queues: Mutex<TaskQueues>,
-    pub(crate) wake_event: Event,
+    // `queues` is also the condition predicate mutex. Workers check queues and shutdown while
+    // holding it, then enter `wait` without a gap in which a notifier can miss them.
+    pub(crate) wake_condvar: Condvar,
     pub(crate) shutdown_flag: AtomicBool,
     pub(crate) update_revision: AtomicUsize,
-
-    // Pool task-hook registration is fixed while groups serve submissions. Caching that fact
-    // avoids taking the dispatch mutex for every unhooked spawn.
-    has_task_hook: bool,
-    task_dispatch: Mutex<Option<Arc<TaskDispatch>>>,
-    #[cfg(test)]
-    after_task_dispatch: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
 
     next_worker_index: AtomicU32,
     // Acquire observations in worker_count() pair with Release updates from worker threads.
@@ -827,7 +831,7 @@ impl WorkerGroupState {
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
     ) -> Self {
-        Self::with_dispatch(description, needs_group_added_notification, false, None)
+        Self::with_dispatch(description, needs_group_added_notification)
     }
 
     /// Creates group state with stable runtime observation owned once by the group.
@@ -836,19 +840,13 @@ impl WorkerGroupState {
         needs_group_added_notification: bool,
         runtime: &Arc<PoolRuntime>,
     ) -> Self {
-        Self::with_dispatch(
-            description,
-            needs_group_added_notification,
-            runtime.has_task_hook(),
-            None,
-        )
+        _ = runtime;
+        Self::with_dispatch(description, needs_group_added_notification)
     }
 
     fn with_dispatch(
         description: impl Display + Send + Sync + 'static,
         needs_group_added_notification: bool,
-        has_task_hook: bool,
-        task_dispatch: Option<Arc<TaskDispatch>>,
     ) -> Self {
         let initial_state = if needs_group_added_notification {
             GroupAddedState::Pending
@@ -858,13 +856,9 @@ impl WorkerGroupState {
         Self {
             description: WorkerGroupDescription::new(description),
             queues: Mutex::new(TaskQueues::new()),
-            wake_event: Event::new(),
+            wake_condvar: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             update_revision: AtomicUsize::new(0),
-            has_task_hook,
-            task_dispatch: Mutex::new(task_dispatch),
-            #[cfg(test)]
-            after_task_dispatch: OnceLock::new(),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
             group_added_done: AtomicBool::new(!needs_group_added_notification),
@@ -889,43 +883,6 @@ impl WorkerGroupState {
             #[cfg(test)]
             initialization_changed: Condvar::new(),
         }
-    }
-
-    /// Reports whether this group participates in hooked task submission.
-    pub(crate) fn has_task_hook(&self) -> bool {
-        self.has_task_hook
-    }
-
-    /// Retains the group-local dispatch allocation for an observed submission.
-    pub(crate) fn retain_task_dispatch(&self) -> Option<Arc<TaskDispatch>> {
-        let dispatch = self
-            .task_dispatch
-            .lock()
-            .expect(NEVER_POISONED)
-            .as_ref()
-            .map(Arc::clone);
-        #[cfg(test)]
-        if let Some(observe) = self.after_task_dispatch.get() {
-            observe();
-        }
-        dispatch
-    }
-
-    /// Installs the hook snapshot while group registration still owns terminal-state eligibility.
-    pub(crate) fn initialize_task_dispatch(
-        &self,
-        runtime: &Arc<PoolRuntime>,
-        task_hook: Option<crate::hooks::TaskObserverHook>,
-    ) {
-        let mut dispatch = self.task_dispatch.lock().expect(NEVER_POISONED);
-        let current = dispatch.take();
-        drop(current);
-        *dispatch = task_hook.map(|factory| Arc::new(TaskDispatch::new(runtime, factory)));
-    }
-
-    /// Detaches group ownership while in-flight tasks retain their observation copy.
-    pub(crate) fn release_task_dispatch(&self) -> Option<Arc<TaskDispatch>> {
-        self.task_dispatch.lock().expect(NEVER_POISONED).take()
     }
 
     /// Emits `LifecycleEvent::GroupAdded` at most once for this group, outside the coordination
@@ -1032,11 +989,13 @@ impl WorkerGroupState {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn signal_shutdown(&self) {
         // This group-local terminal bit is distinct from the runtime shutdown and poison flags.
-        // The worker's post-listener Acquire observes this Release and the caller's preceding
-        // terminal-state writes, then the event notification closes the register/recheck/wait
-        // gap. The atomic does not replace queue locks or publish all queue access.
+        // A worker observes this Release through Acquire while holding the queue predicate
+        // mutex. Shutdown takes and releases that mutex before notifying, so no worker can check
+        // a stale value and enter wait after the final notification. The atomic does not publish
+        // or replace queue access itself.
         self.shutdown_flag.store(true, Ordering::Release);
-        self.wake_event.notify(usize::MAX);
+        drop(self.queues.lock().expect(NEVER_POISONED));
+        self.wake_condvar.notify_all();
         // The mutex serializes notification with the worker's shutdown check and transition
         // into Condvar::wait, preventing a missed wakeup when shutdown interrupts GroupAdded.
         if !self.group_added_done.load(Ordering::Acquire) {

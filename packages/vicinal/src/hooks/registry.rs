@@ -15,8 +15,6 @@ use crate::worker_policy::WorkerGroupId;
 pub(crate) struct PoolHooks {
     has_lifecycle: AtomicBool,
     lifecycle: Mutex<Option<LifecycleHook>>,
-    has_task: AtomicBool,
-    task: Mutex<Option<TaskObserverHook>>,
     stopped_notified: AtomicBool,
 }
 
@@ -25,8 +23,6 @@ impl PoolHooks {
         Self {
             has_lifecycle: AtomicBool::new(config.lifecycle.is_some()),
             lifecycle: Mutex::new(config.lifecycle),
-            has_task: AtomicBool::new(config.task.is_some()),
-            task: Mutex::new(config.task),
             stopped_notified: AtomicBool::new(false),
         }
     }
@@ -34,23 +30,6 @@ impl PoolHooks {
     pub(crate) fn has_lifecycle(&self) -> bool {
         // The registration is fixed until release; the mutex synchronizes retained readers.
         self.has_lifecycle.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn has_task_hook(&self) -> bool {
-        // The registration is fixed until release; the mutex synchronizes retained readers.
-        self.has_task.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn retain_task_hook(&self) -> Option<TaskObserverHook> {
-        if !self.has_task_hook() {
-            return None;
-        }
-        let task = self
-            .task
-            .lock()
-            .expect("task hook slot is not poisoned by user code");
-        task.as_ref()
-            .map(|task| AssertUnwindSafe(Arc::clone(&task.0)))
     }
 
     pub(crate) fn retain_lifecycle_hook<'a>(
@@ -94,11 +73,8 @@ impl PoolHooks {
 
     pub(crate) fn release(&self, _pool_name: &str) {
         self.has_lifecycle.store(false, Ordering::Relaxed);
-        self.has_task.store(false, Ordering::Relaxed);
         let lifecycle = take_slot(&self.lifecycle);
-        let task = take_slot(&self.task);
         drop(lifecycle);
-        drop(task);
     }
 
     fn notify_lifecycle<'a>(
@@ -117,7 +93,6 @@ impl Debug for PoolHooks {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct(type_name::<Self>())
             .field("has_lifecycle", &self.has_lifecycle.load(Ordering::Relaxed))
-            .field("has_task", &self.has_task.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }

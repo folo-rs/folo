@@ -212,8 +212,9 @@ the pool name, selected group, priority, caller location, and submitted closure 
 observer's worker-local guard surrounds task execution; its consuming `completed` method runs
 exactly once for execution, cancellation, or rejection. Observer failures poison the pool.
 
-After `PoolStopped`, retained schedulers cancel tasks without invoking the detached factory.
-Concurrent submissions already in flight may retain and finish their observer state.
+After shutdown starts, retained schedulers cancel tasks without invoking the factory. The factory
+may remain alive until the pool and retained schedulers drop. Concurrent submissions already in
+flight may retain and finish their observer state.
 
 ## Shutdown
 

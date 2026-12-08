@@ -3,7 +3,7 @@
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread::{self, JoinHandle, Thread};
+use std::thread::{self, Builder, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use all_the_time::Session as TimeSession;
@@ -20,6 +20,9 @@ use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::hooks::{TaskCompletion, TaskObserver, WorkerEvent};
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
+use vicinal::worker_policy::{
+    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+};
 use vicinal::{Pool, Scheduler};
 
 #[global_allocator]
@@ -27,6 +30,9 @@ static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator)
 
 /// Keeps the low and high cases distinct without making each sample excessively long.
 const TASK_BATCH_SIZE: usize = 100;
+
+/// Keeps workers idle for a meaningful ring without making CI thread startup or teardown costly.
+const IDLE_WORKER_COUNT: usize = 128;
 
 /// Matches the number of workers Vicinal assigns to each processor.
 const THREADPOOL_WORKER_COUNT: usize = 2;
@@ -65,6 +71,62 @@ struct ProducerTeam {
     finish: Arc<Barrier>,
     iterations: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
+}
+
+/// Creates one independent worker group per idle-pool route.
+#[derive(Debug)]
+struct IdlePoolWorkerPolicy;
+
+impl WorkerPolicy for IdlePoolWorkerPolicy {
+    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+        let processor_affinities = context
+            .hardware()
+            .all_processors()
+            .decompose()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut groups = Vec::with_capacity(IDLE_WORKER_COUNT);
+
+        for index in 0..IDLE_WORKER_COUNT {
+            let group = context.groups().add(format!("idle-{index}"));
+            let affinity = processor_affinities
+                .get(index.checked_rem(processor_affinities.len()).unwrap())
+                .expect("the system hardware always provides at least one processor")
+                .clone();
+            let worker = group
+                .add_worker()
+                .on_update(move || affinity.pin_current_thread_to());
+            Builder::new()
+                .name(format!("{}-idle-{index}", context.pool_name()))
+                .spawn(move || worker.run())
+                .map_err(BindError::new)?;
+            groups.push(group.id());
+        }
+
+        Ok(IdlePoolBoundPolicy {
+            groups,
+            next_group: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// Routes submissions around independent worker groups to wake parked workers repeatedly.
+#[derive(Debug)]
+struct IdlePoolBoundPolicy {
+    groups: Vec<WorkerGroupId>,
+    next_group: AtomicUsize,
+}
+
+impl BoundPolicy for IdlePoolBoundPolicy {
+    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+        // Relaxed ordering is sufficient because the counter only distributes submissions; no
+        // other state depends on the publication order of its updates.
+        let index = self.next_group.fetch_add(1, Ordering::Relaxed) % IDLE_WORKER_COUNT;
+        *self
+            .groups
+            .get(index)
+            .expect("binding creates every idle-pool route")
+    }
 }
 
 impl ProducerTeam {
@@ -297,11 +359,56 @@ fn joined_dispatch(
     // direct comparison with thread::spawn and ThreadPool. Balanced multi-processor scaling is
     // measured separately according to docs/design.md.
     spawn_regular(&mut group, allocs, times);
+    spawn_idle_round_robin(&mut group, allocs, times);
     spawn_urgent(&mut group, allocs, times);
     spawn_threads(&mut group, allocs, times);
     spawn_threadpool(&mut group, allocs, times, one_processor);
 
     group.finish();
+}
+
+/// Measures idle-pool wake latency and CPU cost because idle pools are Vicinal's primary target.
+///
+/// Every task round-trips through a different parked worker. After warmup, a worker sees no
+/// work for the remainder of the ring, so each wake represents genuinely idle-pool behavior.
+fn spawn_idle_round_robin(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    allocs: &AllocSession,
+    times: &TimeSession,
+) {
+    let idle_round_robin_alloc = allocs.operation("vicinal/spawn/idle_round_robin");
+    let idle_round_robin_time = times.operation("vicinal/spawn/idle_round_robin");
+
+    group.bench_function("idle_round_robin", |b| {
+        let pool = Pool::builder()
+            .worker_policy(IdlePoolWorkerPolicy)
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        // Start and park every worker before Criterion begins tracking steady-state wake costs.
+        for _ in 0..IDLE_WORKER_COUNT {
+            let handle = scheduler.spawn(|| black_box(()));
+            block_on(handle).unwrap();
+        }
+
+        b.iter_custom(|iterations| {
+            let _alloc_span = idle_round_robin_alloc
+                .measure_process()
+                .iterations(iterations);
+            let _time_span = idle_round_robin_time
+                .measure_process()
+                .iterations(iterations);
+            let start = Instant::now();
+
+            for _ in 0..iterations {
+                let handle = scheduler.spawn(|| black_box(42_u64));
+                black_box(block_on(handle).unwrap());
+            }
+
+            start.elapsed()
+        });
+    });
 }
 
 /// Measures joined regular tasks individually and as a queued batch.

@@ -15,7 +15,7 @@ use crate::hooks::WorkerEvent;
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{ErasedTaskHandle, Scheduler, VicinalTask, init_task};
+use crate::{ErasedTaskHandle, PoolRuntime, Scheduler, VicinalTask, init_task};
 
 /// Provides one stable group for tests unrelated to built-in topology routing.
 #[derive(Clone, Debug)]
@@ -110,7 +110,7 @@ pub(crate) fn affinity(hardware: &SystemHardware) -> BTreeSet<u32> {
 pub(crate) struct NoopTask;
 
 impl VicinalTask for NoopTask {
-    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {}
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {}
 }
 
 /// Detects abandoned captures and can re-enter the pool during destruction.
@@ -125,7 +125,7 @@ impl Drop for OnDrop {
 }
 
 impl VicinalTask for OnDrop {
-    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
         panic!("an abandoned task must not execute");
     }
 }

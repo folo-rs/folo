@@ -1,16 +1,19 @@
 //! Worker thread logic for executing tasks from queues.
 
 use std::panic::{self, AssertUnwindSafe};
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::{self, Ordering};
 
+#[cfg(test)]
+use crate::NEVER_POISONED;
 use crate::hooks::WorkerEvent;
 use crate::worker_group::TaskQueues;
-use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, discard_task_after_failure,
-};
+use crate::{ErasedTaskHandle, PanicFailures, PoolRuntime, discard_task_after_failure};
 
 /// The body of a worker thread's main loop, isolated from thread management.
 ///
@@ -18,17 +21,28 @@ use crate::{
 /// single iteration be driven directly by tests without spawning a thread or constructing a
 /// pool. Priority between the two queues lives here and nowhere else.
 pub(crate) struct WorkerCore<'a> {
+    #[cfg(test)]
     queues: &'a Mutex<TaskQueues>,
     #[cfg(test)]
     shutdown_flag: &'a AtomicBool,
+    #[cfg(not(test))]
+    /// Retains the queue borrow even though production iterations receive the popped task directly.
+    lifetime: std::marker::PhantomData<&'a Mutex<TaskQueues>>,
 }
 
-impl<'a> WorkerCore<'a> {
-    pub(crate) fn new(queues: &'a Mutex<TaskQueues>, _shutdown_flag: &'a AtomicBool) -> Self {
-        Self {
-            queues,
+impl WorkerCore<'_> {
+    #[cfg(test)]
+    pub(crate) fn new<'a>(
+        _queues: &'a Mutex<TaskQueues>,
+        _shutdown_flag: &'a AtomicBool,
+    ) -> WorkerCore<'a> {
+        WorkerCore {
+            #[cfg(test)]
+            queues: _queues,
             #[cfg(test)]
             shutdown_flag: _shutdown_flag,
+            #[cfg(not(test))]
+            lifetime: std::marker::PhantomData,
         }
     }
 
@@ -38,16 +52,16 @@ impl<'a> WorkerCore<'a> {
             return IterationResult::Shutdown;
         }
 
-        let runtime = PoolRuntime::new(
+        let local_runtime = PoolRuntime::new(
             0,
             "test".to_owned(),
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let groups = crate::worker_policy::WorkerGroups::new(Arc::clone(&local_runtime));
         let group = groups.add("test");
         self.run_one_iteration_with_worker(
-            None,
+            Some(&local_runtime),
             WorkerEvent::new("test", group.id()),
             || true,
             |_| ((), false),
@@ -58,7 +72,7 @@ impl<'a> WorkerCore<'a> {
     #[cfg(test)]
     pub(crate) fn run_one_iteration_with<P>(
         &self,
-        cleanup_runtime: Option<&PoolRuntime>,
+        runtime: Option<&PoolRuntime>,
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
@@ -66,16 +80,16 @@ impl<'a> WorkerCore<'a> {
             return Ok(IterationResult::Shutdown);
         }
 
-        let runtime = PoolRuntime::new(
+        let local_runtime = PoolRuntime::new(
             0,
             "test".to_owned(),
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let groups = crate::worker_policy::WorkerGroups::new(Arc::clone(&local_runtime));
         let group = groups.add("test");
         self.run_one_iteration_with_worker(
-            cleanup_runtime,
+            Some(runtime.unwrap_or(&local_runtime)),
             WorkerEvent::new("test", group.id()),
             before_task,
             stop_pool,
@@ -87,27 +101,45 @@ impl<'a> WorkerCore<'a> {
     // the worker loop's check without eliminating the required post-dequeue cancellation point.
     // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
     #[cfg_attr(test, mutants::skip)]
+    #[cfg(test)]
     pub(crate) fn run_one_iteration_with_worker<P>(
         &self,
-        cleanup_runtime: Option<&PoolRuntime>,
+        runtime: Option<&PoolRuntime>,
         worker: WorkerEvent<'_>,
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
         let queued = self.queues.lock().expect(NEVER_POISONED).pop();
         if let Some((task, urgent)) = queued {
-            if !execute_task(task, cleanup_runtime, worker, before_task, stop_pool)? {
-                return Ok(IterationResult::Shutdown);
-            }
-
-            return Ok(if urgent {
-                IterationResult::ExecutedUrgent
-            } else {
-                IterationResult::ExecutedRegular
-            });
+            return Self::run_dequeued_with_worker(
+                (task, urgent),
+                runtime,
+                worker,
+                before_task,
+                stop_pool,
+            );
         }
 
         Ok(IterationResult::WaitingForWork)
+    }
+
+    /// Executes a task already removed from the group queue.
+    pub(crate) fn run_dequeued_with_worker<P>(
+        (task, urgent): (ErasedTaskHandle, bool),
+        runtime: Option<&PoolRuntime>,
+        worker: WorkerEvent<'_>,
+        before_task: impl FnOnce() -> bool,
+        stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
+    ) -> Result<IterationResult, WorkerTaskFailure<P>> {
+        if !execute_task(task, runtime, worker, before_task, stop_pool)? {
+            return Ok(IterationResult::Shutdown);
+        }
+
+        Ok(if urgent {
+            IterationResult::ExecutedUrgent
+        } else {
+            IterationResult::ExecutedRegular
+        })
     }
 
     /// Checks shutdown for test entry points that do not have a worker-loop precheck.
@@ -152,7 +184,7 @@ pub(crate) enum WorkerTaskFailure<P> {
 #[cfg_attr(test, mutants::skip)]
 fn execute_task<P>(
     task: ErasedTaskHandle,
-    cleanup_runtime: Option<&PoolRuntime>,
+    runtime: Option<&PoolRuntime>,
     worker: WorkerEvent<'_>,
     before_task: impl FnOnce() -> bool,
     stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
@@ -163,7 +195,8 @@ fn execute_task<P>(
             let current = task
                 .as_mut()
                 .expect("execution retains the dequeued task until call completes");
-            current.as_pin_mut().call(worker);
+            let runtime = runtime.expect("production task execution supplies pool runtime");
+            current.as_pin_mut().call(worker, runtime);
             drop(
                 task.take()
                     .expect("successful execution retains the task for the final drop"),
@@ -176,14 +209,17 @@ fn execute_task<P>(
         Ok(true) => Ok(true),
         Ok(false) => {
             let handling_selected_failure =
-                cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
-            let task = task.expect("cancellation retains the dequeued task");
-            let cleanup = if handling_selected_failure {
-                discard_task_after_failure(task)
+                runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
+            let mut task = task.expect("cancellation retains the dequeued task");
+            let cleanup = if let Some(runtime) = runtime {
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    task.as_pin_mut().cancel(runtime);
+                    drop(task);
+                }))
+                .err()
+                .map(PanicFailures::new)
             } else {
-                panic::catch_unwind(AssertUnwindSafe(|| drop(task)))
-                    .err()
-                    .map(PanicFailures::new)
+                discard_task_after_failure(task)
             };
             match cleanup {
                 Some(cleanup) => Err(WorkerTaskFailure::Cancellation {
@@ -198,7 +234,18 @@ fn execute_task<P>(
             // re-enter submission. Keep its cleanup paired with this publication, not with
             // whichever unrelated worker happened to publish first.
             let (publication, _selected_failure) = stop_pool(PanicFailures::new(payload));
-            let cleanup = task.and_then(discard_task_after_failure);
+            let cleanup = task.and_then(|mut task| {
+                if let Some(runtime) = runtime {
+                    panic::catch_unwind(AssertUnwindSafe(move || {
+                        task.as_pin_mut().cancel(runtime);
+                        drop(task);
+                    }))
+                    .err()
+                    .map(PanicFailures::new)
+                } else {
+                    discard_task_after_failure(task)
+                }
+            });
             Err(WorkerTaskFailure::Execution(publication, cleanup))
         }
     }
@@ -238,7 +285,7 @@ mod tests {
     }
 
     impl VicinalTask for CountingTask {
-        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
             let this = self.get_mut();
             if !this.called {
                 this.called = true;

@@ -1,10 +1,13 @@
 # Queue and worker lifecycle
 
-Normal and urgent queues share one group-local mutex with the cumulative admission count. A worker
-removes an urgent task when one is available, otherwise a normal task, and executes it after
-releasing the mutex. User task code therefore runs without any group-state lock held.
-Each enqueue wakes an additional sleeping worker: notification coalescing must not leave
-idle workers asleep while an already notified worker enters a blocking task.
+Normal and urgent queues share one group-local mutex with the cumulative admission count and the
+number of waiting workers. A worker removes an urgent task when one is available, otherwise a
+normal task, and executes it after releasing the mutex. User task code therefore runs without any
+group-state lock held. An enqueue reads the waiting count while holding the queue mutex and wakes
+one waiter only when the count is nonzero. Workers use a condition variable with that same queue
+mutex, checking the queues, shutdown flag and policy revision before sleeping. Shutdown stores its
+flag before locking and unlocking the queue mutex, then wakes all workers; this prevents a worker
+from checking the old flag and entering the wait after the final notification.
 
 Policy selection happens before queue admission. On a new route the built-in policy serializes
 group creation, publishes its initial policy state and requests the configured threads. It can

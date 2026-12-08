@@ -43,8 +43,7 @@ observer completion panics.
 `Option<O>` implements `TaskObserver`. A `None` observer still uses the hooked submission path but
 performs no user callbacks.
 
-After `PoolStopped`, Vicinal detaches the factory. Retained `Scheduler` values cancel cleanly
-without invoking it. This detachment promises no observer quiescence for concurrent submissions:
-registrations and submissions already in flight may retain their observer state until their
-operation finishes. A completion callback on one worker does not imply that other workers have
-already observed the same pool-level transition.
+After shutdown starts, retained `Scheduler` values cancel cleanly without invoking the factory.
+The factory may remain alive while retained schedulers keep the pool runtime alive, and is dropped
+when no remaining owner needs it. A completion callback on one worker does not imply that other
+workers have already observed the same pool-level transition.

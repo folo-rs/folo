@@ -4405,7 +4405,6 @@ dependencies = [
  "all_the_time",
  "alloc_tracker",
  "criterion",
- "event-listener",
  "events_once",
  "fast_time",
  "futures",

@@ -3,7 +3,6 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
-use event_listener::{Listener, listener};
 use tracing::trace;
 
 use crate::hooks::WorkerEvent;
@@ -53,21 +52,87 @@ pub(crate) fn worker_loop_with(
         has_unpushed_metrics: false,
     };
     let pool_id = runtime.pool_id();
-    let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
+    let mut needs_top_refresh = true;
     loop {
-        if refresh_update(state, &mut revision, update).is_break() {
+        // Consecutive tasks already refresh in `before_task`, avoiding a duplicate check.
+        if needs_top_refresh && refresh_update(state, &mut revision, update).is_break() {
             break;
         }
 
-        let outcome = core.run_one_iteration_with_worker(
-            Some(runtime),
-            WorkerEvent::new(runtime.pool_name(), group_id),
-            || refresh_update(state, &mut revision, update).is_continue(),
-            |failures| match runtime.reserve_callback_failure(failures) {
-                Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
-                Err(failures) => (ExecutionPublication::Secondary(failures), false),
-            },
-        );
+        let mut queues = state.queues.lock().expect(NEVER_POISONED);
+        let queued = queues.pop();
+        let outcome = if let Some(queued) = queued {
+            drop(queues);
+            WorkerCore::run_dequeued_with_worker(
+                queued,
+                Some(runtime),
+                WorkerEvent::new(runtime.pool_name(), group_id),
+                || refresh_update(state, &mut revision, update).is_continue(),
+                |failures| match runtime.reserve_callback_failure(failures) {
+                    Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
+                    Err(failures) => (ExecutionPublication::Secondary(failures), false),
+                },
+            )
+        } else {
+            // If an update arrived while we skipped the top-of-loop refresh, apply it
+            // before pushing metrics, running test wait hooks, or sleeping.
+            if !needs_top_refresh && state.update_revision.load(Ordering::Acquire) != revision {
+                drop(queues);
+                needs_top_refresh = true;
+                continue;
+            }
+
+            if metrics_exit_push.has_unpushed_metrics {
+                drop(queues);
+                metrics::push_worker_metrics();
+                metrics_exit_push.has_unpushed_metrics = false;
+                queues = state.queues.lock().expect(NEVER_POISONED);
+            }
+
+            // The fixture hook can block, so invoke it without the queue predicate mutex.
+            #[cfg(test)]
+            if let Some(before_wait) = state.before_wait.get() {
+                drop(queues);
+                before_wait(worker_index, revision);
+                queues = state.queues.lock().expect(NEVER_POISONED);
+            }
+
+            loop {
+                // Recheck every predicate through the same mutex used by admission and
+                // shutdown before sleeping. Condvar::wait atomically releases that guard
+                // and registers the waiter, closing the otherwise-missed-notification gap.
+                if state.shutdown_flag.load(Ordering::Acquire) {
+                    drop(queues);
+                    break Ok(IterationResult::Shutdown);
+                }
+                if state.update_revision.load(Ordering::Acquire) != revision {
+                    drop(queues);
+                    break Ok(IterationResult::WaitingForWork);
+                }
+                if let Some(queued) = queues.pop() {
+                    drop(queues);
+                    break WorkerCore::run_dequeued_with_worker(
+                        queued,
+                        Some(runtime),
+                        WorkerEvent::new(runtime.pool_name(), group_id),
+                        || refresh_update(state, &mut revision, update).is_continue(),
+                        |failures| match runtime.reserve_callback_failure(failures) {
+                            Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
+                            Err(failures) => (ExecutionPublication::Secondary(failures), false),
+                        },
+                    );
+                }
+                queues.waiting_workers = queues
+                    .waiting_workers
+                    .checked_add(1)
+                    .expect("worker count cannot exceed addressable workers");
+                queues = state.wake_condvar.wait(queues).expect(NEVER_POISONED);
+                queues.waiting_workers = queues
+                    .waiting_workers
+                    .checked_sub(1)
+                    .expect("every completed wait follows one waiting-worker increment");
+            }
+        };
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(WorkerTaskFailure::Execution(publication, cleanup)) => {
@@ -104,33 +169,10 @@ pub(crate) fn worker_loop_with(
                     worker_index,
                     "executed task"
                 );
+                needs_top_refresh = false;
             }
             IterationResult::Shutdown => break,
-            IterationResult::WaitingForWork => {
-                if metrics_exit_push.has_unpushed_metrics {
-                    metrics::push_worker_metrics();
-                    metrics_exit_push.has_unpushed_metrics = false;
-                }
-
-                listener!(state.wake_event => listener);
-
-                // A change between the worker core's empty observation and listener
-                // registration cannot notify this listener. Recheck every possible change
-                // after registration; only an unchanged state is allowed to sleep.
-                if !state.queues.lock().expect(NEVER_POISONED).is_empty()
-                    || state.shutdown_flag.load(Ordering::Acquire)
-                    || state.update_revision.load(Ordering::Acquire) != revision
-                {
-                    continue;
-                }
-
-                #[cfg(test)]
-                if let Some(before_wait) = state.before_wait.get() {
-                    before_wait(worker_index, revision);
-                }
-
-                listener.wait();
-            }
+            IterationResult::WaitingForWork => needs_top_refresh = true,
         }
     }
     runtime.stopped_for_failure()
@@ -182,7 +224,7 @@ mod tests {
     }
 
     impl VicinalTask for ObserveUpdate {
-        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
             self.observed
                 .store(self.applied.load(Ordering::Acquire), Ordering::Release);
         }

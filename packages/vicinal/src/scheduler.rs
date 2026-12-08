@@ -133,9 +133,7 @@ impl Scheduler {
         let (sender, receiver) = rent_result_channel();
         let priority = TaskPriority::from_urgent(urgent);
 
-        let submission = if state.has_task_hook()
-            && let Some(dispatch) = state.retain_task_dispatch()
-        {
+        let submission = if let Some(dispatch) = self.inner.runtime.task_dispatch() {
             let mut reservation = JoinedReservation::new(task, sender, spawn_time);
             reservation = self.create_and_allocate(
                 dispatch,
@@ -185,9 +183,7 @@ impl Scheduler {
         let state = self.inner.groups.resolve(group);
         let priority = TaskPriority::from_urgent(urgent);
 
-        if state.has_task_hook()
-            && let Some(dispatch) = state.retain_task_dispatch()
-        {
+        if let Some(dispatch) = self.inner.runtime.task_dispatch() {
             let reservation = ForgetReservation::new(task, spawn_time);
             let reservation = self.create_and_allocate(
                 dispatch,
@@ -213,7 +209,7 @@ impl Scheduler {
     /// Builds an observed task while retaining failure cleanup ownership through publication.
     fn create_and_allocate<T>(
         &self,
-        dispatch: Arc<TaskDispatch>,
+        dispatch: &TaskDispatch,
         group: WorkerGroupId,
         priority: TaskPriority,
         caller: &'static Location<'static>,
@@ -233,11 +229,11 @@ impl Scheduler {
             // Claim the factory failure before disposing retained dispatch state. Dropping the
             // factory capture can reenter the scheduler and must observe this poison first.
             let failures = self.inner.runtime.fail_for_submission(payload);
-            let cleanup = discard_task_after_failure((reservation, dispatch));
+            let cleanup = discard_task_after_failure(reservation);
             return Err(SubmissionFailure::new(failures, cleanup));
         }
         let observer = allocation.expect("successful factory invocation retains its observer");
-        reservation.initialize(observer, dispatch);
+        reservation.initialize(observer);
 
         Ok(reservation)
     }

@@ -180,7 +180,7 @@ fn factory_runs_on_submitter_and_option_none_stays_hooked() {
 }
 
 #[test]
-fn factory_failure_precedes_retained_dispatch_destruction() {
+fn factory_failure_precedes_submission_body_cleanup() {
     struct Observer;
     impl TaskObserver for Observer {
         type Guard<'a> = ();
@@ -188,12 +188,11 @@ fn factory_failure_precedes_retained_dispatch_destruction() {
         fn completed(self, _: TaskCompletion) {}
     }
 
-    struct FactoryCapture {
-        pool: Arc<Mutex<Option<Pool>>>,
+    struct BodyCapture {
         scheduler: Arc<Mutex<Option<Scheduler>>>,
     }
 
-    impl Drop for FactoryCapture {
+    impl Drop for BodyCapture {
         fn drop(&mut self) {
             let scheduler = {
                 let scheduler = self.scheduler.lock().unwrap();
@@ -202,35 +201,19 @@ fn factory_failure_precedes_retained_dispatch_destruction() {
                     .expect("scheduler is installed before factory dispatch is released")
             };
             scheduler.spawn_and_forget(|| ());
-            panic!("factory capture destruction panic");
+            panic!("body destruction panic");
         }
     }
 
     with_watchdog(|| {
         for joined in [false, true] {
-            let pool = Arc::new(Mutex::new(None));
             let scheduler = Arc::new(Mutex::new(None));
-            let capture = FactoryCapture {
-                pool: Arc::clone(&pool),
-                scheduler: Arc::clone(&scheduler),
-            };
             let built = Pool::builder()
                 .worker_policy(WorkersPerSystem::new(nz!(1)))
-                .on_task(move |_| -> Observer {
-                    drop(
-                        capture
-                            .pool
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("factory runs while the pool remains owned"),
-                    );
-                    panic!("original factory panic")
-                })
+                .on_task(|_| -> Observer { panic!("original factory panic") })
                 .build()
                 .unwrap();
             *scheduler.lock().unwrap() = Some(built.scheduler());
-            *pool.lock().unwrap() = Some(built);
 
             assert_panics_with(
                 || {
@@ -238,10 +221,17 @@ fn factory_failure_precedes_retained_dispatch_destruction() {
                         let scheduler = scheduler.lock().unwrap();
                         scheduler.clone().unwrap()
                     };
+                    let body_capture = BodyCapture {
+                        scheduler: Arc::new(Mutex::new(Some(scheduler.clone()))),
+                    };
                     if joined {
-                        drop(scheduler.spawn(|| ()));
+                        drop(scheduler.spawn(move || {
+                            _ = &body_capture;
+                        }));
                     } else {
-                        scheduler.spawn_and_forget(|| ());
+                        scheduler.spawn_and_forget(move || {
+                            _ = &body_capture;
+                        });
                     }
                 },
                 |message| assert!(message.contains("original factory panic")),
@@ -416,7 +406,7 @@ fn guard_drop_panic_delivers_terminal_observation_and_result() {
 }
 
 #[test]
-fn post_stop_submission_detaches_observer_and_preserves_cancelled_body() {
+fn retained_scheduler_cancels_without_invoking_factory_and_preserves_body() {
     with_watchdog(|| {
         struct Observer;
         impl TaskObserver for Observer {
@@ -425,7 +415,7 @@ fn post_stop_submission_detaches_observer_and_preserves_cancelled_body() {
                 panic!("stopped submission must not start");
             }
             fn completed(self, _: TaskCompletion) {
-                panic!("detached observer factory must not run");
+                panic!("stopped submission must not create an observer");
             }
         }
 

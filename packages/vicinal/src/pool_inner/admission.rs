@@ -7,7 +7,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
 
-use event_listener::IntoNotification;
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
@@ -187,10 +186,13 @@ impl PoolInner {
                 prepared.as_pin_mut().mark_admitted();
             }
             queues.push(prepared, urgent);
+            let should_notify = queues.waiting_workers > 0;
             // Keep the queue locked until the observation is published so a worker cannot
             // finish an admitted task before inspection can record the admission.
             drop(queues);
-            state.wake_event.notify(1.additional());
+            if should_notify {
+                state.wake_condvar.notify_one();
+            }
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();
@@ -202,7 +204,14 @@ impl PoolInner {
             Ok(outcome) => outcome,
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.take().and_then(discard_task_after_failure);
+                let cleanup = task.take().and_then(|mut task| {
+                    catch_unwind(AssertUnwindSafe(move || {
+                        task.as_pin_mut().cancel(&self.runtime);
+                        drop(task);
+                    }))
+                    .err()
+                    .map(PanicFailures::new)
+                });
                 return Err(SubmissionFailure::new(failures, cleanup));
             }
         };
@@ -231,9 +240,28 @@ impl PoolInner {
             // Publish poison before disposing of a rejected task. A policy description can panic
             // while tracing, and the task's destructor may independently panic during rejection.
             let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = task.take().and_then(discard_task_after_failure);
+            let cleanup = task.take().and_then(|mut task| {
+                catch_unwind(AssertUnwindSafe(move || {
+                    task.as_pin_mut().cancel(&self.runtime);
+                    drop(task);
+                }))
+                .err()
+                .map(PanicFailures::new)
+            });
             let was_admitted = outcome == AdmissionOutcome::Admitted;
             return Err(SubmissionFailure::new(failures, cleanup).admitted(was_admitted));
+        }
+        if outcome == AdmissionOutcome::RejectedByShutdown
+            && let Some(mut task) = task.take()
+        {
+            let cancellation = catch_unwind(AssertUnwindSafe(move || {
+                task.as_pin_mut().cancel(&self.runtime);
+                drop(task);
+            }));
+            if let Err(payload) = cancellation {
+                let failures = self.runtime.fail_for_submission(payload);
+                return Err(SubmissionFailure::new(failures, None));
+            }
         }
         Ok(outcome)
     }

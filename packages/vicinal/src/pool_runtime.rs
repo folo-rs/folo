@@ -14,7 +14,7 @@ use std::thread::Result as ThreadResult;
 
 use tracing::error;
 
-use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskObserverHook};
+use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
 use crate::{NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState, extract_panic_message};
@@ -26,6 +26,7 @@ use crate::{NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState, extract
 pub(crate) struct PoolRuntime {
     pool_id: u64,
     pool_name: Arc<str>,
+    task_dispatch: Option<crate::TaskDispatch>,
     // Failed construction must release the callback on the builder, even while
     // a departed policy thread still owns a runtime handle.
     thread_init: Mutex<Option<Arc<ThreadInit>>>,
@@ -65,11 +66,17 @@ impl PoolRuntime {
         pool_id: u64,
         pool_name: String,
         thread_init: Option<ThreadInit>,
-        hooks: PoolHooksConfig,
+        mut hooks: PoolHooksConfig,
     ) -> Arc<Self> {
+        let pool_name = Arc::from(pool_name);
+        let task_dispatch = hooks
+            .task
+            .take()
+            .map(|factory| crate::TaskDispatch::new(Arc::clone(&pool_name), factory));
         Arc::new(Self {
             pool_id,
-            pool_name: Arc::from(pool_name),
+            pool_name,
+            task_dispatch,
             thread_init: Mutex::new(thread_init.map(Arc::new)),
             hooks: PoolHooks::new(hooks),
             shutdown: OnceLock::new(),
@@ -105,11 +112,6 @@ impl PoolRuntime {
         &self.pool_name
     }
 
-    /// Returns the pool-name handle for one-time group observation setup.
-    pub(crate) fn pool_name_arc(&self) -> &Arc<str> {
-        &self.pool_name
-    }
-
     /// Gives an initializing worker a callback reference without holding the slot lock.
     pub(crate) fn thread_init(&self) -> Option<Arc<ThreadInit>> {
         self.thread_init.lock().expect(NEVER_POISONED).clone()
@@ -142,27 +144,15 @@ impl PoolRuntime {
 
     /// Detaches pool and group hook ownership after terminal task cleanup.
     pub(crate) fn release_hooks(&self) {
-        let task_hooks = {
-            let groups = self.groups.lock().expect(NEVER_POISONED);
-            groups
-                .iter()
-                .filter_map(|group| group.state.release_task_dispatch())
-                .collect::<Vec<_>>()
-        };
         self.hooks.release(&self.pool_name);
-        drop(task_hooks);
     }
 
     pub(crate) fn has_lifecycle_hook(&self) -> bool {
         self.hooks.has_lifecycle()
     }
 
-    pub(crate) fn retain_task_hook(&self) -> Option<TaskObserverHook> {
-        self.hooks.retain_task_hook()
-    }
-
-    pub(crate) fn has_task_hook(&self) -> bool {
-        self.hooks.has_task_hook()
+    pub(crate) fn task_dispatch(&self) -> Option<&crate::TaskDispatch> {
+        self.task_dispatch.as_ref()
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
@@ -190,25 +180,15 @@ impl PoolRuntime {
             panic!("cannot add a worker group to a poisoned pool");
         }
 
-        let task_hook = if self.is_shutdown() {
-            None
-        } else {
-            self.retain_task_hook()
-        };
-        group.initialize_task_dispatch(self, task_hook);
         groups.push(RegisteredGroup {
             state: Arc::clone(group),
         });
-        let late_task_hook = if self.is_shutdown() {
+        if self.is_shutdown() {
             // A group can finish snapshot construction just after shutdown release inspected the
-            // registry. Detach that late copy before exposing the terminal group.
+            // registry. Signal that late group before exposing it to workers.
             group.signal_shutdown();
-            group.release_task_dispatch()
-        } else {
-            None
-        };
+        }
         drop(groups);
-        drop(late_task_hook);
     }
 
     #[cfg(test)]
@@ -673,7 +653,7 @@ impl PoolRuntime {
     /// Drains every registered queue outside the registry lock after terminal publication.
     pub(crate) fn drain_groups(&self, mut record_failure: impl FnMut(ThreadResult<()>)) {
         let groups = self.collect_groups_for_drain();
-        drain_registered_groups(groups, &mut record_failure);
+        drain_registered_groups(self, groups, &mut record_failure);
     }
 
     fn collect_groups_for_drain(&self) -> Vec<Arc<WorkerGroupState>> {
@@ -795,24 +775,28 @@ struct WorkerLifecycle {
 }
 
 fn drain_registered_group(
+    runtime: &PoolRuntime,
     group: &WorkerGroupState,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
     let (urgent, regular) = group.queues.lock().expect(NEVER_POISONED).drain_all();
-    for task in urgent.into_iter().chain(regular) {
+    for mut task in urgent.into_iter().chain(regular) {
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
         // invoked while another destructor is unwinding.
+        let result = catch_unwind(AssertUnwindSafe(|| task.as_pin_mut().cancel(runtime)));
+        record_failure(result);
         let result = catch_unwind(AssertUnwindSafe(|| drop(task)));
         record_failure(result);
     }
 }
 
 fn drain_registered_groups(
+    runtime: &PoolRuntime,
     groups: Vec<Arc<WorkerGroupState>>,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
     for group in groups {
-        drain_registered_group(&group, record_failure);
+        drain_registered_group(runtime, &group, record_failure);
     }
 }
 

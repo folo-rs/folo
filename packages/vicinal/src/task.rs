@@ -4,7 +4,7 @@ use std::any::Any;
 use std::mem::MaybeUninit;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use events_once::{EventLake, PooledReceiver, PooledSender};
 use fast_time::{Clock, Instant};
@@ -70,16 +70,11 @@ pub(crate) fn current_thread_task_pool_len() -> u64 {
 pub(crate) struct TaskDispatch {
     pool_name: Arc<str>,
     factory: TaskObserverHook,
-    runtime: Weak<PoolRuntime>,
 }
 
 impl TaskDispatch {
-    pub(crate) fn new(runtime: &Arc<PoolRuntime>, factory: TaskObserverHook) -> Self {
-        Self {
-            pool_name: Arc::clone(runtime.pool_name_arc()),
-            factory,
-            runtime: Arc::downgrade(runtime),
-        }
+    pub(crate) fn new(pool_name: Arc<str>, factory: TaskObserverHook) -> Self {
+        Self { pool_name, factory }
     }
 
     pub(crate) fn pool_name(&self) -> &str {
@@ -88,16 +83,11 @@ impl TaskDispatch {
     pub(crate) fn factory(&self) -> &dyn TaskObserverFactory {
         &*self.factory.0
     }
-
-    fn runtime(&self) -> Arc<PoolRuntime> {
-        self.runtime
-            .upgrade()
-            .expect("an observed task cannot outlive its runtime")
-    }
 }
 
 pub(crate) trait VicinalTask: Send + 'static {
-    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>);
+    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>, runtime: &PoolRuntime);
+    fn cancel(self: Pin<&mut Self>, _runtime: &PoolRuntime) {}
     fn mark_admitted(self: Pin<&mut Self>) {}
 }
 
@@ -151,14 +141,14 @@ where
     F: FnOnce() + Send + 'static,
 {
     #[cfg_attr(test, mutants::skip)]
-    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
         let this = self.project();
         if this.task.is_none() {
             return;
         }
-        let delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
-        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
         let start = CLOCK.with_borrow_mut(Clock::now);
+        let delay = start.saturating_duration_since(*this.spawn_time);
+        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
         let task = this
             .task
             .take()
@@ -369,44 +359,39 @@ struct ObservedTask<B: ObservedBody> {
     observer: Option<ErasedTaskObserverHandle>,
     pending_terminal: Option<PendingTerminal<B>>,
     admitted: bool,
-    dispatch: Option<Arc<TaskDispatch>>,
 }
 
 impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
     #[cfg_attr(test, mutants::skip)]
-    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>) {
+    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>, runtime: &PoolRuntime) {
         let this = self.project();
         if this.body.is_none() {
             return;
         }
-        let delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
+        let mut cleanup = ObservedTaskCleanup::new(
+            this.body,
+            this.observer,
+            this.pending_terminal,
+            *this.admitted,
+            runtime,
+        );
+        let start = CLOCK.with_borrow_mut(Clock::now);
+        let delay = start.saturating_duration_since(*this.spawn_time);
         SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
-        let observer = this
-            .observer
-            .as_mut()
-            .expect("observed execution retains an observer");
-        observer.as_pin_mut().run_started(worker, &mut || {
-            let start = CLOCK.with_borrow_mut(Clock::now);
-            let body = this
-                .body
-                .take()
-                .expect("observed execution consumes one body");
-            let (outcome, completion) = body.run();
-            *this.pending_terminal = Some(PendingTerminal::new(completion, outcome));
-            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
-            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
-        });
-        let outcome = this
-            .pending_terminal
-            .as_ref()
-            .expect("body completion is installed before guard drop")
-            .outcome;
-        observer.as_pin_mut().completed(outcome);
-        this.pending_terminal
-            .take()
-            .expect("terminal state is consumed once")
-            .finish();
-        drop(this.observer.take());
+        cleanup.run_started(worker, start);
+        cleanup.finish_terminal();
+        cleanup.disarm();
+    }
+
+    fn cancel(self: Pin<&mut Self>, runtime: &PoolRuntime) {
+        let this = self.project();
+        cancel_observed_task(
+            this.body,
+            this.observer,
+            this.pending_terminal,
+            *this.admitted,
+            runtime,
+        );
     }
 
     fn mark_admitted(self: Pin<&mut Self>) {
@@ -423,77 +408,156 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if let Some(pending) = this.pending_terminal.take() {
-            let runtime = this
-                .dispatch
-                .as_deref()
-                .expect("terminal cleanup retains dispatch state");
-            let runtime = runtime.runtime();
-            let reserved = this
-                .observer
-                .as_mut()
-                .and_then(|observer| {
-                    panic::catch_unwind(AssertUnwindSafe(|| {
-                        observer.as_pin_mut().completed(pending.outcome);
-                    }))
-                    .err()
-                    .map(PanicFailures::new)
-                })
-                .and_then(|failure| match runtime.reserve_callback_failure(failure) {
-                    Ok(reserved) => Some(reserved),
-                    Err(secondary) => {
-                        runtime.fail(secondary);
-                        None
-                    }
-                });
-            let finish_failure = panic::catch_unwind(AssertUnwindSafe(|| pending.finish()))
-                .err()
-                .map(PanicFailures::new);
-            if let Some(reserved) = reserved {
-                reserved.finish(finish_failure);
-            } else if let Some(finish_failure) = finish_failure {
-                runtime.fail(finish_failure);
+            if let Some(observer) = this.observer.as_mut() {
+                observer.as_pin_mut().completed(pending.outcome);
             }
+            pending.finish();
             drop(this.observer.take());
-            drop(this.dispatch.take());
             return;
         }
         if let Some(body) = this.body.take() {
             let cancellation = PendingCancellation { body: Some(body) };
-            let runtime = this
-                .dispatch
-                .as_deref()
-                .expect("observed cleanup retains dispatch state")
-                .runtime();
-            let mut reserved = None;
             if let Some(observer) = this.observer.as_mut() {
                 let outcome = if *this.admitted {
                     TaskCompletion::Cancelled
                 } else {
                     TaskCompletion::NotAdmitted
                 };
-                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
-                    observer.as_pin_mut().completed(outcome);
-                })) {
-                    reserved = match runtime.reserve_callback_failure(PanicFailures::new(payload)) {
-                        Ok(reserved) => Some(reserved),
-                        Err(secondary) => {
-                            runtime.fail(secondary);
-                            None
-                        }
-                    };
-                }
+                observer.as_pin_mut().completed(outcome);
             }
-            if let Some(reserved) = reserved {
-                let later_failure = panic::catch_unwind(AssertUnwindSafe(|| cancellation.cancel()))
-                    .err()
-                    .map(PanicFailures::new);
-                reserved.finish(later_failure);
-            } else {
-                cancellation.cancel();
-            }
+            cancellation.cancel();
         }
         drop(this.observer.take());
-        drop(this.dispatch.take());
+    }
+}
+
+/// Preserves observed-task cleanup while an observer callback or guard unwinds.
+struct ObservedTaskCleanup<'a, B: ObservedBody> {
+    body: &'a mut Option<B>,
+    observer: &'a mut Option<ErasedTaskObserverHandle>,
+    pending_terminal: &'a mut Option<PendingTerminal<B>>,
+    admitted: bool,
+    runtime: &'a PoolRuntime,
+    armed: bool,
+}
+
+impl<'a, B: ObservedBody> ObservedTaskCleanup<'a, B> {
+    fn new(
+        body: &'a mut Option<B>,
+        observer: &'a mut Option<ErasedTaskObserverHandle>,
+        pending_terminal: &'a mut Option<PendingTerminal<B>>,
+        admitted: bool,
+        runtime: &'a PoolRuntime,
+    ) -> Self {
+        Self {
+            body,
+            observer,
+            pending_terminal,
+            admitted,
+            runtime,
+            armed: true,
+        }
+    }
+
+    fn run_started(&mut self, worker: WorkerEvent<'_>, start: Instant) {
+        let observer = self
+            .observer
+            .as_mut()
+            .expect("observed execution retains an observer");
+        observer.as_pin_mut().run_started(worker, &mut || {
+            let body = self
+                .body
+                .take()
+                .expect("observed execution consumes one body");
+            let (outcome, completion) = body.run();
+            *self.pending_terminal = Some(PendingTerminal::new(completion, outcome));
+            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+        });
+    }
+
+    fn finish_terminal(&mut self) {
+        let pending = self
+            .pending_terminal
+            .take()
+            .expect("body completion is installed before guard drop");
+        complete_observed_task(
+            self.observer,
+            pending.outcome,
+            || pending.finish(),
+            self.runtime,
+        );
+        drop(self.observer.take());
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        drop(self.observer.take());
+    }
+}
+
+impl<B: ObservedBody> Drop for ObservedTaskCleanup<'_, B> {
+    fn drop(&mut self) {
+        if self.armed {
+            cancel_observed_task(
+                self.body,
+                self.observer,
+                self.pending_terminal,
+                self.admitted,
+                self.runtime,
+            );
+        }
+    }
+}
+
+fn cancel_observed_task<B: ObservedBody>(
+    body: &mut Option<B>,
+    observer: &mut Option<ErasedTaskObserverHandle>,
+    pending_terminal: &mut Option<PendingTerminal<B>>,
+    admitted: bool,
+    runtime: &PoolRuntime,
+) {
+    if let Some(pending) = pending_terminal.take() {
+        complete_observed_task(observer, pending.outcome, || pending.finish(), runtime);
+    } else if let Some(body) = body.take() {
+        let cancellation = PendingCancellation { body: Some(body) };
+        let outcome = if admitted {
+            TaskCompletion::Cancelled
+        } else {
+            TaskCompletion::NotAdmitted
+        };
+        complete_observed_task(observer, outcome, || cancellation.cancel(), runtime);
+    }
+    drop(observer.take());
+}
+
+fn complete_observed_task(
+    observer: &mut Option<ErasedTaskObserverHandle>,
+    outcome: TaskCompletion,
+    finish: impl FnOnce(),
+    runtime: &PoolRuntime,
+) {
+    let reserved = observer.as_mut().and_then(|observer| {
+        let failure = panic::catch_unwind(AssertUnwindSafe(|| {
+            observer.as_pin_mut().completed(outcome);
+        }))
+        .err()
+        .map(PanicFailures::new)?;
+        match runtime.reserve_callback_failure(failure) {
+            Ok(reserved) => Some(reserved),
+            Err(secondary) => {
+                runtime.fail(secondary);
+                None
+            }
+        }
+    });
+    let finish_failure = panic::catch_unwind(AssertUnwindSafe(finish))
+        .err()
+        .map(PanicFailures::new);
+    if let Some(reserved) = reserved {
+        reserved.finish(finish_failure);
+    } else if let Some(finish_failure) = finish_failure {
+        runtime.fail(finish_failure);
     }
 }
 
@@ -539,7 +603,7 @@ where
         self.slot = Some(pool.alloc_uninit_box());
     }
 
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>) {
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
         let task = ObservedTask {
             body: Some(ObservedJoinedBody {
                 task: self
@@ -555,7 +619,6 @@ where
             observer: Some(observer),
             pending_terminal: None,
             admitted: false,
-            dispatch: Some(dispatch),
         };
         self.handle = Some(init_task(
             self.slot.take().expect("allocation reserves one task slot"),
@@ -592,7 +655,7 @@ impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
         self.slot = Some(pool.alloc_uninit_box());
     }
 
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>) {
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
         let task = ObservedTask {
             body: Some(ObservedForgetBody {
                 task: self
@@ -604,7 +667,6 @@ impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
             observer: Some(observer),
             pending_terminal: None,
             admitted: false,
-            dispatch: Some(dispatch),
         };
         self.handle = Some(init_task(
             self.slot.take().expect("allocation reserves one task slot"),

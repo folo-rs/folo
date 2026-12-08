@@ -143,8 +143,10 @@ fn completion_waker_can_drop_handles_and_submit() {
                 .pop()
                 .expect("the task remains queued")
                 .0;
-            task.as_pin_mut()
-                .call(crate::hooks::WorkerEvent::new("test", group.id()));
+            task.as_pin_mut().call(
+                crate::hooks::WorkerEvent::new("test", group.id()),
+                &pool.inner.runtime,
+            );
             drop(task);
             drop(pool);
         }

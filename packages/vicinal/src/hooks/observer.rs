@@ -6,7 +6,6 @@ use std::sync::Arc;
 use pin_project::pin_project;
 use plurality::{Box as PoolBox, MultiPool, coerce};
 
-use crate::TaskDispatch;
 use crate::hooks::{TaskInfo, WorkerEvent};
 
 /// Observes one task through execution or cancellation.
@@ -123,7 +122,7 @@ pub(crate) trait TaskObserverFactory: Send + Sync {
 /// Reserves and initializes a concrete task around an erased observer.
 pub(crate) trait TaskAllocation {
     fn reserve(&mut self, pool: &MultiPool);
-    fn initialize(&mut self, observer: ErasedTaskObserverHandle, dispatch: Arc<TaskDispatch>);
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle);
 }
 
 /// Concrete type-erased observer factory.

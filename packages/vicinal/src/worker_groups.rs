@@ -596,10 +596,10 @@ mod tests {
         WorkerEvent,
     };
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
-    use crate::{PanicFailures, Pool, Scheduler};
+    use crate::{Pool, Scheduler};
 
     #[test]
-    fn shutdown_before_registration_does_not_create_late_task_snapshot() {
+    fn shutdown_before_registration_leaves_factory_owned_by_runtime() {
         with_watchdog(|| {
             struct PanickingCapture(Arc<AtomicUsize>);
 
@@ -635,22 +635,24 @@ mod tests {
                 release_rx.lock().unwrap().recv().unwrap();
             });
 
-            let registration = thread::spawn(move || {
-                catch_unwind(AssertUnwindSafe(|| {
-                    _ = groups.add("late");
-                }))
+            let registration = thread::spawn({
+                let groups = groups.clone();
+                move || {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        _ = groups.add("late");
+                    }))
+                }
             });
             entered_rx.recv().unwrap();
             runtime.stop_workers();
-            let release = catch_unwind(AssertUnwindSafe(|| runtime.release_hooks())).unwrap_err();
-            assert_eq!(
-                release.downcast_ref::<&str>(),
-                Some(&"late group hook destructor")
-            );
-            runtime.fail(PanicFailures::new(release));
+            runtime.release_hooks();
             release_tx.send(()).unwrap();
 
-            assert!(registration.join().unwrap().is_err());
+            registration.join().unwrap().unwrap();
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+            drop(groups);
+            let release = catch_unwind(AssertUnwindSafe(|| drop(runtime))).unwrap_err();
+            assert!(release.downcast_ref::<&str>().is_some());
             assert_eq!(drops.load(Ordering::Acquire), 1);
         });
     }

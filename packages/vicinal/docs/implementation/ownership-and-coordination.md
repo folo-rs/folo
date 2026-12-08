@@ -43,15 +43,12 @@ and failure cleanup, and owns `PoolHooks` so worker threads, group registration,
 wrappers can dispatch observational callbacks without holding pool locks. Group state does not
 directly retain the runtime, so group registration itself cannot form a strong cycle.
 
-Observed tasks do not retain pool or callback handles. The group instead owns one stable
-dispatch allocation containing the pool name, a weak runtime reference and one task-hook
-snapshot. The group protects a detachable `Arc` to it with a short local mutex. A submission
-retains that group-local `Arc` once, then dispatch reads immutable state without pool-wide
-reference-count changes. The runtime weak reference upgrades only after an observer, hook,
-completion or capture failure requires infrastructure publication. Shutdown detaches the group
-copy without assuming that all submissions have completed; an in-flight task retains its copy and
-the callback remains usable until rejection or cancellation finishes. Retained schedulers do not
-keep hook captures alive after every in-flight copy leaves.
+Observed tasks do not retain pool or callback handles. `PoolRuntime` owns one stable dispatch
+allocation containing the pool name and task-hook snapshot. Submission borrows it through the
+shared pool owner, so dispatch reads immutable state without a mutex or per-task reference-count
+change. Workers, queue drainage and rejection paths pass the runtime separately for infrastructure
+failure publication. Shutdown stops factory invocation before task construction; the factory may
+remain alive until the runtime is dropped by the pool and retained schedulers.
 Cleanup may clone registered group-state handles, but ordinary task routing resolves IDs to
 registry-owned state without changing a reference count.
 

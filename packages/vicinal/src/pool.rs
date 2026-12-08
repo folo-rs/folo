@@ -308,12 +308,10 @@ impl PoolBuilder {
     /// The callback receives [`LifecycleEvent`] values when worker groups are added, workers
     /// finish initialization or exit, the pool becomes poisoned, or the pool finishes stopping.
     ///
-    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
-    /// the registration after
-    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
-    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
-    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
-    /// propagate.
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown releases
+    /// callback registrations after [`LifecycleEvent::PoolStopped`] is delivered, or when
+    /// [`Self::build`] fails. Captures retained by an in-flight delivery are destroyed when that
+    /// delivery finishes. A panic when releasing captures can propagate.
     ///
     /// A [`LifecycleEvent::GroupAdded`] callback must not wait for work or
     /// [`LifecycleEvent::WorkerJoined`] events from any group whose `GroupAdded` callback has not
@@ -339,12 +337,10 @@ impl PoolBuilder {
 
     /// Registers a factory that creates an observer for each submitted task.
     ///
-    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
-    /// the registration after
-    /// [`LifecycleEvent::PoolStopped`] is delivered, or when [`Self::build`] fails, so idle
-    /// [`Scheduler`] clones do not keep it alive. Captures retained by an in-flight or reserved
-    /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
-    /// propagate.
+    /// A callback panic is an infrastructure failure that poisons the pool. Shutdown stops
+    /// further factory invocation. The factory may remain alive while a retained [`Scheduler`]
+    /// keeps the shared pool runtime alive, and is dropped when no remaining owner needs it. A
+    /// panic when releasing its captures can propagate.
     ///
     /// By default, no task observer is configured. Repeated calls replace the factory.
     #[must_use]
