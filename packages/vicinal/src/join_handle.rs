@@ -11,8 +11,9 @@ use crate::{TaskError, TaskResult};
 /// A handle to a spawned task that can be awaited to retrieve its result.
 ///
 /// Awaiting returns `Ok(value)` when the task completes, or a [`TaskError`] for cancellation
-/// or a task panic. Cancellation occurs before the task body is called, including work queued
-/// during shutdown or an infrastructure failure and submissions after clean shutdown.
+/// or a task panic. Cancellation occurs before the task body is called. This includes work that
+/// workers cancel during shutdown or after an infrastructure failure and submissions that observe
+/// clean shutdown.
 ///
 /// Dropping the handle does not cancel its task. A cancelled task's captures remain alive
 /// until its handle, error or recovered body is consumed or dropped.

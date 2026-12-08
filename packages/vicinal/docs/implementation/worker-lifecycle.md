@@ -31,7 +31,7 @@ callback lookup or additional allocation. Failed construction releases the callb
 the participation barrier, independently of any policy-owned worker handles that still
 exist. The builder and schedulers do not expose the callback for invocation.
 Its captures need not be unwind-safe because invocation happens only within the worker's
-infrastructure-failure boundary, which stops and poisons the pool on panic.
+infrastructure-failure boundary, which initiates stop and poisoning on panic.
 
 Initial policy setup and `thread_init` run on the worker, inside pool failure handling and outside
 pool-state locks. A lazy initializer can submit work to the same group: publishing the route
@@ -43,7 +43,7 @@ worker's resources while an initializer still uses them.
 
 The builder owns its optional processor selection and resolves final configuration only at build
 time. It constructs the runtime and worker-group registry before calling policy `bind()`.
-If binding or worker infrastructure unwinds, the runtime stops every registered group and waits
+If binding or worker infrastructure unwinds, the runtime signals every registered group and waits
 for participating workers before converting the contained payload into a `BuildError`.
 
 Pool construction validates an eager selection before invoking any `WorkerPolicy::bind`
@@ -71,9 +71,9 @@ group's permitted processor set, then reserves and starts every selected worker.
 closes the binding reservation phase after `WorkerPolicy::bind()` returns and waits for each
 reservation to reach the end of `thread_init()` (and `WorkerJoined`) or be cancelled by dropping
 the unrun `Worker`.
-Callbacks can overlap across groups. A callback panic stops all groups and ends the reservation
-wait. The builder still waits for participating workers to leave before converting the selected
-primary failure into a `BuildError`.
+Callbacks can overlap across groups. A callback panic initiates every group's stop and ends the
+reservation wait. The builder still waits for participating workers to leave before converting
+the selected primary failure into a `BuildError`.
 An eager thread creation refusal instead returns a `BindError` carrying the group's locality and
 original I/O error. The failed-binding path stops and waits for participating workers before
 returning a `BuildError`. Lazy thread creation refusals still use the submission failure path.
@@ -112,7 +112,11 @@ Task wrappers separately catch user-task panics, keeping them out of the infrast
 boundary. The worker hot loop checks only its group-local shutdown flag before policy updates
 and task execution, avoiding pool-wide mutable state on the hot path; stop publication fans out
 to every registered group's flag, and pool-wide runtime state is consulted only on failure or
-exit paths.
+exit paths. This fan-out is sequential and workers observe their group-local atomics independently.
+Shutdown and poisoning are therefore eventually consistent: a worker that has passed its local
+stop check can still start an already-dequeued task while another group has already received and
+acted on its signal. Admission closure is the pool-wide transition; execution cessation becomes
+global only after every participating worker leaves its loop and the shutdown waiter completes.
 
 Panics from called hooks and observer methods enter the same infrastructure boundary. A group-start
 coordination guard completes `GroupAdded` state even when notification unwinds. Worker exit
@@ -150,6 +154,9 @@ queue lock. A group created by a retained scheduler after clean shutdown is term
 cannot start workers or retain work. Poisoned pools reject group creation entirely.
 Draining pops tasks under the queue lock and destroys them outside it; reentrant callbacks
 observe the terminal pool state. A cleanup panic can itself be the first cause of poisoning.
+The drain races normally with workers: a worker may dequeue a task before its group observes the
+stop and may start that task after stop publication has begun elsewhere. The public contract does
+not treat an individual task's queue position as a guarantee of cancellation.
 Contain queue-cleanup failures so shutdown still drains other work and waits for participating
 workers, including when pool destruction is already unwinding. Queued capture and initializer
 destruction retain their established infrastructure-poison behavior rather than turning into an

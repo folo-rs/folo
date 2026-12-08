@@ -92,17 +92,21 @@
 //!
 //! # Shutting down
 //!
-//! Dropping a [`Pool`] stops admission, waits for executing tasks and cancels tasks that have not
-//! started. Await joined tasks before dropping the pool if every submitted task must complete.
-//! Retained schedulers do not keep worker threads alive, and submissions after clean shutdown
-//! return cancelled tasks.
+//! Dropping a [`Pool`] closes admission, drains queued work and waits for participating workers.
+//! Shutdown and poisoning propagate independently to worker groups. A worker that has not yet
+//! observed its group's signal can begin an already-queued task after the transition starts, so
+//! neither transition immediately stops all task execution. Await joined tasks before dropping
+//! the pool if every submitted task must complete. Retained schedulers do not keep worker threads
+//! alive, and submissions that observe clean shutdown return cancelled tasks.
 //!
 //! # Handling errors
 //!
-//! Worker-infrastructure failures stop and permanently poison the entire pool. Vicinal emits an
-//! error event when the first failure occurs. Queued joined tasks return cancellation errors that
-//! retain their bodies; queued fire-and-forget tasks release their captures. Executing tasks may
-//! finish. If the original panic has not already propagated to its caller, the first submission
+//! Worker-infrastructure failures close admission and permanently poison the entire pool. Vicinal
+//! emits an error event when the first failure occurs. Tasks drained before execution return
+//! cancellation errors; joined cancellations retain their bodies and fire-and-forget cancellations
+//! release their captures. Executing tasks may finish. Because worker groups observe poisoning
+//! independently, an already-queued task can still begin on a worker that has not observed the
+//! transition. If the original panic has not already propagated to its caller, the first submission
 //! encountering poisoning resumes it, even during failure cleanup or notification. Later
 //! submissions use a generic poisoned-pool panic, including after pool destruction. Every
 //! `Scheduler::spawn*` variant shares this claim. Dropping the pool runs shutdown cleanup for
@@ -137,7 +141,8 @@
 //!
 //! Hook and observer failures are infrastructure failures and poison the pool. Ordinary
 //! submissions without execution-side task hooks or per-task observers incur no extra per-task
-//! allocation or wrapping cost.
+//! allocation or wrapping cost. Lifecycle callbacks report transitions, but do not create an
+//! immediate global barrier across worker groups.
 //!
 //! # Choosing a processor set
 //!

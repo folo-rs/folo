@@ -157,7 +157,7 @@ Custom policies create their own threads and may ignore the selection. They must
 each [`Worker`] reserved during `bind()`, without waiting for `build()` to return. Before
 returning a pool, `build()` waits for these workers to finish initialization or for the policy
 to cancel their reservations by dropping them unrun, regardless of the selection. On startup
-failure, `build()` stops the pool and waits for participating workers before returning a
+failure, `build()` initiates pool shutdown and waits for participating workers before returning a
 `BuildError`. See [Shutdown](#shutdown) for the limits of that wait.
 
 [`PoolBuilder::eager(processors)`]: https://docs.rs/vicinal/latest/vicinal/struct.PoolBuilder.html#method.eager
@@ -217,18 +217,24 @@ Concurrent submissions already in flight may retain and finish their observer st
 
 ## Shutdown
 
-Dropping the pool cancels queued tasks and waits for every participating worker to leave
-`Worker::run()`. It does not join policy-owned operating-system threads after that point.
+Dropping the pool closes admission, drains queued work and waits for every participating worker
+to leave `Worker::run()`. It does not join policy-owned operating-system threads after that point.
 Cancelled joined tasks retain their captures for recovery until the handle, error or recovered
 body is dropped or the body executes. Fire-and-forget cancellation releases captures.
-Retained schedulers return cancelled join handles for submissions after clean shutdown.
+Shutdown and poisoning propagate independently to worker groups and are eventually consistent
+across them. An already-queued task can still begin on a worker that has not yet observed its
+group's transition. These events therefore do not promise immediate global cessation of task
+execution. Retained schedulers return cancelled join handles for submissions that observe clean
+shutdown.
 Await required work before dropping the pool.
 Do not release the last pool owner from one of its worker callbacks; capture a scheduler
 for follow-up submissions and retain the pool owner until required work finishes.
 
 Infrastructure failures, including worker startup and affinity refresh, log an error at the
-failure site and stop the entire pool. Queued joined tasks are cancelled recoverably; queued
-fire-and-forget tasks release their captures. Executing tasks may finish.
+failure site and close admission to the entire pool. Tasks drained before execution are cancelled:
+joined tasks retain their bodies for recovery and fire-and-forget tasks release their captures.
+Executing tasks may finish, and queued tasks can still begin until the worker group involved
+observes its transition.
 
 The pool remains poisoned after its owner is dropped. The first submission to claim the
 failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.

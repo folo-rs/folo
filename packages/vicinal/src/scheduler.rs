@@ -17,6 +17,12 @@ use crate::{
 };
 
 /// A clonable handle for spawning tasks on a pool.
+///
+/// Submissions observe the pool's terminal state during admission. Shutdown and poisoning are
+/// eventually consistent across workers: after either transition starts, a worker that has not
+/// yet observed its group signal can still begin an already-queued task. A submission that
+/// observes the terminal state is rejected or cancelled without execution. Dropping the pool waits
+/// for participating workers, so no pool-tracked task execution remains after that drop completes.
 #[derive(Clone, Debug)]
 pub struct Scheduler {
     inner: Arc<PoolInner>,
@@ -29,7 +35,8 @@ impl Scheduler {
 
     /// Spawns a task near the caller.
     ///
-    /// The task observer receives this method's caller location.
+    /// The task observer receives this method's caller location. Queue admission remains subject
+    /// to the eventually consistent shutdown and poisoning contract on [`Scheduler`].
     #[track_caller]
     #[must_use]
     pub fn spawn<R, F>(&self, task: F) -> JoinHandle<R>
@@ -45,6 +52,9 @@ impl Scheduler {
     }
 
     /// Spawns an urgent task near the caller.
+    ///
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
     #[track_caller]
     #[must_use]
     pub fn spawn_urgent<R, F>(&self, task: F) -> JoinHandle<R>
@@ -60,6 +70,9 @@ impl Scheduler {
     }
 
     /// Spawns a fire-and-forget task near the caller.
+    ///
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
     #[track_caller]
     pub fn spawn_and_forget<F>(&self, task: F)
     where
@@ -73,6 +86,9 @@ impl Scheduler {
     }
 
     /// Spawns an urgent fire-and-forget task near the caller.
+    ///
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
     #[track_caller]
     pub fn spawn_urgent_and_forget<F>(&self, task: F)
     where

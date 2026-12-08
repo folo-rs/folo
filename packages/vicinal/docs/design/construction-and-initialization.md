@@ -54,4 +54,6 @@ pool. Initializers must preserve affinity, must not wait for work submitted to t
 pool and must not shut down that pool. Initializers for binding-time workers must not depend on
 construction returning, including to publish a scheduler for their own pool. They run with the worker
 group's full initial permitted processor set. A panic is an infrastructure failure that stops and
-poisons the pool, rather than a task failure.
+poisons the pool, rather than a task failure. The stop converges through worker groups as
+described by the [shutdown contract](scheduling-and-lifecycle.md#shutdown); it is not an immediate
+global barrier.

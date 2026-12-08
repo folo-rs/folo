@@ -39,18 +39,22 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(0);
 ///
 /// # Lifetime
 ///
-/// Dropping the pool stops accepting work, cancels queued tasks and waits for every worker
+/// Dropping the pool closes admission, drains queued work and waits for every worker
 /// participating in [`Worker::run()`][crate::worker_policy::Worker::run] to finish. Policy-owned
 /// operating-system threads may perform cleanup after leaving that method; the pool does not
-/// join them. Cancelled joined tasks return a
+/// join them. Shutdown and poisoning are eventually consistent across worker groups. A worker
+/// that has not observed its group's transition can still begin an already-queued task after the
+/// transition starts on another thread. Neither transition promises immediate global cessation of
+/// task execution. Cancelled joined tasks return a
 /// [`TaskError`][crate::TaskError] that retains the original body for recovery;
-/// fire-and-forget tasks release their captures. Retained schedulers immediately cancel
-/// submissions after clean shutdown as well.
+/// fire-and-forget tasks release their captures. Retained schedulers cancel submissions that
+/// observe clean shutdown.
 /// Do not release the last owning `Pool` reference from a callback running on one of its workers.
 /// Capture a [`Scheduler`] for follow-up submissions and retain the pool owner until
 /// the required work finishes.
-/// An infrastructure failure stops and permanently poisons the entire pool. If the original
-/// panic has not already propagated to its caller, the first scheduler submission encountering
+/// An infrastructure failure closes admission and permanently poisons the entire pool. If the
+/// original panic has not already propagated to its caller, the first scheduler submission
+/// encountering
 /// poisoning resumes it, even during failure cleanup or notification. Subsequent submissions
 /// use a generic poisoned-pool panic. The claim is shared by all submission variants and remains
 /// available after the pool owner is dropped. Queued task and initializer cleanup continue to
@@ -319,6 +323,9 @@ impl PoolBuilder {
     /// must not wait for that construction to return: the worker reports readiness before the
     /// builder's initialization wait completes. A callback running on a worker must not
     /// synchronously shut down its own pool.
+    /// Lifecycle events report pool state transitions. They do not make worker observation of
+    /// shutdown or poisoning immediately global, and tasks already queued on another worker group
+    /// can still begin while that group is converging on the transition.
     ///
     /// By default, no lifecycle hook is configured. Repeated calls replace the callback.
     #[must_use]
@@ -377,7 +384,7 @@ impl PoolBuilder {
     /// Returns an error if default hardware discovery panics, the eager selection belongs to
     /// different hardware, [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind]
     /// reports a failure or worker infrastructure panics during binding or initialization.
-    /// On binding or worker startup failure, the builder stops the pool and waits for
+    /// On binding or worker startup failure, the builder initiates pool shutdown and waits for
     /// participating workers to leave [`Worker::run`][crate::worker_policy::Worker::run]
     /// before returning the error; it does not join policy-owned threads.
     pub fn build(self) -> Result<Pool, BuildError> {

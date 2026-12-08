@@ -33,23 +33,32 @@ retains the message, source chain, backtrace and enrichment. Recovery state itse
 
 Dropping the pool stops accepting work and waits for participating workers to leave `Worker::run()`.
 It does not join policy-owned operating-system threads.
-Queued tasks may be cancelled. Callers that require completion await the corresponding
-join handles before dropping the pool. Cancellation completes joined handles even when
-schedulers remain alive. Joined task captures remain available until their handle, error or
-recovered body is dropped, or the recovered body executes. Fire-and-forget cancellation releases
-captures during shutdown.
-Task submissions through retained schedulers after clean shutdown are immediately cancelled
-without execution. A submission returns normally; a joined task submission yields a recoverable
-cancellation. Keep a pool owner until required work finishes and do not release the last
-owner from one of its worker callbacks. Capture a scheduler for follow-up submissions.
+Queued tasks that have not begun execution may be cancelled. Callers that require completion
+await the corresponding join handles before dropping the pool. Cancellation completes joined
+handles even when schedulers remain alive. Joined task captures remain available until their
+handle, error or recovered body is dropped, or the recovered body executes. Fire-and-forget
+cancellation releases captures during shutdown.
+Pool shutdown and poisoning are eventually consistent across workers. Workers observe these
+state transitions through their worker-group signals. After a transition starts, an individual
+worker that has not yet observed its signal may still begin a task that was already queued in
+its group. Publication therefore does not immediately prevent all task execution across the
+pool. A drop waits for participating workers to observe the stop and leave `Worker::run()`, after
+which no more pool-tracked task execution remains.
+
+Task submissions through retained schedulers that observe clean shutdown are cancelled without
+execution. A submission returns normally; a joined task submission yields a recoverable
+cancellation. Keep a pool owner until required work finishes and do not release the last owner
+from one of its worker callbacks. Capture a scheduler for follow-up submissions.
 
 ## Infrastructure failures
 
 A panic in policy selection, worker setup, initialization, a worker update, a hook callback or
-a task observer poisons the whole pool. The pool stops accepting work, cancels queued tasks and
-lets already executing tasks
-finish. Joined handles for cancelled tasks retain their bodies; they do not carry the failure
-that poisoned the pool. A panic in a task body is a task failure and does not poison the pool.
+a task observer poisons the whole pool. The pool closes admission and begins stopping workers,
+draining work that can still be cancelled and letting tasks already executing finish. Poisoning
+has the same eventual-consistency boundary as shutdown: a queued task may still begin on a
+worker that has not yet observed its group's signal. Joined handles for cancelled tasks retain
+their bodies; they do not carry the failure that poisoned the pool. A panic in a task body is a
+task failure and does not poison the pool.
 
 Vicinal emits an error-level tracing event when the first infrastructure failure poisons the
 pool, even if nobody submits another task. With tracing enabled, the application can identify
@@ -67,16 +76,16 @@ An observer factory runs only after routing succeeds. If it creates an observer,
 callbacks and observer cleanup follow the submission, worker, or shutdown boundary that owns the
 task. A routing panic occurs before observer creation and cannot produce an observer notification.
 
-Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
-take or rethrow an already-recorded cause. A `PoolStopped` callback panic during that drop poisons
-the pool through the shutdown boundary, where its cause remains claimable by a retained
-scheduler, including when pool destruction is already unwinding. Queued task and initializer
-cleanup retain their normal poison behavior during shutdown and can leave a cause claimable by
-a retained scheduler. Bound-policy cleanup runs only after the last scheduler releases the
-shared pool owner, so it cannot produce a cause for a retained scheduler to claim. A panic from
-final hook registration destruction follows that registration's cleanup boundary after required
-hook cleanup finishes. A retained scheduler can report an earlier worker or submission cause
-after pool shutdown.
+Dropping `Pool` still closes admission, signals participating workers to stop and waits for them
+to leave, but it does not take or rethrow an already-recorded cause. A `PoolStopped` callback
+panic during that drop poisons the pool through the shutdown boundary, where its cause remains
+claimable by a retained scheduler, including when pool destruction is already unwinding. Queued
+task and initializer cleanup retain their normal poison behavior during shutdown and can leave a
+cause claimable by a retained scheduler. Bound-policy cleanup runs only after the last scheduler
+releases the shared pool owner, so it cannot produce a cause for a retained scheduler to claim.
+A panic from final hook registration destruction follows that registration's cleanup boundary
+after required hook cleanup finishes. A retained scheduler can report an earlier worker or
+submission cause after pool shutdown.
 If nobody ever claims the cause, the error event is its report; destruction is not a second
 reporting channel.
 
@@ -84,8 +93,9 @@ Construction is the exception: `PoolBuilder::build()` waits for workers reserved
 binding to initialize or for their reservations to be cancelled. Worker initialization and
 initial policy updates start only after binding returns successfully. A policy must return
 from binding without waiting for worker initialization or readiness. A binding or worker startup
-failure stops construction. The builder waits for participating workers to leave and returns
-`BuildError`, never a partial pool. If the operating system refuses to start an eager worker,
-the error identifies the group's locality and retains the original I/O error in its source chain.
+failure starts construction shutdown. The builder waits for participating workers to leave and
+returns `BuildError`, never a partial pool. If the operating system refuses to start an eager
+worker, the error identifies the group's locality and retains the original I/O error in its source
+chain.
 Initialization side effects are not reversible, and the pool cannot forcibly terminate a callback
 that does not return.

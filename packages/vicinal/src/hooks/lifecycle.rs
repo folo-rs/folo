@@ -7,6 +7,10 @@ use crate::worker_policy::WorkerGroupId;
 
 /// Pool and worker lifecycle transitions reported to [`PoolBuilder::on_lifecycle`](crate::PoolBuilder::on_lifecycle).
 ///
+/// Pool-level transitions are eventually consistent across worker groups. Delivery of an event
+/// does not mean every worker has already observed it; an already-queued task can still begin on
+/// a worker that has not observed shutdown or poisoning yet.
+///
 /// Additional event variants may be added in future versions; match expressions should handle
 /// unknown variants.
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +29,10 @@ pub enum LifecycleEvent<'a> {
     /// worker enters that loop.
     WorkerLeft(WorkerEvent<'a>),
 
-    /// The pool transitioned from healthy to poisoned after an infrastructure failure.
+    /// The pool is poisoned after an infrastructure failure.
+    ///
+    /// This notification does not imply that every worker group has already stopped task
+    /// execution.
     PoolPoisoned(PoolEvent<'a>),
 
     /// All pool-tracked worker participation has ended and the pool has stopped.

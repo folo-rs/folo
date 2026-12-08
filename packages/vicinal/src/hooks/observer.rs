@@ -15,7 +15,9 @@ use crate::hooks::{TaskInfo, WorkerEvent};
 /// exactly once with the task's terminal disposition.
 ///
 /// Called observer methods and destruction of observer or guard state use the
-/// pool's infrastructure-failure boundary. Their panics can poison the pool.
+/// pool's infrastructure-failure boundary. Their panics can poison the pool. A task may still
+/// start on another worker group after poisoning begins but before that group observes the
+/// transition; observation callbacks do not form an immediate global barrier.
 pub trait TaskObserver: Send + 'static {
     /// Worker-local guard held while the task closure executes.
     type Guard<'a>

@@ -14,6 +14,11 @@ failures follow the cleanup boundary that owns the callback, observer, or guard.
 `PoolBuilder::on_lifecycle` observes group addition, worker join and exit, pool poisoning, and
 pool stop. A `PoolStopped` event follows completion of pool-tracked worker participation and
 builder initializer release. It does not join policy-owned operating-system threads.
+Pool events are notifications, not globally instantaneous barriers for all threads. In
+particular, other workers may observe and react to shutdown or poisoning through their own
+group after `PoolPoisoned` begins publication, so an already-queued task can still start before
+that worker observes the transition. `PoolStopped` occurs after that convergence has completed
+for pool-tracked worker participation.
 
 ## Pool task observers
 
@@ -41,4 +46,5 @@ performs no user callbacks.
 After `PoolStopped`, Vicinal detaches the factory. Retained `Scheduler` values cancel cleanly
 without invoking it. This detachment promises no observer quiescence for concurrent submissions:
 registrations and submissions already in flight may retain their observer state until their
-operation finishes.
+operation finishes. A completion callback on one worker does not imply that other workers have
+already observed the same pool-level transition.
