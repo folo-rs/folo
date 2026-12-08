@@ -14,7 +14,7 @@ use tracing::subscriber::with_default;
 use tracing::{Event, Metadata, Subscriber};
 
 use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
-use crate::hooks::{LifecycleEvent, TaskCompletion, TaskEvents, TaskObserver, WorkerEvent};
+use crate::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
 use crate::{PanicFailures, Pool, init_task};
 
 #[test]
@@ -25,9 +25,17 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
         let pool = Pool::builder()
             .hardware(hardware())
             .worker_policy(policy.clone())
-            .on_task(TaskEvents::COMPLETED, move |_| {
-                finished.send(()).unwrap();
-                panic!("finished hook");
+            .on_task(move |_| {
+                struct Observer(mpsc::Sender<()>);
+                impl TaskObserver for Observer {
+                    type Guard<'a> = ();
+                    fn started(&mut self, _: WorkerEvent<'_>) {}
+                    fn completed(self, _: TaskCompletion) {
+                        self.0.send(()).unwrap();
+                        panic!("finished hook");
+                    }
+                }
+                Observer(finished.clone())
             })
             .build()
             .unwrap();
@@ -47,40 +55,34 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
 
 #[test]
 fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
-    struct FailingCancellation;
-
-    impl TaskObserver for FailingCancellation {
-        type Guard<'a> = ();
-
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-
-        fn finished(self, outcome: TaskCompletion) {
-            assert_eq!(outcome, TaskCompletion::Cancelled);
-            panic!("cancellation observer");
-        }
-    }
-
     with_watchdog(|| {
         let policy = TestPolicy::new(0);
         let pool = Pool::builder()
             .hardware(hardware())
             .worker_policy(policy.clone())
-            .on_task(TaskEvents::STARTED, |_| panic!("start failure"))
+            .on_task(|_| FailingStart)
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
         let runtime = Arc::clone(&pool.inner.runtime);
-        scheduler
-            .task()
-            .observe(FailingCancellation)
-            .spawn_and_forget(move || {
-                // Missing the start failure must not leave the manual worker parked.
-                runtime.stop_workers();
-            });
+        scheduler.spawn_and_forget(move || {
+            // Missing the start failure must not leave the manual worker parked.
+            runtime.stop_workers();
+        });
         policy.group().add_worker().run();
         let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"start failure"));
     });
+}
+
+struct FailingStart;
+
+impl TaskObserver for FailingStart {
+    type Guard<'a> = ();
+    fn started(&mut self, _: WorkerEvent<'_>) {
+        panic!("start failure");
+    }
+    fn completed(self, _: TaskCompletion) {}
 }
 
 #[test]
@@ -250,7 +252,7 @@ fn poisoned_enqueue_preserves_existing_runtime_failure() {
     pool.inner
         .runtime
         .fail(PanicFailures::new(Box::new(OriginalFailure)));
-    let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+    let slot = crate::alloc_uninit_task_slot();
 
     let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         pool.inner.enqueue(state, init_task(slot, NoopTask), false);
@@ -290,7 +292,7 @@ fn shutdown_description_failure_poisons_before_task_cleanup() {
     let (poisoned, cleanup_state) = mpsc::channel();
     pool.inner.runtime.stop_workers();
 
-    let task = probe(state, {
+    let task = probe({
         move || {
             poisoned.send(runtime.is_poisoned()).unwrap();
             panic_any(TaskCleanupFailure);

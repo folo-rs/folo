@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 
-use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvent, TaskEvents, TaskHookConfig};
+use crate::hooks::{
+    LifecycleEvent, PoolHooksConfig, TaskInfo, TaskObserver, TypedTaskObserverFactory,
+};
 use crate::policies::WorkersPerProcessor;
 use crate::worker_policy::{WorkerPolicy, WorkerPolicyBinding};
 use crate::{BuildError, GroupSample, PoolInner, Scheduler, inspect_groups};
@@ -328,10 +330,7 @@ impl PoolBuilder {
         self
     }
 
-    /// Sets a callback to observe per-task lifecycle transitions matching `events`.
-    ///
-    /// Only transitions selected in `events` are emitted. Passing [`TaskEvents::NONE`] disables
-    /// task event callbacks and clears any previously configured task hook.
+    /// Registers a factory that creates an observer for each submitted task.
     ///
     /// A callback panic is an infrastructure failure that poisons the pool. Shutdown detaches
     /// the registration after
@@ -340,20 +339,15 @@ impl PoolBuilder {
     /// delivery are destroyed when that delivery finishes. A panic when releasing captures can
     /// propagate.
     ///
-    /// By default, no task hook is configured. Repeated calls replace the callback and mask.
+    /// By default, no task observer is configured. Repeated calls replace the factory.
     #[must_use]
-    pub fn on_task(
-        mut self,
-        events: TaskEvents,
-        callback: impl Fn(TaskEvent<'_>) + Send + Sync + 'static,
-    ) -> Self {
-        self.hooks.task = if events.is_empty() {
-            // An empty mask clears the registration without creating shared ownership.
-            drop(callback);
-            None
-        } else {
-            TaskHookConfig::new(events, AssertUnwindSafe(Arc::new(callback)))
-        };
+    pub fn on_task<O>(mut self, factory: impl Fn(TaskInfo<'_>) -> O + Send + Sync + 'static) -> Self
+    where
+        O: TaskObserver,
+    {
+        let factory: Arc<dyn crate::hooks::TaskObserverFactory> =
+            Arc::new(TypedTaskObserverFactory::new(factory));
+        self.hooks.task = Some(AssertUnwindSafe(factory));
         self
     }
 
@@ -445,14 +439,6 @@ impl fmt::Debug for PoolBuilder {
             .field("has_policy", &self.policy.is_some())
             .field("has_thread_init", &self.thread_init.is_some())
             .field("has_lifecycle_hook", &self.hooks.lifecycle.is_some())
-            .field(
-                "task_events",
-                &self
-                    .hooks
-                    .task
-                    .as_ref()
-                    .map_or(TaskEvents::NONE, |config| config.events),
-            )
             .field("has_task_hook", &self.hooks.task.is_some())
             .field("eager", &self.eager)
             .finish_non_exhaustive()

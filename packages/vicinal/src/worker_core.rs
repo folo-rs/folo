@@ -5,6 +5,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{self, AtomicBool, Ordering};
 
+use crate::hooks::WorkerEvent;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime, discard_task_after_failure,
 };
@@ -35,17 +36,54 @@ impl<'a> WorkerCore<'a> {
 
     #[cfg(test)]
     pub(crate) fn run_one_iteration(&self) -> IterationResult {
-        self.run_one_iteration_with(None, || true, |_| ((), false))
-            .unwrap_or(IterationResult::Shutdown)
+        let runtime = PoolRuntime::new(
+            0,
+            "test".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let group = groups.add("test");
+        self.run_one_iteration_with_worker(
+            None,
+            WorkerEvent::new("test", group.id()),
+            || true,
+            |_| ((), false),
+        )
+        .unwrap_or(IterationResult::Shutdown)
     }
 
     /// Refreshes worker affinity and checks whether execution can start after dequeueing,
     /// outside the queue lock.
     // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
     #[cfg_attr(test, mutants::skip)]
+    #[cfg(test)]
     pub(crate) fn run_one_iteration_with<P>(
         &self,
         cleanup_runtime: Option<&PoolRuntime>,
+        before_task: impl FnOnce() -> bool,
+        stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
+    ) -> Result<IterationResult, WorkerTaskFailure<P>> {
+        let runtime = PoolRuntime::new(
+            0,
+            "test".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let group = groups.add("test");
+        self.run_one_iteration_with_worker(
+            cleanup_runtime,
+            WorkerEvent::new("test", group.id()),
+            before_task,
+            stop_pool,
+        )
+    }
+
+    pub(crate) fn run_one_iteration_with_worker<P>(
+        &self,
+        cleanup_runtime: Option<&PoolRuntime>,
+        worker: WorkerEvent<'_>,
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
@@ -60,7 +98,7 @@ impl<'a> WorkerCore<'a> {
 
         let task = self.urgent_queue.lock().expect(NEVER_POISONED).pop_front();
         if let Some(task) = task {
-            if !execute_task(task, cleanup_runtime, before_task, stop_pool)? {
+            if !execute_task(task, cleanup_runtime, worker, before_task, stop_pool)? {
                 return Ok(IterationResult::Shutdown);
             }
 
@@ -69,7 +107,7 @@ impl<'a> WorkerCore<'a> {
 
         let task = self.regular_queue.lock().expect(NEVER_POISONED).pop_front();
         if let Some(task) = task {
-            if !execute_task(task, cleanup_runtime, before_task, stop_pool)? {
+            if !execute_task(task, cleanup_runtime, worker, before_task, stop_pool)? {
                 return Ok(IterationResult::Shutdown);
             }
 
@@ -109,6 +147,7 @@ pub(crate) enum WorkerTaskFailure<P> {
 fn execute_task<P>(
     task: ErasedTaskHandle,
     cleanup_runtime: Option<&PoolRuntime>,
+    worker: WorkerEvent<'_>,
     before_task: impl FnOnce() -> bool,
     stop_pool: impl FnOnce(PanicFailures) -> (P, bool),
 ) -> Result<bool, WorkerTaskFailure<P>> {
@@ -118,7 +157,7 @@ fn execute_task<P>(
             let current = task
                 .as_mut()
                 .expect("execution retains the dequeued task until call completes");
-            current.as_pin_mut().call();
+            current.as_pin_mut().call(worker);
             drop(
                 task.take()
                     .expect("successful execution retains the task for the final drop"),
@@ -198,7 +237,7 @@ mod tests {
     }
 
     impl VicinalTask for CountingTask {
-        fn call(self: Pin<&mut Self>) {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
             let this = self.get_mut();
             if !this.called {
                 this.called = true;
@@ -473,12 +512,21 @@ mod tests {
             CLOCK.with_borrow_mut(fast_time::Clock::now),
         );
         let task = alloc_task(&pool, wrapped);
+        let runtime = PoolRuntime::new(
+            0,
+            "test".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_policy::WorkerGroups::new(runtime);
+        let group = groups.add("test");
 
         let failure = CLOCK
             .with_borrow_mut(|_| {
                 execute_task(
                     task,
                     None,
+                    WorkerEvent::new("test", group.id()),
                     || true,
                     |failures| (failures.into_primary(), true),
                 )

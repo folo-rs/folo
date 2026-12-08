@@ -4,8 +4,7 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::mem::replace;
 use std::ops::ControlFlow;
-#[cfg(test)]
-use std::panic::panic_any;
+
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -18,10 +17,7 @@ use std::thread::Result as ThreadResult;
 use events_once::EventLake;
 use tracing::error;
 
-use crate::hooks::{
-    PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskCompletion, TaskExecutionObserver,
-    TaskHookSnapshot,
-};
+use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook, TaskObserverHook};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
 use crate::{
@@ -169,39 +165,16 @@ impl PoolRuntime {
         drop(task_hooks);
     }
 
-    pub(crate) fn has_admitted_task_hook(&self) -> bool {
-        self.hooks
-            .task_event_mask()
-            .contains(crate::hooks::TaskEvents::ADMITTED)
-    }
-
     pub(crate) fn has_lifecycle_hook(&self) -> bool {
         self.hooks.has_lifecycle()
     }
 
-    pub(crate) fn retain_task_hook_snapshot(&self) -> Option<TaskHookSnapshot> {
-        self.hooks.retain_task_hook_snapshot(&self.pool_name)
+    pub(crate) fn retain_task_hook(&self) -> Option<TaskObserverHook> {
+        self.hooks.retain_task_hook()
     }
 
-    /// Returns whether submissions need execution-side task observation wrappers.
-    pub(crate) fn has_worker_task_hook(&self) -> bool {
-        !self
-            .hooks
-            .task_event_mask()
-            .intersection(
-                crate::hooks::TaskEvents::STARTED
-                    | crate::hooks::TaskEvents::COMPLETED
-                    | crate::hooks::TaskEvents::CANCELLED,
-            )
-            .is_empty()
-    }
-
-    /// Runs the consuming terminal callback and identifies its panic as an observer failure.
-    pub(crate) fn run_observation_finished<O: TaskExecutionObserver>(
-        observer: O,
-        outcome: TaskCompletion,
-    ) {
-        observer.finished(outcome);
+    pub(crate) fn has_task_hook(&self) -> bool {
+        self.hooks.has_task_hook()
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
@@ -232,7 +205,7 @@ impl PoolRuntime {
         let task_hook = if self.is_shutdown() {
             None
         } else {
-            self.retain_task_hook_snapshot()
+            self.retain_task_hook()
         };
         group.initialize_task_dispatch(self, task_hook);
         groups.push(RegisteredGroup {
@@ -415,6 +388,7 @@ impl PoolRuntime {
     }
 
     /// Returns whether this thread has a cleanup scope in the TLS-teardown fallback.
+    #[cfg(test)]
     pub(crate) fn failure_cleanup_scope_in_fallback(&self, thread_token: usize) -> bool {
         self.failure_cleanup_scopes
             .lock()
@@ -620,29 +594,16 @@ impl PoolRuntime {
         Some(failures)
     }
 
-    /// Claims the first callback panic for direct propagation, discarding later failures.
-    pub(crate) fn fail_for_direct_callback(
-        &self,
-        payload: Box<dyn Any + Send>,
-    ) -> Option<PanicFailures> {
-        self.fail_for_direct_propagation_inner(payload, true)
-    }
-
     /// Claims a cleanup panic so reentrant submission cannot steal its payload.
     pub(crate) fn fail_for_direct_propagation(
         &self,
         payload: Box<dyn Any + Send>,
     ) -> PanicFailures {
-        self.fail_for_direct_propagation_inner(payload, false)
-            .expect("incidental cleanup panics are propagated even after a pool failure")
+        self.fail_for_direct_propagation_inner(payload)
     }
 
     /// Distinguishes callback failures from incidental cleanup panics at the direct boundary.
-    fn fail_for_direct_propagation_inner(
-        &self,
-        payload: Box<dyn Any + Send>,
-        discard_secondary: bool,
-    ) -> Option<PanicFailures> {
+    fn fail_for_direct_propagation_inner(&self, payload: Box<dyn Any + Send>) -> PanicFailures {
         let (mut failures, message, mut lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
@@ -659,11 +620,7 @@ impl PoolRuntime {
                     *failure = previous;
                     drop(failure);
                     let failures = PanicFailures::new(payload);
-                    if discard_secondary {
-                        self.report_secondary_failure(failures);
-                        return None;
-                    }
-                    return Some(failures);
+                    return failures;
                 }
             }
         };
@@ -681,7 +638,7 @@ impl PoolRuntime {
             failures.append(PanicFailures::new(payload));
         }
 
-        Some(failures)
+        failures
     }
 
     /// Completes reporting without changing ownership of the first failure.
@@ -936,6 +893,7 @@ fn trace_secondary_failure(pool_id: u64, message: &str) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::Any;
+    use std::panic::panic_any;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
@@ -1167,7 +1125,7 @@ mod tests {
         let state = group.state();
         let scoped = Arc::new(AtomicBool::new(false));
         let task = crate::init_task(
-            state.task_pool.lock().unwrap().alloc_uninit_box(),
+            crate::alloc_uninit_task_slot(),
             crate::pool_inner::OnDrop(Some(Box::new({
                 let runtime = Arc::clone(&runtime);
                 let scoped = Arc::clone(&scoped);

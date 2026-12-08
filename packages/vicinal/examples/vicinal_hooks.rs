@@ -1,122 +1,65 @@
-//! Example demonstrating lifecycle hooks, flat task event counters, and stateful per-task
-//! timing observers.
+//! Demonstrates pool lifecycle callbacks and a pool-created task observer.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ohno::AppError;
-use vicinal::hooks::{
-    LifecycleEvent, TaskCompletion, TaskEvent, TaskEvents, TaskObserver, TaskOutcome, WorkerEvent,
-};
-use vicinal::worker_policy::WorkerGroupId;
+use vicinal::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
 use vicinal::{Pool, TaskError};
 
-/// Per-task observer that records caller-construction-to-start wait and execution duration.
 struct TimingObserver {
     created_at: Instant,
-    started: Option<(WorkerGroupId, Duration, Instant)>,
+    started_at: Option<Instant>,
 }
 
 impl TaskObserver for TimingObserver {
     type Guard<'a> = ();
 
     fn started(&mut self, worker: WorkerEvent<'_>) {
-        let now = Instant::now();
-        let wait = now.saturating_duration_since(self.created_at);
-        self.started = Some((worker.group_id(), wait, now));
+        self.started_at = Some(Instant::now());
+        println!("task started in group {}", worker.group_id());
     }
 
-    fn finished(self, outcome: TaskCompletion) {
-        if let Some((group_id, wait, start)) = self.started {
-            let exec = start.elapsed();
-            println!(
-                "  [observer] group {group_id}, wait since observer creation {wait:?}, \
-                 outcome {outcome:?}, approx exec {exec:?}"
-            );
-        } else {
-            println!("  [observer] finished without starting: {outcome:?}");
-        }
+    fn completed(self, completion: TaskCompletion) {
+        let elapsed = self.started_at.map_or_else(
+            || Instant::now().saturating_duration_since(self.created_at),
+            |started| started.elapsed(),
+        );
+        println!("task completed as {completion:?} after {elapsed:?}");
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), AppError> {
-    let completed = Arc::new(AtomicUsize::new(0));
-
     let pool = Pool::builder()
         .name("hooks-demo")
         .on_lifecycle(|event| match event {
-            LifecycleEvent::GroupAdded(group) => {
-                println!(
-                    "[lifecycle] group added: {} (pool {})",
-                    group.group_id(),
-                    group.pool_name()
-                );
-            }
+            LifecycleEvent::GroupAdded(group) => println!("group added: {}", group.group_id()),
             LifecycleEvent::WorkerJoined(worker) => {
-                println!("[lifecycle] worker joined group {}", worker.group_id());
+                println!("worker joined: {}", worker.group_id());
             }
-            LifecycleEvent::WorkerLeft(worker) => {
-                println!("[lifecycle] worker left group {}", worker.group_id());
-            }
-            LifecycleEvent::PoolPoisoned(pool) => {
-                println!("[lifecycle] pool poisoned: {}", pool.pool_name());
-            }
-            LifecycleEvent::PoolStopped(pool) => {
-                println!("[lifecycle] pool stopped: {}", pool.pool_name());
-            }
+            LifecycleEvent::WorkerLeft(worker) => println!("worker left: {}", worker.group_id()),
+            LifecycleEvent::PoolPoisoned(pool) => println!("pool poisoned: {}", pool.pool_name()),
+            LifecycleEvent::PoolStopped(pool) => println!("pool stopped: {}", pool.pool_name()),
             _ => {}
         })
-        .on_task(TaskEvents::COMPLETED, {
-            let completed = Arc::clone(&completed);
-            move |event| {
-                if let TaskEvent::Completed {
-                    outcome: TaskOutcome::Returned,
-                    ..
-                } = event
-                {
-                    // The counter publishes no other data, and each awaited result follows
-                    // its Completed callback, so relaxed atomic increments suffice.
-                    completed.fetch_add(1, Ordering::Relaxed);
-                }
+        .on_task(|info| {
+            println!(
+                "submitting {} bytes from {}:{}",
+                info.body_size(),
+                info.caller_location().file(),
+                info.caller_location().line()
+            );
+            TimingObserver {
+                created_at: Instant::now(),
+                started_at: None,
             }
         })
         .build()?;
 
-    let scheduler = pool.scheduler();
-
-    let h1 = scheduler
-        .task()
-        .observe(TimingObserver {
-            created_at: Instant::now(),
-            started: None,
-        })
-        .spawn(|| 21 * 2);
-    let h2 = scheduler
-        .task()
-        .observe(TimingObserver {
-            created_at: Instant::now(),
-            started: None,
-        })
-        .spawn_urgent(|| 100 + 23);
-
+    let result = pool.scheduler().spawn(|| 21 * 2);
     println!(
-        "task 1 result: {}",
-        h1.await.map_err(TaskError::into_diagnostic)?
-    );
-    println!(
-        "task 2 result: {}",
-        h2.await.map_err(TaskError::into_diagnostic)?
-    );
-
-    drop(pool);
-
-    println!(
-        "total returned tasks counted by on_task: {}",
-        // Both results were awaited, so their Completed callbacks have already incremented
-        // the counter. The load does not synchronize any other data.
-        completed.load(Ordering::Relaxed)
+        "task result: {}",
+        result.await.map_err(TaskError::into_diagnostic)?
     );
     Ok(())
 }

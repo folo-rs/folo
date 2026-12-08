@@ -1,39 +1,28 @@
 # Task storage
 
-Each worker group owns a heterogeneous object pool that routes task layouts to reusable
-slots. Allocation is serialized because the pool facade is not shareable between threads.
-The resulting owning handles can be queued, executed and released on worker threads
-without holding or revisiting the allocation lock.
+Each submitting thread owns a heterogeneous object pool through thread-local storage. This supports
+the [balanced-workload tenet](../design.md#target-workload): threads on each submitting processor
+allocate from their own uncontended local pool. Single-producer fan-out intentionally concentrates
+allocations on one thread rather than adding synchronization for a non-target workload. The pool
+routes task layouts to reusable slots. An owning handle can be queued, executed, and released on
+another thread without accessing that thread-local pool object.
 
-Task slot reservation happens while the allocation lock is held. Initialization and type
-erasure happen after the lock is released so moving or dropping caller-owned task state
-cannot poison shared allocator state. Workers obtain pinned access through the owning
-handle, execute the task and then release the individual slot for reuse.
+Unhooked tasks reserve and initialize one task box. Hooked tasks reserve two uninitialized boxes
+from the submitting thread's pool in one thread-local lookup: an `ObserverSlot<O>` and an
+`ObservedTask<B>`. The submitting thread leaves the lookup before invoking the observer factory or
+writing either value. The observer box is then coerced to `dyn ErasedTaskObserver`, and the task box
+is coerced to `dyn VicinalTask`.
 
-Task wrappers own execution and result delivery. Shared panic-disposal helpers isolate
-user payload destruction from both task handling and pool cleanup.
+This ordering lets factories submit additional work on the same thread without recursive
+thread-local access. Pool slots remain reusable and release lock-free from their owning handles
+after execution or cancellation. A handle retains its pool chunks through atomic reference counting
+if its submitting thread exits first.
 
-Result channels use a separate typed pool because their layout and lifecycle do not
-require heterogeneous task storage. Joined wrappers retain the original body and sender
-together until execution consumes them. Dropping an unexecuted wrapper sends cancellation
-with the original body, completing pending handles even while schedulers retain the registry.
-After clean shutdown, joined submissions deliver the same cancellation directly without
-preparing a task for timing or execution.
-Only cancellation boxes the body; normal execution uses the existing pooled task slot.
-The recovery API hides that storage behind an opaque callable type so storage choices remain
-internal to the implementation.
-Recovering the owning heterogeneous slot would require moving ownership out of the queue's
-handle rather than cancellation from the stored wrapper's destructor.
+Joined wrappers retain the original body and result sender until execution consumes them. Dropping
+an unexecuted wrapper sends cancellation with that original body. Observer completion runs before
+cancellation becomes visible and a cancellation guard preserves the body if observer completion
+panics.
 
-The public error owns its recovery state separately from its shared diagnostic source:
-task captures and panic payloads need only be `Send`, not `Sync`. Error inspection exposes
-no user state; extraction consumes the error. Task panic payloads retain their owning wrapper
-with protected disposal, so dropping either channel endpoint or an unobserved panic error
-cannot turn its payload destructor into an infrastructure failure. Extracting a panic transfers
-disposal responsibility to the caller. Cancelled captures live in the result until recovery
-or disposal, rather than being destroyed by queue draining while a handle remains alive.
-
-Diagnostic conversion drops the recovery state and moves the existing `OhnoCore` into a private
-payload-free error. This preserves diagnostic ownership without formatting it into a new message
-or making recovery payloads `Sync`. The public conversion exposes only standard error bounds;
-the executable examples enable application-error support through development dependencies.
+Result channels use a separate typed pool. Normal execution, panic results, and cancellation all
+retain the original channel behavior while observed tasks add the observer box and pending terminal
+handoff.

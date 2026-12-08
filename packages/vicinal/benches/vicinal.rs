@@ -1,9 +1,9 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread::{self, Builder};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use all_the_time::Session as TimeSession;
@@ -18,12 +18,9 @@ use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 use testing::DefaultAllocator;
 use threadpool::ThreadPool;
-use vicinal::Pool;
-use vicinal::hooks::TaskEvents;
+use vicinal::hooks::{TaskCompletion, TaskObserver, WorkerEvent};
 use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
-use vicinal::worker_policy::{
-    BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
-};
+use vicinal::{Pool, Scheduler};
 
 #[global_allocator]
 static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator);
@@ -40,8 +37,12 @@ const THREADPOOL_PIN_TASK_COUNT: usize = 30;
 /// Provides enough arithmetic to keep the task body observable without masking dispatch costs.
 const WORK_STEP_COUNT: usize = 32;
 
-/// Gives every worker enough short tasks for dispatch cost to dominate setup and timing noise.
-const HOOK_TASKS_PER_WORKER: usize = 1000;
+/// Gives each processor enough short tasks for dispatch cost to dominate setup and timing noise
+/// while exercising the balanced workload in `docs/design.md`.
+const BALANCED_TASKS_PER_PROCESSOR: usize = 1_000;
+
+/// Signals producer threads to leave their synchronization loop during team destruction.
+const SHUTDOWN_SENTINEL: u64 = u64::MAX;
 
 /// A deterministic input prevents the optimizer from replacing the task body with a constant.
 const WORK_SEED: u32 = 42;
@@ -50,108 +51,126 @@ const WORK_SEED: u32 = 42;
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
 
-/// Selects the worker topology used by the task-hook scaling scenarios.
-#[derive(Clone, Copy, Debug)]
-enum HookWorkerScale {
-    One,
-    EveryProcessor,
+/// Coordinates one producer's current batch with the tasks that complete it.
+struct ProducerLatch {
+    /// Tasks remaining in the producer's current batch; zero signals batch completion.
+    remaining: AtomicUsize,
+    /// Producer thread to unpark when the final task of its batch executes.
+    producer: Thread,
 }
 
-/// Creates one pinned worker group per selected processor during pool construction.
-///
-/// Workers remain policy-owned so the benchmark can choose deterministic processor
-/// membership without relying on affinity expansion from submission threads.
-#[derive(Debug)]
-struct HookScalingPolicy {
-    scale: HookWorkerScale,
-    /// Identifies the processor occupied by the benchmark's submitting thread.
-    producer: ProcessorSet,
+/// Keeps pinned producers alive across measurements of balanced dispatch throughput.
+struct ProducerTeam {
+    start: Arc<Barrier>,
+    finish: Arc<Barrier>,
+    iterations: Arc<AtomicU64>,
+    handles: Vec<JoinHandle<()>>,
 }
 
-impl WorkerPolicy for HookScalingPolicy {
-    fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-        let available = context.hardware().processors();
-        let producer_processor_id = self
-            .producer
-            .iter()
-            .next()
-            .expect("the producer processor set contains one processor")
-            .id();
-        let (workers, first_processor_index) = match self.scale {
-            // Keep the single worker off the actual producer selection when the
-            // hardware provides another processor. A one-processor host must share it.
-            HookWorkerScale::One => (
-                1,
-                available
-                    .iter()
-                    .position(|processor| processor.id() != producer_processor_id)
-                    .unwrap_or(0),
-            ),
-            HookWorkerScale::EveryProcessor => (available.len(), 0),
-        };
-        let mut groups = Vec::with_capacity(workers);
+impl ProducerTeam {
+    /// Creates one producer on each selected processor and waits for every producer to warm up.
+    fn new(scheduler: Scheduler, selected_processors: &ProcessorSet) -> Self {
+        let participants = selected_processors
+            .len()
+            .checked_add(1)
+            .expect("the controller and producers fit in a barrier");
+        let ready = Arc::new(Barrier::new(participants));
+        let start = Arc::new(Barrier::new(participants));
+        let finish = Arc::new(Barrier::new(participants));
+        let iterations = Arc::new(AtomicU64::new(0));
 
-        for (index, processor) in available
-            .iter()
-            .skip(first_processor_index)
-            .take(workers)
-            .enumerate()
-        {
-            let group = context
-                .groups()
-                .add(format!("processor-{}", processor.id()));
-            let affinity = available
-                .to_builder()
-                .filter(|candidate| candidate.id() == processor.id())
-                .take_all()
-                .expect("the selected processor belongs to the available processor set");
-            let worker = group
-                .add_worker()
-                .on_update(move || affinity.pin_current_thread_to());
+        let handles = selected_processors
+            .spawn_threads({
+                let ready = Arc::clone(&ready);
+                let start = Arc::clone(&start);
+                let finish = Arc::clone(&finish);
+                let iterations = Arc::clone(&iterations);
+                move |_| {
+                    let latch = Arc::new(ProducerLatch {
+                        remaining: AtomicUsize::new(0),
+                        producer: thread::current(),
+                    });
 
-            Builder::new()
-                .name(format!("{}-hook-scaling-{index}", context.pool_name()))
-                .spawn(move || worker.run())
-                .map_err(BindError::new)?;
-            groups.push(group.id());
+                    submit_batch(&scheduler, &latch, BALANCED_TASKS_PER_PROCESSOR);
+                    ready.wait();
+
+                    loop {
+                        start.wait();
+                        // Acquire observes the controller's iteration count or shutdown command.
+                        let iterations = iterations.load(Ordering::Acquire);
+                        if iterations == SHUTDOWN_SENTINEL {
+                            break;
+                        }
+
+                        for _ in 0..iterations {
+                            submit_batch(&scheduler, &latch, BALANCED_TASKS_PER_PROCESSOR);
+                        }
+                        finish.wait();
+                    }
+                }
+            })
+            .into_vec();
+
+        ready.wait();
+
+        Self {
+            start,
+            finish,
+            iterations,
+            handles,
         }
+    }
 
-        Ok(BoundHookScalingPolicy {
-            groups,
-            next: AtomicUsize::new(0),
-        })
+    /// Runs one Criterion sample batch and returns its producer-to-completion duration.
+    fn run_iterations(&self, iterations: u64) -> Duration {
+        self.iterations.store(
+            iterations,
+            // Release publishes the iteration count before producers leave the start barrier.
+            Ordering::Release,
+        );
+        let started = Instant::now();
+        self.start.wait();
+        self.finish.wait();
+        started.elapsed()
     }
 }
 
-/// Routes consecutive submissions across policy-created groups in stable round-robin order.
-///
-/// With one worker per group and each measured round containing the same number of tasks
-/// per group, every intended processor receives its own bounded batch.
-#[derive(Debug)]
-struct BoundHookScalingPolicy {
-    groups: Vec<WorkerGroupId>,
-    // Relaxed access is sufficient because the counter only distributes admissions; no
-    // other state becomes visible through it.
-    next: AtomicUsize,
+impl Drop for ProducerTeam {
+    fn drop(&mut self) {
+        self.iterations.store(
+            SHUTDOWN_SENTINEL,
+            // Release publishes shutdown before producers leave the start barrier.
+            Ordering::Release,
+        );
+        self.start.wait();
+
+        for handle in self.handles.drain(..) {
+            handle.join().unwrap();
+        }
+    }
 }
 
-impl BoundPolicy for BoundHookScalingPolicy {
-    fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
-        let last = self.groups.len().saturating_sub(1);
-        let index = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(if current == last {
-                    0
-                } else {
-                    current.wrapping_add(1)
-                })
-            })
-            .expect("round-robin update always supplies its next value");
-        *self
-            .groups
-            .get(index)
-            .expect("round-robin counter stays within the nonempty group list")
+/// Submits one local batch and waits without creating a second producer thread.
+fn submit_batch(scheduler: &Scheduler, latch: &Arc<ProducerLatch>, task_count: usize) {
+    latch.remaining.store(task_count, Ordering::Relaxed);
+
+    for _ in 0..task_count {
+        let latch = Arc::clone(latch);
+        scheduler.spawn_and_forget(move || {
+            black_box(WORK_SEED);
+            // AcqRel orders the final task's completion with the producer's completion check.
+            if latch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                latch.producer.unpark();
+            }
+        });
+    }
+
+    while latch.remaining.load(
+        // Acquire observes the final task's decrement before the producer returns.
+        Ordering::Acquire,
+    ) != 0
+    {
+        thread::park();
     }
 }
 
@@ -189,7 +208,22 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
-    task_hook_scaling(criterion, hardware, &one_processor);
+    balanced_scaling(
+        criterion,
+        hardware,
+        &one_processor,
+        "vicinal/spawn/balanced",
+        "one_processor",
+        false,
+    );
+    balanced_scaling(
+        criterion,
+        hardware,
+        &one_processor,
+        "vicinal/spawn/task_hooks",
+        "one_worker",
+        true,
+    );
 
     // The sessions emit their summaries and JSON after every group has completed.
 }
@@ -231,7 +265,9 @@ fn initialization(criterion: &mut Criterion, one_processor: &ProcessorSet) {
                 || {
                     let pool = builder().build().unwrap();
                     let scheduler = pool.scheduler();
-                    // Do not submit warmup work: task slots and result channels must be cold.
+                    // Result channels, and lazy worker startup, must be cold. Thread-local
+                    // task slots are reused across fresh pools on this submitting thread; see
+                    // docs/implementation/task-storage.md.
                     (pool, scheduler)
                 },
                 |(_, scheduler)| {
@@ -257,6 +293,9 @@ fn joined_dispatch(
 ) {
     let mut group = criterion.benchmark_group("vicinal/spawn");
 
+    // The batch cases are single-caller baselines pinned by entrypoint to one processor for
+    // direct comparison with thread::spawn and ThreadPool. Balanced multi-processor scaling is
+    // measured separately according to docs/design.md.
     spawn_regular(&mut group, allocs, times);
     spawn_urgent(&mut group, allocs, times);
     spawn_threads(&mut group, allocs, times);
@@ -542,6 +581,8 @@ fn pinned_threadpool(one_processor: &ProcessorSet) -> ThreadPool {
 fn fire_and_forget_dispatch(criterion: &mut Criterion, allocs: &AllocSession, times: &TimeSession) {
     let mut group = criterion.benchmark_group("vicinal/fire_and_forget");
 
+    // The batch cases are single-caller baselines pinned by entrypoint to one processor.
+    // Balanced multi-processor scaling is measured separately according to docs/design.md.
     spawn_with_event(&mut group, allocs, times);
     spawn_and_forget(&mut group, allocs, times);
 
@@ -812,134 +853,63 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
     group.finish();
 }
 
-/// Compares hooked task execution with one worker and with every available processor.
+/// Observes task lifecycle events without changing the balanced dispatch workload.
+struct BenchTaskObserver;
+
+impl TaskObserver for BenchTaskObserver {
+    type Guard<'a> = ();
+
+    fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+        black_box(worker);
+    }
+
+    fn completed(self, completion: TaskCompletion) {
+        black_box(completion);
+    }
+}
+
+/// Measures balanced multi-processor dispatch with and without task observers.
 ///
-/// Pool construction, worker startup, affinity setup and shutdown remain outside the
-/// measurement. Criterion throughput deliberately uses one worker's task count in both
-/// cases, reporting the elapsed-time equivalent of average work per worker: equal values
-/// therefore indicate ideal scaling rather than allowing aggregate throughput to conceal
-/// a per-worker slowdown.
-fn task_hook_scaling(
+/// Pool construction, worker startup, producer startup, affinity setup, warmup, and shutdown
+/// remain outside measurement. Criterion throughput deliberately uses one processor's task count
+/// in both cases, reporting per-processor dispatch rate. Equal rates therefore indicate ideal
+/// linear scaling across processors.
+fn balanced_scaling(
     criterion: &mut Criterion,
     hardware: &SystemHardware,
-    producer: &ProcessorSet,
+    one_processor: &ProcessorSet,
+    group_name: &str,
+    low_name: &str,
+    with_hooks: bool,
 ) {
-    let available_processors = hardware.processors().len();
-    let mut group = criterion.benchmark_group("vicinal/spawn/task_hooks");
+    let every_processor = hardware.processors();
+    let mut group = criterion.benchmark_group(group_name);
+    group.throughput(Throughput::Elements(BALANCED_TASKS_PER_PROCESSOR as u64));
 
-    for (name, scale, worker_count) in [
-        ("one_worker", HookWorkerScale::One, 1),
-        (
-            "every_processor",
-            HookWorkerScale::EveryProcessor,
-            available_processors,
-        ),
+    for (name, selected_processors) in [
+        (low_name, one_processor.clone()),
+        ("every_processor", every_processor),
     ] {
-        let task_count = HOOK_TASKS_PER_WORKER
-            .checked_mul(worker_count)
-            .expect("bounded benchmark workloads fit in usize");
-        let finished = Arc::new(Barrier::new(
-            worker_count
-                .checked_add(1)
-                .expect("the controller participates in hook completion"),
-        ));
-        group.throughput(Throughput::Elements(HOOK_TASKS_PER_WORKER as u64));
         group.bench_function(name, |b| {
-            let pool = Pool::builder()
+            let builder = Pool::builder()
                 .hardware(hardware.clone())
-                .worker_policy(HookScalingPolicy {
-                    scale,
-                    producer: producer.clone(),
-                })
-                .on_task(TaskEvents::STARTED | TaskEvents::COMPLETED, |event| {
-                    black_box(event);
-                })
-                .build()
-                .unwrap();
-            let mut groups = pool.inspect_groups();
-            assert_eq!(groups.len(), worker_count);
-            assert!(
-                groups.all(|sample| sample.worker_count() == 1),
-                "the scaling policy starts exactly one worker in every selected group"
-            );
+                .worker_policy(WorkersPerProcessor::new(nz!(1_u32)))
+                .eager(selected_processors.clone());
+            let pool = if with_hooks {
+                builder
+                    .on_task(|info| {
+                        black_box(info);
+                        BenchTaskObserver
+                    })
+                    .build()
+                    .unwrap()
+            } else {
+                builder.build().unwrap()
+            };
             let scheduler = pool.scheduler();
-            let mut handles = Vec::with_capacity(task_count);
-            let mut gate_handles = Vec::with_capacity(worker_count);
-            let mut sentinel_handles = Vec::with_capacity(worker_count);
+            let team = ProducerTeam::new(scheduler, &selected_processors);
 
-            b.iter_custom(|iterations| {
-                let mut elapsed = Duration::ZERO;
-
-                for _ in 0..iterations {
-                    let ready = Arc::new(Barrier::new(worker_count.checked_add(1).unwrap()));
-                    let release = Arc::new(Barrier::new(worker_count.checked_add(1).unwrap()));
-
-                    // One gate per round-robin destination proves that every worker owns and
-                    // executes its gate before the measured tasks are submitted. The blocked
-                    // workers prevent execution from racing ahead of prequeueing.
-                    for _ in 0..worker_count {
-                        gate_handles.push(scheduler.spawn({
-                            let ready = Arc::clone(&ready);
-                            let release = Arc::clone(&release);
-                            move || {
-                                ready.wait();
-                                release.wait();
-                            }
-                        }));
-                    }
-                    ready.wait();
-
-                    // The counter has completed one full cycle after the gates, so this divisible
-                    // batch routes exactly the same number of short hooked tasks to every group.
-                    for _ in 0..task_count {
-                        handles.push(scheduler.spawn(|| black_box(WORK_SEED)));
-                    }
-                    for _ in 0..worker_count {
-                        sentinel_handles.push(scheduler.spawn({
-                            let finished = Arc::clone(&finished);
-                            move || finished.wait()
-                        }));
-                    }
-
-                    let start = Instant::now();
-                    // The barrier releases all gates as one cohort. All producer-side submission
-                    // overhead stays unmeasured.
-                    release.wait();
-
-                    // One sentinel per worker closes measurement after all preceding tasks.
-                    finished.wait();
-                    elapsed = elapsed
-                        .checked_add(start.elapsed())
-                        .expect("benchmark elapsed time fits in Duration");
-
-                    // Payload result delivery completes before the rendezvous. Consuming payload
-                    // handles and awaiting gate and sentinel handles remain outside timing.
-                    #[expect(
-                        clippy::iter_with_drain,
-                        reason = "the benchmark reuses one handle allocation across batches"
-                    )]
-                    for handle in handles.drain(..) {
-                        black_box(block_on(handle).unwrap());
-                    }
-
-                    #[expect(
-                        clippy::iter_with_drain,
-                        reason = "the benchmark reuses one handle allocation across rounds"
-                    )]
-                    for handle in gate_handles.drain(..) {
-                        block_on(handle).unwrap();
-                    }
-                    #[expect(
-                        clippy::iter_with_drain,
-                        reason = "the benchmark reuses one handle allocation across rounds"
-                    )]
-                    for handle in sentinel_handles.drain(..) {
-                        block_on(handle).unwrap();
-                    }
-                }
-
-                elapsed
-            });
+            b.iter_custom(|iterations| team.run_iterations(iterations));
         });
     }
 

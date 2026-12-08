@@ -1,6 +1,5 @@
 //! Submission ownership, policy selection and queue admission.
 
-use std::any::Any;
 #[cfg(test)]
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -39,13 +38,6 @@ pub(crate) struct SubmissionFailure {
 }
 
 impl SubmissionFailure {
-    pub(crate) fn from_failures(failures: Option<PanicFailures>) -> Self {
-        Self {
-            failures,
-            admitted: false,
-        }
-    }
-
     fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
         let failure = Self {
             failures,
@@ -62,20 +54,12 @@ impl SubmissionFailure {
     }
 
     /// Returns whether the task was inserted into the worker queue before this failure occurred.
-    pub(crate) fn was_admitted(&self) -> bool {
-        self.admitted
-    }
-
     /// Discards cleanup failures without changing the already-selected pool cause.
     pub(crate) fn discard_cleanup(cleanup: Option<PanicFailures>) {
         drop(cleanup);
     }
 
     /// Discards a later callback failure without changing the submission's claim.
-    pub(crate) fn discard_panic(payload: Box<dyn Any + Send>) {
-        Self::discard_cleanup(Some(PanicFailures::new(payload)));
-    }
-
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
     pub(crate) fn resume(self) -> ! {
         if let Some(failures) = self.failures {
@@ -86,6 +70,14 @@ impl SubmissionFailure {
 }
 
 impl PoolInner {
+    /// Rejects ownership captured by a submission when selection exposes a new poison.
+    pub(crate) fn reject_after_selection<T>(&self, task: &mut Option<T>) -> SubmissionFailure {
+        let task = task
+            .take()
+            .expect("post-selection rejection consumes submission state once");
+        self.reject_poisoned(task)
+    }
+
     /// Holds caller-owned state outside fallible preparation and poisoned rejection.
     #[cfg(test)]
     #[cfg_attr(test, mutants::skip)]

@@ -133,9 +133,7 @@
 //!
 //! - [`PoolBuilder::on_lifecycle`] observes worker-group registration, worker readiness and exit,
 //!   pool poisoning, and pool stop.
-//! - [`PoolBuilder::on_task`] observes pool-wide task events filtered by [`hooks::TaskEvents`].
-//! - [`Scheduler::task`] and [`TaskBuilder::observe`] attach a caller-provided
-//!   [`hooks::TaskObserver`] to one task so its metadata can be shared directly with the body.
+//! - [`PoolBuilder::on_task`] creates a [`hooks::TaskObserver`] for every submission.
 //!
 //! Hook and observer failures are infrastructure failures and poison the pool. Ordinary
 //! submissions without execution-side task hooks or per-task observers incur no extra per-task

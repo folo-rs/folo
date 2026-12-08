@@ -15,8 +15,8 @@ use new_zealand::nz;
 use testing::{assert_panics, with_watchdog};
 
 use super::helpers::{
-    OnDrop, PanickingPayload, TestPolicy, assert_retained_scheduler, hardware, pin, probe,
-    regional_hardware,
+    NoopTask, OnDrop, PanickingPayload, TestPolicy, assert_retained_scheduler, hardware, pin,
+    probe, regional_hardware,
 };
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -137,7 +137,8 @@ fn completion_waker_can_drop_handles_and_submit() {
             drop(pool);
         } else {
             let mut task = state.regular_queue.lock().unwrap().pop_front().unwrap();
-            task.as_pin_mut().call();
+            task.as_pin_mut()
+                .call(crate::hooks::WorkerEvent::new("test", group.id()));
             drop(task);
             drop(pool);
         }
@@ -181,14 +182,14 @@ fn shutdown_racing_enqueue_drops_outside_locks() {
     let group = policy.group();
     let state = group.state();
     let dropped = Arc::new(AtomicUsize::new(0));
-    let task = probe(state, {
+    let task = probe({
         let inner = Arc::clone(&inner);
         let dropped = Arc::clone(&dropped);
         let group = group.clone();
         move || {
             let state = group.state();
             drop(state.regular_queue.try_lock().unwrap());
-            drop(state.task_pool.try_lock().unwrap());
+            drop(crate::alloc_uninit_task_slot::<NoopTask>());
             drop(inner.worker_handles.try_lock().unwrap());
             dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -216,9 +217,9 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
         .urgent_queue
         .lock()
         .unwrap()
-        .push_back(probe(state, || panic!()));
+        .push_back(probe(|| panic!()));
     let dropped = Arc::new(AtomicUsize::new(0));
-    state.regular_queue.lock().unwrap().push_back(probe(state, {
+    state.regular_queue.lock().unwrap().push_back(probe({
         let dropped = Arc::clone(&dropped);
         move || {
             dropped.fetch_add(1, Ordering::Relaxed);
@@ -248,13 +249,14 @@ fn shutdown_retains_the_first_cleanup_failure() {
     let state = group.state();
     let inner = Arc::clone(&pool.inner);
     let scheduler = pool.scheduler();
+    let before = crate::current_thread_task_pool_len();
     state.urgent_queue.lock().unwrap().extend([
-        probe(state, || panic::panic_any(FirstFailure)),
-        probe(state, || panic::panic_any(PanickingPayload)),
+        probe(|| panic::panic_any(FirstFailure)),
+        probe(|| panic::panic_any(PanickingPayload)),
     ]);
 
     let dropped = Arc::new(AtomicUsize::new(0));
-    state.regular_queue.lock().unwrap().push_back(probe(state, {
+    state.regular_queue.lock().unwrap().push_back(probe({
         let dropped = Arc::clone(&dropped);
         move || {
             dropped.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +269,7 @@ fn shutdown_retains_the_first_cleanup_failure() {
     assert!(payload.is::<FirstFailure>());
     _ = panic::catch_unwind(AssertUnwindSafe(|| drop(payload)));
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    assert!(state.task_pool.lock().unwrap().is_empty());
+    assert_eq!(crate::current_thread_task_pool_len(), before);
     assert!(inner.runtime.is_poisoned());
 }
 

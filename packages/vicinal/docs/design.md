@@ -8,6 +8,16 @@ Callers choose whether locality means the same logical processor, the same memor
 or a shared set of processors across the system. Processor affinity is
 the set of processors on which a worker is permitted to run.
 
+## Target workload
+
+`vicinal` optimizes for **balanced multi-processor workloads**, where callers on many
+processors concurrently submit tasks matching their local worker groups (processor or memory
+region).
+
+**Single-producer fan-out** (one submitting thread generating work for workers across many
+processors) is supported, for example through custom policies or system-wide groups, but is
+**not an optimization target**. `vicinal` does not make design or performance tradeoffs for it.
+
 ## Chapters
 
 * [Worker policies](design/worker-policies.md) — `WorkerPolicy`, `WorkerGroups`, worker state
@@ -17,5 +27,5 @@ the set of processors on which a worker is permitted to run.
 * [Scheduling and lifecycle](design/scheduling-and-lifecycle.md) — task scheduling, priorities,
   result recovery, shutdown, and infrastructure failures.
 * [Pool inspection](design/inspection.md) — observational pool and group inspection APIs.
-* [Lifecycle hooks](design/hooks.md) — pool/worker lifecycle events (`on_lifecycle`), flat
-  per-task events (`on_task`), and caller-provided per-task observers.
+* [Lifecycle hooks](design/hooks.md) — pool/worker lifecycle events (`on_lifecycle`) and
+  pool-created per-task observers (`on_task`).

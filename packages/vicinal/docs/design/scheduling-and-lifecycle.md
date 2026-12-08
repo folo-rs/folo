@@ -63,10 +63,9 @@ pool panic with a generic message. This applies across scheduler clones, task pr
 fire-and-forget calls. A worker panic after a submission returns cannot retroactively fail the
 call. Later failures during cleanup, callbacks or tracing do not replace the first cause.
 
-Dropping an observed task builder invokes its observer. If that callback causes the first pool
-failure outside an existing unwind, the drop propagates its panic. During an existing unwind,
-the pool retains the first failure without deliberately starting another unwind. A callback
-failure after poisoning is dropped.
+An observer factory runs only after routing succeeds. If it creates an observer, terminal
+callbacks and observer cleanup follow the submission, worker, or shutdown boundary that owns the
+task. A routing panic occurs before observer creation and cannot produce an observer notification.
 
 Dropping `Pool` still stops work and waits for participating workers to leave, but it does not
 take or rethrow an already-recorded cause. A `PoolStopped` callback panic during that drop poisons

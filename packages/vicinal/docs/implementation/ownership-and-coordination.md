@@ -77,8 +77,9 @@ needs the text, outside pool locks. Group lookup and the first infrastructure-fa
 not invoke the formatter: one uses the group's identity, and the other must work even when policy
 code fails.
 
-Each group owns its queues, wake and shutdown signals, task storage, result channels and
-participation state. Workers consume only their group's queues.
+Each group owns its queues, wake and shutdown signals, result channels and participation state.
+Task storage belongs to the submitting thread and crosses to workers through pooled handles. Workers
+consume only their group's queues.
 Processor groups use direct indexed lookup. Regional groups use compact slots for the
 populated regions, with binary search over sorted IDs; storage does not scale with the
 highest region ID. Regions without eligible processors have no slot. System pools have a

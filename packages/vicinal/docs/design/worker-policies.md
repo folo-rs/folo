@@ -128,9 +128,10 @@ Task code must preserve worker affinity. Dynamic topology and restriction refres
 supported. Platforms without processor-pinning support retain functional worker-pool
 behavior, with a single fallback memory region but no physical locality guarantee.
 
-Single-task latency on an otherwise idle pool remains the primary optimization target.
-Hot-loop work stays local to the worker and worker group: it must not touch mutable
-pool-wide state. Mutable group-wide state is reserved for coordination that workers
+Single-task latency on an otherwise idle pool remains an optimization target alongside the
+balanced multi-processor concurrent workload described in [the target workload](../design.md#target-workload).
+Hot-loop work stays local to the submitting thread, worker, and worker group without touching
+mutable pool-wide state. Mutable group-wide state is reserved for coordination that workers
 inherently share, primarily access to the group's work queues, and is otherwise minimized.
-Pool-wide shared state is reserved for cold paths such as poisoning the pool; accessing it
-in the worker task-execution hot loop indicates a design flaw.
+Pool-wide shared state is reserved for cold paths such as poisoning the pool; accessing it in the
+worker task-execution hot loop indicates a design flaw.

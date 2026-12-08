@@ -22,6 +22,7 @@ thread_local! {
     static FAILURE_CLEANUP_THREAD_TOKEN: u8 = const { 0 };
 }
 
+#[cfg(test)]
 pub(crate) fn cleaning_task_after_failure(runtime: &PoolRuntime) -> bool {
     let thread_token = failure_cleanup_thread_token();
     let thread_local = CLEANING_TASK_AFTER_FAILURE.try_with(|state| {

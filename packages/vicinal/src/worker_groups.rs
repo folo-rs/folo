@@ -591,7 +591,10 @@ mod tests {
 
     use super::*;
     use crate::build_error::BuildPanicked;
-    use crate::hooks::{LifecycleEvent, PoolHooksConfig, TaskEvents, TaskHookConfig};
+    use crate::hooks::{
+        LifecycleEvent, PoolHooksConfig, TaskCompletion, TaskObserver, TypedTaskObserverFactory,
+        WorkerEvent,
+    };
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
     use crate::{PanicFailures, Pool, Scheduler};
 
@@ -614,12 +617,12 @@ mod tests {
                 "late-registration".to_owned(),
                 None,
                 PoolHooksConfig {
-                    task: TaskHookConfig::new(
-                        TaskEvents::COMPLETED,
-                        AssertUnwindSafe(Arc::new(move |_| {
+                    task: Some(AssertUnwindSafe(Arc::new(TypedTaskObserverFactory::new(
+                        move |_: crate::hooks::TaskInfo<'_>| {
                             _ = &capture;
-                        })),
-                    ),
+                            LateObserver
+                        },
+                    )))),
                     ..PoolHooksConfig::default()
                 },
             );
@@ -650,6 +653,16 @@ mod tests {
             assert!(registration.join().unwrap().is_err());
             assert_eq!(drops.load(Ordering::Acquire), 1);
         });
+    }
+
+    #[cfg(test)]
+    struct LateObserver;
+
+    #[cfg(test)]
+    impl TaskObserver for LateObserver {
+        type Guard<'a> = ();
+        fn started(&mut self, _: WorkerEvent<'_>) {}
+        fn completed(self, _: TaskCompletion) {}
     }
 
     assert_impl_all!(WorkerGroups: Clone, Send, Sync, UnwindSafe, RefUnwindSafe);

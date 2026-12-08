@@ -205,6 +205,16 @@ application-level error reporting without turning the task error into a string.
 
 Dropping a handle does not cancel the task.
 
+## Task observation
+
+`PoolBuilder::on_task` creates a `TaskObserver` for each submitted task. The factory receives
+the pool name, selected group, priority, caller location, and submitted closure size. The
+observer's worker-local guard surrounds task execution; its consuming `completed` method runs
+exactly once for execution, cancellation, or rejection. Observer failures poison the pool.
+
+After `PoolStopped`, retained schedulers cancel tasks without invoking the detached factory.
+Concurrent submissions already in flight may retain and finish their observer state.
+
 ## Shutdown
 
 Dropping the pool cancels queued tasks and waits for every participating worker to leave

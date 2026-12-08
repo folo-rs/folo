@@ -1,195 +1,175 @@
-//! Per-task stateful observer trait and execution bridges.
+//! Pool-created task observers and their type-erased storage bridge.
 
-use crate::hooks::{TaskOutcome, WorkerEvent};
+use std::pin::Pin;
+use std::sync::Arc;
 
-/// Per-task observer supplied by the submitting caller and moved to the executing worker.
+use pin_project::pin_project;
+use plurality::{Box as PoolBox, MultiPool, coerce};
+
+use crate::hooks::{TaskInfo, WorkerEvent};
+
+/// Observes one task through execution or cancellation.
 ///
-/// Create the observer for one task and pass it to
-/// [`Scheduler::task`](crate::Scheduler::task) with
-/// [`TaskBuilder::observe`](crate::TaskBuilder::observe). This lets the caller construct the
-/// observer with the same correlation state as the task body without pool-wide registry lookups
-/// or ambient context.
+/// A pool invokes [`started`](Self::started) on the executing worker and holds
+/// the returned guard across the task body. It invokes [`completed`](Self::completed)
+/// exactly once with the task's terminal disposition.
 ///
-/// [`started`](Self::started) returns a worker-local [`Guard`](Self::Guard) that stays alive on
-/// the worker stack while the task closure executes and drops on that same thread before
-/// [`finished`](Self::finished) runs. Because [`Guard`](Self::Guard) is not required to be
-/// [`Send`], observers can return thread-affine guards such as `tracing::span::Entered<'_>`
-/// (borrowing from `&self`) or `tracing::span::EnteredSpan`.
-///
-/// Every observer passed to the task builder receives [`finished`](Self::finished) exactly once,
-/// whether the task runs, is cancelled, or is rejected before admission. Panics from called
-/// observer methods and from destruction of observer or guard state follow the pool's
-/// infrastructure-failure boundary at the invoking task operation. A second incidental panic
-/// during unwinding uses Rust's normal double-panic behavior and can terminate the process.
-/// Dropping the observed task builder without spawning also reports
-/// [`TaskCompletion::NotAdmitted`]. If that callback causes the first pool failure outside an
-/// existing unwind, the drop propagates its panic. During an existing unwind, the pool records
-/// the first failure instead. Later callback failures do not replace the first failure.
+/// Called observer methods and destruction of observer or guard state use the
+/// pool's infrastructure-failure boundary. Their panics can poison the pool.
 pub trait TaskObserver: Send + 'static {
-    /// Worker-local guard held on the worker thread while the task closure executes.
-    ///
-    /// Does not require [`Send`], enabling thread-affine guards such as
-    /// `tracing::span::Entered<'_>` or `tracing::span::EnteredSpan`. Use `type Guard<'a> = ();`
-    /// when no worker-local guard is needed.
+    /// Worker-local guard held while the task closure executes.
     type Guard<'a>
     where
         Self: 'a;
 
-    /// Invoked on the worker thread immediately before the task closure executes.
-    ///
-    /// The returned guard stays alive on the worker thread across the task closure and drops
-    /// before [`finished`](Self::finished) runs.
+    /// Invoked on the worker immediately before the task body executes.
     fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_>;
 
-    /// Invoked once when the task reaches its terminal disposition.
-    ///
-    /// Runs on the worker thread for [`TaskCompletion::Returned`] and
-    /// [`TaskCompletion::Panicked`], or on whichever thread drains or rejects the task for
-    /// [`TaskCompletion::Cancelled`] and [`TaskCompletion::NotAdmitted`].
-    fn finished(self, outcome: TaskCompletion);
+    /// Invoked once when the task reaches a terminal disposition.
+    fn completed(self, completion: TaskCompletion);
 }
 
-/// Terminal disposition reported to [`TaskObserver::finished`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum TaskCompletion {
-    /// The task was never admitted into a queue (for example, due to shutdown or poisoning).
-    NotAdmitted,
+/// Implements task observation conditionally.
+///
+/// `None` still selects the pool's hooked submission path and completes without
+/// invoking an observer method.
+impl<O: TaskObserver> TaskObserver for Option<O> {
+    type Guard<'a> = Option<O::Guard<'a>>;
 
-    /// The task was admitted into a queue and cancelled before a worker started executing it.
-    Cancelled,
+    fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+        self.as_mut().map(|observer| observer.started(worker))
+    }
 
-    /// A worker executed the task closure and it returned normally.
-    Returned,
-
-    /// A worker executed the task closure and it panicked.
-    Panicked,
-}
-
-impl From<TaskOutcome> for TaskCompletion {
-    #[inline]
-    fn from(outcome: TaskOutcome) -> Self {
-        match outcome {
-            TaskOutcome::Returned => Self::Returned,
-            TaskOutcome::Panicked => Self::Panicked,
+    fn completed(self, completion: TaskCompletion) {
+        if let Some(observer) = self {
+            observer.completed(completion);
         }
     }
 }
 
-/// Internal concrete bridge for observed and pool-task-hook-only task wrappers.
-pub(crate) trait TaskExecutionObserver: Send + 'static {
-    /// Compile-time flag so tasks without observers emit no observer branches or calls.
-    const HAS_OBSERVER: bool;
+/// Terminal disposition reported to [`TaskObserver::completed`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum TaskCompletion {
+    /// The task was never admitted into a queue.
+    NotAdmitted,
 
-    /// Brackets `body` with any worker-local observer guard.
-    fn run_started<R>(&mut self, worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R;
+    /// The task was admitted but cancelled before execution.
+    Cancelled,
 
-    /// Reports a terminal outcome once.
-    fn finished(self, outcome: TaskCompletion);
+    /// The task body returned normally.
+    Returned,
+
+    /// The task body panicked.
+    Panicked,
 }
 
-/// Stores a caller-provided observer inline in a task's pooled storage.
-pub(crate) struct InlineTaskObserver<O> {
-    // Caller metadata remains concrete while the task occupies pooled storage.
-    observer: O,
+/// Object-safe bridge around the generic observer value.
+pub(crate) trait ErasedTaskObserver: Send {
+    /// Brackets task-body execution with the observer's worker-local guard.
+    fn run_started(self: Pin<&mut Self>, worker: WorkerEvent<'_>, body: &mut dyn FnMut());
+
+    /// Consumes and reports the observer's terminal disposition once.
+    fn completed(self: Pin<&mut Self>, completion: TaskCompletion);
 }
 
-impl<O> InlineTaskObserver<O> {
+/// Holds a concrete observer inside a pooled pinned allocation.
+#[pin_project]
+pub(crate) struct ObserverSlot<O: TaskObserver> {
+    observer: Option<O>,
+}
+
+impl<O: TaskObserver> ObserverSlot<O> {
     pub(crate) fn new(observer: O) -> Self {
-        Self { observer }
+        Self {
+            observer: Some(observer),
+        }
     }
 }
 
-impl<O: TaskObserver> TaskExecutionObserver for InlineTaskObserver<O> {
-    const HAS_OBSERVER: bool = true;
-
-    fn run_started<R>(&mut self, worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R {
-        // Keep `guard` on the worker stack across `body()` so `!Send` and borrowing guards
-        // (`O::Guard<'_>`) require no extra heap allocation and always drop on the worker thread.
-        let _guard = TaskObserver::started(&mut self.observer, worker);
-        body()
+impl<O: TaskObserver> ErasedTaskObserver for ObserverSlot<O> {
+    fn run_started(self: Pin<&mut Self>, worker: WorkerEvent<'_>, body: &mut dyn FnMut()) {
+        let this = self.project();
+        let observer = this
+            .observer
+            .as_mut()
+            .expect("started runs before the observer is completed");
+        let _guard = observer.started(worker);
+        body();
     }
 
-    fn finished(self, outcome: TaskCompletion) {
-        TaskObserver::finished(self.observer, outcome);
+    fn completed(self: Pin<&mut Self>, completion: TaskCompletion) {
+        let this = self.project();
+        if let Some(observer) = this.observer.take() {
+            observer.completed(completion);
+        }
     }
 }
 
-/// Supplies the no-observer branch for tasks wrapped only by pool task hooks.
-pub(crate) struct NoTaskObserver;
+pub(crate) type ErasedTaskObserverHandle = PoolBox<dyn ErasedTaskObserver>;
 
-impl TaskExecutionObserver for NoTaskObserver {
-    const HAS_OBSERVER: bool = false;
-
-    fn run_started<R>(&mut self, _worker: WorkerEvent<'_>, body: impl FnOnce() -> R) -> R {
-        body()
-    }
-
-    fn finished(self, _outcome: TaskCompletion) {}
+/// Factory and per-task allocation bridge stored once in pool hooks.
+pub(crate) trait TaskObserverFactory: Send + Sync {
+    fn create_and_allocate(&self, info: TaskInfo<'_>, reservation: &mut dyn TaskAllocation);
 }
+
+/// Reserves and initializes a concrete task around an erased observer.
+pub(crate) trait TaskAllocation {
+    fn reserve(&mut self, pool: &MultiPool);
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle);
+}
+
+/// Concrete type-erased observer factory.
+pub(crate) struct TypedTaskObserverFactory<F, O> {
+    factory: F,
+    _observer: std::marker::PhantomData<fn() -> O>,
+}
+
+impl<F, O> TypedTaskObserverFactory<F, O> {
+    pub(crate) fn new(factory: F) -> Self {
+        Self {
+            factory,
+            _observer: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<F, O> TaskObserverFactory for TypedTaskObserverFactory<F, O>
+where
+    F: Fn(TaskInfo<'_>) -> O + Send + Sync + 'static,
+    O: TaskObserver,
+{
+    fn create_and_allocate(&self, info: TaskInfo<'_>, reservation: &mut dyn TaskAllocation) {
+        let mut observer_slot = crate::with_task_pool(|pool| {
+            let observer_slot = pool.alloc_uninit_box::<ObserverSlot<O>>();
+            reservation.reserve(pool);
+            observer_slot
+        });
+
+        let observer = (self.factory)(info);
+        {
+            let slot = observer_slot.as_pin_mut();
+            // SAFETY: The uniquely owned slot was freshly reserved and has never been
+            // initialized. Writing before any pinning use establishes the ObserverSlot value.
+            let slot = unsafe { Pin::get_unchecked_mut(slot) };
+            slot.write(ObserverSlot::new(observer));
+        }
+        // SAFETY: The immediately preceding write initializes this exact slot.
+        let observer = unsafe { observer_slot.assume_init() };
+        reservation.initialize(PoolBox::unsize(observer, coerce!(dyn ErasedTaskObserver)));
+    }
+}
+
+pub(crate) type TaskObserverHook = std::panic::AssertUnwindSafe<Arc<dyn TaskObserverFactory>>;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::panic::{RefUnwindSafe, UnwindSafe};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use static_assertions::assert_impl_all;
-    use testing::assert_panics_with;
 
     use super::*;
-    use crate::PoolRuntime;
-    use crate::hooks::PoolHooksConfig;
-    use crate::worker_policy::WorkerGroups;
 
     assert_impl_all!(TaskCompletion: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
-
-    #[test]
-    fn guard_double_panic_keeps_natural_behavior() {
-        struct PanickingGuard;
-
-        impl Drop for PanickingGuard {
-            fn drop(&mut self) {
-                panic!("guard cleanup panic");
-            }
-        }
-
-        struct GuardObserver {
-            started: AtomicBool,
-        }
-
-        impl TaskObserver for GuardObserver {
-            type Guard<'a> = PanickingGuard;
-
-            fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {
-                self.started.store(true, Ordering::Relaxed);
-                PanickingGuard
-            }
-
-            fn finished(self, _outcome: TaskCompletion) {}
-        }
-
-        let mut observer = InlineTaskObserver::new(GuardObserver {
-            started: AtomicBool::new(false),
-        });
-        let worker = WorkerEvent::new(
-            "test",
-            WorkerGroups::new(PoolRuntime::new(
-                0,
-                "test".to_owned(),
-                None,
-                PoolHooksConfig::default(),
-            ))
-            .add("test")
-            .id(),
-        );
-
-        // This direct assertion cannot observe an aborting double panic in the test process.
-        // The single guard-destructor panic remains the directly testable precedence behavior.
-        assert_panics_with(
-            || observer.run_started(worker, || {}),
-            |message| assert!(message.contains("guard cleanup panic")),
-        );
-        assert!(observer.observer.started.load(Ordering::Relaxed));
-    }
 }

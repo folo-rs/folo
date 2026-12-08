@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use event_listener::{Listener, listener};
 use tracing::trace;
 
+use crate::hooks::WorkerEvent;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
@@ -29,6 +30,7 @@ enum ExecutionPublication<'a> {
 pub(crate) fn worker_loop_with(
     runtime: &PoolRuntime,
     state: &WorkerGroupState,
+    group_id: crate::worker_policy::WorkerGroupId,
     worker_index: u32,
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
@@ -44,8 +46,9 @@ pub(crate) fn worker_loop_with(
             break;
         }
 
-        let outcome = core.run_one_iteration_with(
+        let outcome = core.run_one_iteration_with_worker(
             Some(runtime),
+            WorkerEvent::new(runtime.pool_name(), group_id),
             || refresh_update(state, &mut revision, update).is_continue(),
             |failures| match runtime.reserve_callback_failure(failures) {
                 Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
@@ -159,7 +162,7 @@ mod tests {
     }
 
     impl VicinalTask for ObserveUpdate {
-        fn call(self: Pin<&mut Self>) {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>) {
             self.observed
                 .store(self.applied.load(Ordering::Acquire), Ordering::Release);
         }
@@ -170,7 +173,7 @@ mod tests {
         let state = Arc::new(WorkerGroupState::new("updates", false));
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
-        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        let slot = crate::alloc_uninit_task_slot();
         let task: ErasedTaskHandle = init_task(
             slot,
             ObserveUpdate {
@@ -236,7 +239,7 @@ mod tests {
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
-        let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+        let slot = crate::alloc_uninit_task_slot();
         state.regular_queue.lock().unwrap().push_back(init_task(
             slot,
             ObserveUpdate {
