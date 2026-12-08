@@ -1,7 +1,7 @@
 //! Pool-wide terminal state shared by every policy-created worker group.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::replace;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -21,7 +21,7 @@ use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
-    extract_panic_message, with_task_failure_cleanup,
+    extract_panic_message,
 };
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
@@ -61,9 +61,6 @@ pub(crate) struct PoolRuntime {
     pub(crate) before_failure_publication_finish:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     failure: Mutex<FailureState>,
-    // Cleanup scopes use per-runtime thread membership when their thread-local key is being
-    // destroyed. This map never calls user code while locked, so destructor reentry remains safe.
-    failure_cleanup_scopes: Mutex<HashMap<usize, usize>>,
     // Only construction waits for a publisher; reentrant submissions must never wait on it.
     failure_published: Condvar,
     pub(crate) result_channel_pool: EventLake,
@@ -99,7 +96,6 @@ impl PoolRuntime {
             #[cfg(test)]
             before_failure_publication_finish: OnceLock::new(),
             failure: Mutex::new(FailureState::Vacant),
-            failure_cleanup_scopes: Mutex::new(HashMap::new()),
             failure_published: Condvar::new(),
             result_channel_pool: EventLake::new(),
         })
@@ -363,38 +359,6 @@ impl PoolRuntime {
         )
     }
 
-    /// Records one cleanup scope for this thread in the TLS-teardown fallback.
-    pub(crate) fn enter_failure_cleanup_scope(&self, thread_token: usize) {
-        let mut scopes = self.failure_cleanup_scopes.lock().expect(NEVER_POISONED);
-        let depth = scopes.entry(thread_token).or_default();
-        *depth = depth
-            .checked_add(1)
-            .expect("nested cleanup depth cannot exceed the process address space");
-    }
-
-    /// Removes one cleanup scope after its user callback has finished.
-    pub(crate) fn leave_failure_cleanup_scope(&self, thread_token: usize) {
-        let mut scopes = self.failure_cleanup_scopes.lock().expect(NEVER_POISONED);
-        let depth = scopes
-            .get_mut(&thread_token)
-            .expect("a fallback cleanup guard owns one runtime scope");
-        *depth = depth
-            .checked_sub(1)
-            .expect("a fallback cleanup scope cannot be removed twice");
-        if *depth == 0 {
-            scopes.remove(&thread_token);
-        }
-    }
-
-    /// Returns whether this thread has a cleanup scope in the TLS-teardown fallback.
-    #[cfg(test)]
-    pub(crate) fn failure_cleanup_scope_in_fallback(&self, thread_token: usize) -> bool {
-        self.failure_cleanup_scopes
-            .lock()
-            .expect(NEVER_POISONED)
-            .contains_key(&thread_token)
-    }
-
     fn signal_stop(&self, reason: StopReason) {
         // Publish the stop reason before waking any worker. Registration uses this same lock,
         // so every group either receives this signal or observes the stop during registration.
@@ -516,11 +480,7 @@ impl PoolRuntime {
     }
 
     /// Reports task cleanup failures without replacing an earlier failure.
-    pub(crate) fn fail_task_cleanup(
-        &self,
-        failures: PanicFailures,
-        _handling_failure: bool,
-    ) -> bool {
+    pub(crate) fn fail_task_cleanup(&self, failures: PanicFailures) -> bool {
         self.fail(failures)
     }
 
@@ -682,23 +642,21 @@ impl PoolRuntime {
         }))
         .err()
         .map(PanicFailures::new);
-        with_task_failure_cleanup(self, || {
-            self.drain_groups(|result| {
-                if let Err(payload) = result {
-                    let message = extract_panic_message(&payload);
-                    let mut cleanup = PanicFailures::new(payload);
-                    cleanup.record_diagnostic(|| {
-                        error!(message, "failure during worker pool cleanup");
-                    });
-                    failures = Some(match failures.take() {
-                        Some(mut earlier) => {
-                            earlier.append(cleanup);
-                            earlier
-                        }
-                        None => cleanup,
-                    });
-                }
-            });
+        self.drain_groups(|result| {
+            if let Err(payload) = result {
+                let message = extract_panic_message(&payload);
+                let mut cleanup = PanicFailures::new(payload);
+                cleanup.record_diagnostic(|| {
+                    error!(message, "failure during worker pool cleanup");
+                });
+                failures = Some(match failures.take() {
+                    Some(mut earlier) => {
+                        earlier.append(cleanup);
+                        earlier
+                    }
+                    None => cleanup,
+                });
+            }
         });
         // Emit `PoolPoisoned` after terminal state is published and queues are drained,
         // outside all locks.
@@ -722,7 +680,7 @@ impl PoolRuntime {
     /// Drains every registered queue outside the registry lock after terminal publication.
     pub(crate) fn drain_groups(&self, mut record_failure: impl FnMut(ThreadResult<()>)) {
         let groups = self.collect_groups_for_drain();
-        drain_registered_groups(self, groups, &mut record_failure);
+        drain_registered_groups(groups, &mut record_failure);
     }
 
     fn collect_groups_for_drain(&self) -> Vec<Arc<WorkerGroupState>> {
@@ -844,7 +802,6 @@ struct WorkerLifecycle {
 }
 
 fn drain_queue(
-    runtime: &PoolRuntime,
     queue: &Mutex<VecDeque<ErasedTaskHandle>>,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
@@ -856,23 +813,18 @@ fn drain_queue(
 
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
         // invoked while another destructor is unwinding.
-        let result = if runtime.has_retained_selected_failure() {
-            with_task_failure_cleanup(runtime, || catch_unwind(AssertUnwindSafe(|| drop(task))))
-        } else {
-            catch_unwind(AssertUnwindSafe(|| drop(task)))
-        };
+        let result = catch_unwind(AssertUnwindSafe(|| drop(task)));
         record_failure(result);
     }
 }
 
 fn drain_registered_groups(
-    runtime: &PoolRuntime,
     groups: Vec<Arc<WorkerGroupState>>,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
     for group in groups {
-        drain_queue(runtime, &group.urgent_queue, record_failure);
-        drain_queue(runtime, &group.regular_queue, record_failure);
+        drain_queue(&group.urgent_queue, record_failure);
+        drain_queue(&group.regular_queue, record_failure);
     }
 }
 
@@ -1109,38 +1061,5 @@ mod tests {
 
         let worker = runtime.take_failure().unwrap();
         assert!(worker.primary().is::<WorkerFailure>());
-    }
-
-    #[test]
-    fn later_failure_drain_retains_cleanup_scope() {
-        let runtime = PoolRuntime::new(
-            0,
-            "later-drain".to_owned(),
-            None,
-            PoolHooksConfig::default(),
-        );
-        let groups = crate::worker_policy::WorkerGroups::new(Arc::clone(&runtime));
-        let group = groups.add("later-drain");
-        let state = group.state();
-        let scoped = Arc::new(AtomicBool::new(false));
-        let task = crate::init_task(
-            crate::alloc_uninit_task_slot(),
-            crate::pool_inner::OnDrop(Some(Box::new({
-                let runtime = Arc::clone(&runtime);
-                let scoped = Arc::clone(&scoped);
-                move || {
-                    scoped.store(
-                        crate::cleaning_task_after_failure(&runtime),
-                        Ordering::Release,
-                    );
-                }
-            }))),
-        );
-        assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
-        state.regular_queue.lock().unwrap().push_back(task);
-
-        runtime.drain_groups(|result| result.unwrap());
-
-        assert!(scoped.load(Ordering::Acquire));
     }
 }

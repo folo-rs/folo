@@ -64,7 +64,7 @@ pub(crate) fn worker_loop_with(
                 }
                 ExecutionPublication::Secondary(failures) => {
                     if let Some(cleanup) = cleanup {
-                        runtime.fail_task_cleanup(cleanup, false);
+                        runtime.fail_task_cleanup(cleanup);
                     }
                     runtime.fail(failures);
                     return false;
@@ -74,8 +74,7 @@ pub(crate) fn worker_loop_with(
                 cleanup,
                 handling_selected_failure,
             }) => {
-                return runtime.fail_task_cleanup(cleanup, handling_selected_failure)
-                    || handling_selected_failure;
+                return runtime.fail_task_cleanup(cleanup) || handling_selected_failure;
             }
         };
 

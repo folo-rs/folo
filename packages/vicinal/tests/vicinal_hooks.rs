@@ -18,6 +18,8 @@ use vicinal::worker_policy::{
 };
 use vicinal::{Pool, Scheduler};
 
+testing::init_tracing!();
+
 struct RecordingObserver {
     completions: Arc<Mutex<Vec<TaskCompletion>>>,
     trace: Arc<Mutex<Vec<&'static str>>>,
@@ -100,44 +102,46 @@ fn pool_observer_brackets_success_and_panic() {
 
 #[test]
 fn task_info_reports_caller_and_body_size() {
-    struct Capture;
-    impl TaskObserver for Capture {
-        type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-        fn completed(self, _: TaskCompletion) {}
-    }
+    with_watchdog(|| {
+        struct Capture;
+        impl TaskObserver for Capture {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, _: TaskCompletion) {}
+        }
 
-    let captured = Arc::new(Mutex::new(None));
-    let pool = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1)))
-        .on_task({
-            let captured = Arc::clone(&captured);
-            move |info| {
-                *captured.lock().unwrap() = Some((info.caller_location(), info.body_size()));
-                Capture
-            }
-        })
-        .build()
-        .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1)))
+            .on_task({
+                let captured = Arc::clone(&captured);
+                move |info| {
+                    *captured.lock().unwrap() = Some((info.caller_location(), info.body_size()));
+                    Capture
+                }
+            })
+            .build()
+            .unwrap();
 
-    let direct_location = Location::caller();
-    let direct = pool.scheduler().spawn(|| 41);
-    assert_eq!(block_on(direct).unwrap(), 41);
-    let (location, body_size) = captured.lock().unwrap().unwrap();
-    assert_eq!(location.file(), direct_location.file());
-    assert_eq!(
-        location.line(),
-        direct_location.line().checked_add(1).unwrap()
-    );
-    assert_eq!(body_size, 0);
+        let direct_location = Location::caller();
+        let direct = pool.scheduler().spawn(|| 41);
+        assert_eq!(block_on(direct).unwrap(), 41);
+        let (location, body_size) = captured.lock().unwrap().unwrap();
+        assert_eq!(location.file(), direct_location.file());
+        assert_eq!(
+            location.line(),
+            direct_location.line().checked_add(1).unwrap()
+        );
+        assert_eq!(body_size, 0);
 
-    let (handle, expected) = submit(&pool, 42);
-    assert_eq!(block_on(handle).unwrap(), 42);
-    let (location, body_size) = captured.lock().unwrap().unwrap();
-    assert_eq!(location.file(), expected.file());
-    assert_eq!(location.line(), expected.line());
-    assert_eq!(body_size, size_of::<u64>());
-    drop(pool);
+        let (handle, expected) = submit(&pool, 42);
+        assert_eq!(block_on(handle).unwrap(), 42);
+        let (location, body_size) = captured.lock().unwrap().unwrap();
+        assert_eq!(location.file(), expected.file());
+        assert_eq!(location.line(), expected.line());
+        assert_eq!(body_size, size_of::<u64>());
+        drop(pool);
+    });
 }
 
 #[track_caller]
@@ -148,27 +152,29 @@ fn submit(pool: &Pool, value: u64) -> (vicinal::JoinHandle<u64>, &'static Locati
 
 #[test]
 fn factory_runs_on_submitter_and_option_none_stays_hooked() {
-    struct Noop;
-    impl TaskObserver for Noop {
-        type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-        fn completed(self, _: TaskCompletion) {}
-    }
+    with_watchdog(|| {
+        struct Noop;
+        impl TaskObserver for Noop {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, _: TaskCompletion) {}
+        }
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let pool = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1)))
-        .on_task({
-            let calls = Arc::clone(&calls);
-            move |_| -> Option<Noop> {
-                calls.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        })
-        .build()
-        .unwrap();
-    block_on(pool.scheduler().spawn(|| 1)).unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1)))
+            .on_task({
+                let calls = Arc::clone(&calls);
+                move |_| -> Option<Noop> {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            })
+            .build()
+            .unwrap();
+        block_on(pool.scheduler().spawn(|| 1)).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    });
 }
 
 #[test]
@@ -287,72 +293,177 @@ fn observer_factory_can_reentrantly_submit_on_same_thread() {
 
 #[test]
 fn guard_drop_panic_delivers_terminal_observation_and_result() {
-    struct PanickingGuard;
-    impl Drop for PanickingGuard {
-        fn drop(&mut self) {
-            panic!("guard drop panic");
+    with_watchdog(|| {
+        struct PanickingGuard;
+        impl Drop for PanickingGuard {
+            fn drop(&mut self) {
+                panic!("guard drop panic");
+            }
         }
-    }
-    struct Observer(Arc<AtomicBool>);
-    impl TaskObserver for Observer {
-        type Guard<'a> = PanickingGuard;
-        fn started(&mut self, _: WorkerEvent<'_>) -> Self::Guard<'_> {
-            PanickingGuard
+        struct Observer(Arc<AtomicBool>);
+        impl TaskObserver for Observer {
+            type Guard<'a> = PanickingGuard;
+            fn started(&mut self, _: WorkerEvent<'_>) -> Self::Guard<'_> {
+                PanickingGuard
+            }
+            fn completed(self, _: TaskCompletion) {
+                self.0.store(true, Ordering::Release);
+            }
         }
-        fn completed(self, _: TaskCompletion) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
 
-    let completed = Arc::new(AtomicBool::new(false));
-    let pool = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1)))
-        .on_task({
-            let completed = Arc::clone(&completed);
-            move |_| Observer(Arc::clone(&completed))
-        })
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    assert_eq!(block_on(scheduler.spawn(|| 9)).unwrap(), 9);
-    drop(pool);
-    assert!(completed.load(Ordering::Acquire));
-    assert_panics_with(
-        || scheduler.spawn(|| ()),
-        |message| {
-            assert!(message.contains("guard drop panic"));
-        },
-    );
+        let completed = Arc::new(AtomicBool::new(false));
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1)))
+            .on_task({
+                let completed = Arc::clone(&completed);
+                move |_| Observer(Arc::clone(&completed))
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        assert_eq!(block_on(scheduler.spawn(|| 9)).unwrap(), 9);
+        drop(pool);
+        assert!(completed.load(Ordering::Acquire));
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| {
+                assert!(message.contains("guard drop panic"));
+            },
+        );
+    });
 }
 
 #[test]
 fn post_stop_submission_detaches_observer_and_preserves_cancelled_body() {
-    struct Observer;
+    with_watchdog(|| {
+        struct Observer;
+        impl TaskObserver for Observer {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {
+                panic!("stopped submission must not start");
+            }
+            fn completed(self, _: TaskCompletion) {
+                panic!("detached observer factory must not run");
+            }
+        }
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1)))
+            .on_task({
+                let factory_calls = Arc::clone(&factory_calls);
+                move |_| {
+                    factory_calls.fetch_add(1, Ordering::Relaxed);
+                    Observer
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        drop(pool);
+        let body = Arc::new(AtomicBool::new(false));
+        let handle = scheduler.spawn({
+            let body = Arc::clone(&body);
+            move || {
+                body.store(true, Ordering::Release);
+            }
+        });
+        let body_recovered = block_on(handle)
+            .unwrap_err()
+            .into_body()
+            .expect("clean shutdown preserves the original body");
+        assert!(!body.load(Ordering::Acquire));
+        assert_eq!(factory_calls.load(Ordering::Relaxed), 0);
+        body_recovered();
+        assert!(body.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn submission_racing_shutdown_completes_not_admitted_observer() {
+    with_watchdog(|| {
+        run_not_admitted_shutdown_race(false);
+    });
+}
+
+#[test]
+fn panicking_not_admitted_observer_preserves_cancel_and_poisons_pool() {
+    with_watchdog(|| {
+        run_not_admitted_shutdown_race(true);
+    });
+}
+
+fn run_not_admitted_shutdown_race(panic_on_completion: bool) {
+    struct Observer {
+        started: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+        panic_on_completion: bool,
+    }
+
     impl TaskObserver for Observer {
         type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
+
+        fn started(&mut self, _: WorkerEvent<'_>) -> Self::Guard<'_> {
+            self.started.fetch_add(1, Ordering::Release);
+        }
+
         fn completed(self, completion: TaskCompletion) {
             assert_eq!(completion, TaskCompletion::NotAdmitted);
-            panic!("completed panic");
+            self.completed.fetch_add(1, Ordering::Release);
+            assert!(!self.panic_on_completion, "not-admitted observer panic");
         }
     }
 
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let body_ran = Arc::new(AtomicBool::new(false));
+    let (factory_entered_tx, factory_entered_rx) = mpsc::channel();
+    let (release_factory_tx, release_factory_rx) = mpsc::channel();
+    let release_factory_rx = Mutex::new(release_factory_rx);
     let pool = Pool::builder()
         .worker_policy(WorkersPerSystem::new(nz!(1)))
-        .on_task(|_| Observer)
+        .on_task({
+            let started = Arc::clone(&started);
+            let completed = Arc::clone(&completed);
+            move |_| {
+                factory_entered_tx.send(()).unwrap();
+                release_factory_rx.lock().unwrap().recv().unwrap();
+                Observer {
+                    started: Arc::clone(&started),
+                    completed: Arc::clone(&completed),
+                    panic_on_completion,
+                }
+            }
+        })
         .build()
         .unwrap();
     let scheduler = pool.scheduler();
-    drop(pool);
-    let body = Arc::new(AtomicBool::new(false));
-    let handle = scheduler.spawn({
-        let body = Arc::clone(&body);
-        move || {
-            body.store(true, Ordering::Release);
-        }
+    let submitter = std::thread::spawn({
+        let scheduler = scheduler.clone();
+        let body_ran = Arc::clone(&body_ran);
+        move || scheduler.spawn(move || body_ran.store(true, Ordering::Release))
     });
-    assert!(block_on(handle).unwrap_err().is_cancel());
-    assert!(!body.load(Ordering::Acquire));
+
+    factory_entered_rx.recv().unwrap();
+    let stopper = std::thread::spawn(move || drop(pool));
+    stopper.join().unwrap();
+    release_factory_tx.send(()).unwrap();
+    let handle = submitter.join().unwrap();
+
+    let error = block_on(handle).unwrap_err();
+    assert!(error.is_cancel());
+    assert_eq!(started.load(Ordering::Acquire), 0);
+    assert_eq!(completed.load(Ordering::Acquire), 1);
+    assert!(!body_ran.load(Ordering::Acquire));
+
+    if panic_on_completion {
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| assert!(message.contains("not-admitted observer panic")),
+        );
+    } else {
+        assert!(block_on(scheduler.spawn(|| ())).unwrap_err().is_cancel());
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -424,86 +535,92 @@ fn lifecycle_ordering_survives_pool_task_observer_redesign() {
 
 #[test]
 fn lifecycle_callback_released_after_stop_with_live_scheduler() {
-    struct Capture(Arc<AtomicBool>);
-    impl Drop for Capture {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+    with_watchdog(|| {
+        struct Capture(Arc<AtomicBool>);
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
         }
-    }
 
-    let released = Arc::new(AtomicBool::new(false));
-    let capture = Capture(Arc::clone(&released));
-    let pool = Pool::builder()
-        .on_lifecycle(move |_| {
-            _ = &capture;
-        })
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    drop(pool);
-    assert!(released.load(Ordering::Acquire));
-    assert!(block_on(scheduler.spawn(|| ())).is_err());
+        let released = Arc::new(AtomicBool::new(false));
+        let capture = Capture(Arc::clone(&released));
+        let pool = Pool::builder()
+            .on_lifecycle(move |_| {
+                _ = &capture;
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        drop(pool);
+        assert!(released.load(Ordering::Acquire));
+        assert!(block_on(scheduler.spawn(|| ())).is_err());
+    });
 }
 
 #[test]
 fn lifecycle_poison_precedes_shutdown_after_thread_init_panic() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let result = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-        .eager(SystemHardware::current().processors())
-        .thread_init(|| panic!("thread init panic"))
-        .on_lifecycle({
-            let events = Arc::clone(&events);
-            move |event| record_lifecycle(&events, event)
-        })
-        .build();
-    _ = result.unwrap_err();
+    with_watchdog(|| {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let result = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .eager(SystemHardware::current().processors())
+            .thread_init(|| panic!("thread init panic"))
+            .on_lifecycle({
+                let events = Arc::clone(&events);
+                move |event| record_lifecycle(&events, event)
+            })
+            .build();
+        _ = result.unwrap_err();
 
-    let events = events.lock().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, RecordedLifecycle::PoolPoisoned))
-            .count(),
-        1
-    );
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        RecordedLifecycle::WorkerJoined(_)
-            | RecordedLifecycle::WorkerLeft(_)
-            | RecordedLifecycle::PoolStopped
-    )));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, RecordedLifecycle::PoolPoisoned))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            RecordedLifecycle::WorkerJoined(_)
+                | RecordedLifecycle::WorkerLeft(_)
+                | RecordedLifecycle::PoolStopped
+        )));
+    });
 }
 
 #[test]
 fn pool_stopped_panic_remains_claimable_after_hook_release() {
-    struct Capture(Arc<AtomicBool>);
-    impl Drop for Capture {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    let released = Arc::new(AtomicBool::new(false));
-    let capture = Capture(Arc::clone(&released));
-    let pool = Pool::builder()
-        .worker_policy(NoWorkerPolicy)
-        .on_lifecycle(move |event| {
-            _ = &capture;
-            if matches!(event, LifecycleEvent::PoolStopped(_)) {
-                panic!("pool stopped panic");
+    with_watchdog(|| {
+        struct Capture(Arc<AtomicBool>);
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
             }
-        })
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    drop(pool);
+        }
 
-    assert!(released.load(Ordering::Acquire));
-    assert_panics_with(
-        || scheduler.spawn(|| ()),
-        |message| assert!(message.contains("pool stopped panic")),
-    );
+        let released = Arc::new(AtomicBool::new(false));
+        let capture = Capture(Arc::clone(&released));
+        let pool = Pool::builder()
+            .worker_policy(NoWorkerPolicy)
+            .on_lifecycle(move |event| {
+                _ = &capture;
+                if matches!(event, LifecycleEvent::PoolStopped(_)) {
+                    panic!("pool stopped panic");
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        drop(pool);
+
+        assert!(released.load(Ordering::Acquire));
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| assert!(message.contains("pool stopped panic")),
+        );
+    });
 }
 
 #[derive(Debug)]
@@ -531,20 +648,22 @@ impl BoundPolicy for FixedRoute {
 
 #[test]
 fn group_identity_remains_stable_and_distinct() {
-    let ids = Arc::new(Mutex::new(Vec::new()));
-    let _pool = Pool::builder()
-        .worker_policy(TwoGroupPolicy {
-            ids: Arc::clone(&ids),
-        })
-        .build()
-        .unwrap();
-    let ids = ids.lock().unwrap();
-    let [first, second] = ids.as_slice() else {
-        panic!("the policy creates both groups");
-    };
-    assert_ne!(first.to_string(), "");
-    assert_eq!(first.to_string(), first.to_string());
-    assert_ne!(first, second);
+    with_watchdog(|| {
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let _pool = Pool::builder()
+            .worker_policy(TwoGroupPolicy {
+                ids: Arc::clone(&ids),
+            })
+            .build()
+            .unwrap();
+        let ids = ids.lock().unwrap();
+        let [first, second] = ids.as_slice() else {
+            panic!("the policy creates both groups");
+        };
+        assert_ne!(first.to_string(), "");
+        assert_eq!(first.to_string(), first.to_string());
+        assert_ne!(first, second);
+    });
 }
 
 #[derive(Debug)]
@@ -558,179 +677,189 @@ impl WorkerPolicy for NoWorkerPolicy {
 
 #[test]
 fn cancelled_observer_failure_is_published_before_joined_waker() {
-    struct Waker {
-        scheduler: Scheduler,
-        observed: Arc<Mutex<Option<&'static str>>>,
-    }
-
-    impl std::task::Wake for Waker {
-        fn wake(self: Arc<Self>) {
-            let payload = catch_unwind(AssertUnwindSafe(|| self.scheduler.spawn_and_forget(|| ())))
-                .unwrap_err();
-            *self.observed.lock().unwrap() = payload.downcast_ref::<&str>().copied();
+    with_watchdog(|| {
+        struct Waker {
+            scheduler: Scheduler,
+            observed: Arc<Mutex<Option<&'static str>>>,
         }
-    }
 
-    struct Observer;
-    impl TaskObserver for Observer {
-        type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-        fn completed(self, completion: TaskCompletion) {
-            assert_eq!(completion, TaskCompletion::Cancelled);
-            panic!("cancelled observer panic");
+        impl std::task::Wake for Waker {
+            fn wake(self: Arc<Self>) {
+                let payload =
+                    catch_unwind(AssertUnwindSafe(|| self.scheduler.spawn_and_forget(|| ())))
+                        .unwrap_err();
+                *self.observed.lock().unwrap() = payload.downcast_ref::<&str>().copied();
+            }
         }
-    }
 
-    let observed = Arc::new(Mutex::new(None));
-    let pool = Pool::builder()
-        .worker_policy(NoWorkerPolicy)
-        .on_task(|_| Observer)
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    let mut handle = scheduler.spawn(|| ());
-    let waker = std::task::Waker::from(Arc::new(Waker {
-        scheduler: scheduler.clone(),
-        observed: Arc::clone(&observed),
-    }));
-    assert!(
-        Future::poll(
-            std::pin::Pin::new(&mut handle),
-            &mut std::task::Context::from_waker(&waker),
-        )
-        .is_pending()
-    );
-    drop(pool);
+        struct Observer;
+        impl TaskObserver for Observer {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, completion: TaskCompletion) {
+                assert_eq!(completion, TaskCompletion::Cancelled);
+                panic!("cancelled observer panic");
+            }
+        }
 
-    assert!(block_on(handle).unwrap_err().is_cancel());
-    assert_eq!(*observed.lock().unwrap(), Some("cancelled observer panic"));
-    let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
-    assert_eq!(
-        payload.downcast_ref::<&str>(),
-        Some(&"worker pool is poisoned")
-    );
+        let observed = Arc::new(Mutex::new(None));
+        let pool = Pool::builder()
+            .worker_policy(NoWorkerPolicy)
+            .on_task(|_| Observer)
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let mut handle = scheduler.spawn(|| ());
+        let waker = std::task::Waker::from(Arc::new(Waker {
+            scheduler: scheduler.clone(),
+            observed: Arc::clone(&observed),
+        }));
+        assert!(
+            Future::poll(
+                std::pin::Pin::new(&mut handle),
+                &mut std::task::Context::from_waker(&waker),
+            )
+            .is_pending()
+        );
+        drop(pool);
+
+        assert!(block_on(handle).unwrap_err().is_cancel());
+        assert_eq!(*observed.lock().unwrap(), Some("cancelled observer panic"));
+        let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"worker pool is poisoned")
+        );
+    });
 }
 
 #[test]
 fn panicking_cancelled_observer_does_not_replace_existing_failure() {
-    #[derive(Clone, Copy)]
-    enum Observer {
-        First,
-        Second,
-    }
+    with_watchdog(|| {
+        #[derive(Clone, Copy)]
+        enum Observer {
+            First,
+            Second,
+        }
 
-    impl TaskObserver for Observer {
-        type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-        fn completed(self, completion: TaskCompletion) {
-            match self {
-                Self::First => {
-                    assert_eq!(completion, TaskCompletion::Returned);
-                    panic!("first observer panic");
-                }
-                Self::Second => {
-                    assert_eq!(completion, TaskCompletion::Cancelled);
-                    panic!("secondary cancellation observer panic");
+        impl TaskObserver for Observer {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, completion: TaskCompletion) {
+                match self {
+                    Self::First => {
+                        assert_eq!(completion, TaskCompletion::Returned);
+                        panic!("first observer panic");
+                    }
+                    Self::Second => {
+                        assert_eq!(completion, TaskCompletion::Cancelled);
+                        panic!("secondary cancellation observer panic");
+                    }
                 }
             }
         }
-    }
 
-    let created = Arc::new(AtomicUsize::new(0));
-    let (release, wait) = mpsc::channel();
-    let wait = Mutex::new(wait);
-    let pool = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-        .on_task({
-            let created = Arc::clone(&created);
-            move |_| {
-                if created.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Observer::First
-                } else {
-                    Observer::Second
+        let created = Arc::new(AtomicUsize::new(0));
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .on_task({
+                let created = Arc::clone(&created);
+                move |_| {
+                    if created.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Observer::First
+                    } else {
+                        Observer::Second
+                    }
                 }
-            }
-        })
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    let first = scheduler.spawn(move || {
-        wait.lock().unwrap().recv().unwrap();
-        1
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let first = scheduler.spawn(move || {
+            wait.lock().unwrap().recv().unwrap();
+            1
+        });
+        let second = scheduler.spawn(|| 2);
+        release.send(()).unwrap();
+        assert_eq!(block_on(first).unwrap(), 1);
+        drop(pool);
+        assert!(block_on(second).unwrap_err().is_cancel());
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| assert!(message.contains("first observer panic")),
+        );
     });
-    let second = scheduler.spawn(|| 2);
-    release.send(()).unwrap();
-    assert_eq!(block_on(first).unwrap(), 1);
-    drop(pool);
-    assert!(block_on(second).unwrap_err().is_cancel());
-    assert_panics_with(
-        || scheduler.spawn(|| ()),
-        |message| assert!(message.contains("first observer panic")),
-    );
 }
 
 #[test]
 fn returned_observer_failure_precedes_synchronous_waker_reentry() {
-    struct WakeReentry {
-        scheduler: Scheduler,
-        observed: Arc<Mutex<Option<&'static str>>>,
-        entered: Arc<Mutex<Option<mpsc::Sender<()>>>>,
-    }
-
-    impl std::task::Wake for WakeReentry {
-        fn wake(self: Arc<Self>) {
-            let entered = self.entered.lock().unwrap().take().unwrap();
-            let payload = catch_unwind(AssertUnwindSafe(|| self.scheduler.spawn_and_forget(|| ())))
-                .unwrap_err();
-            *self.observed.lock().unwrap() = payload.downcast_ref::<&str>().copied();
-            entered.send(()).unwrap();
+    with_watchdog(|| {
+        struct WakeReentry {
+            scheduler: Scheduler,
+            observed: Arc<Mutex<Option<&'static str>>>,
+            entered: Arc<Mutex<Option<mpsc::Sender<()>>>>,
         }
-    }
 
-    struct Observer;
-    impl TaskObserver for Observer {
-        type Guard<'a> = ();
-        fn started(&mut self, _: WorkerEvent<'_>) {}
-        fn completed(self, completion: TaskCompletion) {
-            assert_eq!(completion, TaskCompletion::Returned);
-            panic!("returned observer panic");
+        impl std::task::Wake for WakeReentry {
+            fn wake(self: Arc<Self>) {
+                let entered = self.entered.lock().unwrap().take().unwrap();
+                let payload =
+                    catch_unwind(AssertUnwindSafe(|| self.scheduler.spawn_and_forget(|| ())))
+                        .unwrap_err();
+                *self.observed.lock().unwrap() = payload.downcast_ref::<&str>().copied();
+                entered.send(()).unwrap();
+            }
         }
-    }
 
-    let observed = Arc::new(Mutex::new(None));
-    let pool = Pool::builder()
-        .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-        .on_task(|_| Observer)
-        .build()
-        .unwrap();
-    let scheduler = pool.scheduler();
-    let (release, wait) = mpsc::channel();
-    let mut handle = scheduler.spawn(move || {
-        wait.recv().unwrap();
-        17
+        struct Observer;
+        impl TaskObserver for Observer {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, completion: TaskCompletion) {
+                assert_eq!(completion, TaskCompletion::Returned);
+                panic!("returned observer panic");
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(None));
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+            .on_task(|_| Observer)
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let (release, wait) = mpsc::channel();
+        let mut handle = scheduler.spawn(move || {
+            wait.recv().unwrap();
+            17
+        });
+        let (entered, wait_entered) = mpsc::channel();
+        let entered = Arc::new(Mutex::new(Some(entered)));
+        let waker = std::task::Waker::from(Arc::new(WakeReentry {
+            scheduler: scheduler.clone(),
+            observed: Arc::clone(&observed),
+            entered,
+        }));
+        assert!(
+            Future::poll(
+                std::pin::Pin::new(&mut handle),
+                &mut std::task::Context::from_waker(&waker),
+            )
+            .is_pending()
+        );
+        release.send(()).unwrap();
+        wait_entered.recv().unwrap();
+
+        assert_eq!(block_on(handle).unwrap(), 17);
+        assert_eq!(*observed.lock().unwrap(), Some("returned observer panic"));
+        drop(pool);
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| assert!(message.contains("worker pool is poisoned")),
+        );
     });
-    let (entered, wait_entered) = mpsc::channel();
-    let entered = Arc::new(Mutex::new(Some(entered)));
-    let waker = std::task::Waker::from(Arc::new(WakeReentry {
-        scheduler: scheduler.clone(),
-        observed: Arc::clone(&observed),
-        entered,
-    }));
-    assert!(
-        Future::poll(
-            std::pin::Pin::new(&mut handle),
-            &mut std::task::Context::from_waker(&waker),
-        )
-        .is_pending()
-    );
-    release.send(()).unwrap();
-    wait_entered.recv().unwrap();
-
-    assert_eq!(block_on(handle).unwrap(), 17);
-    assert_eq!(*observed.lock().unwrap(), Some("returned observer panic"));
-    drop(pool);
-    assert_panics_with(
-        || scheduler.spawn(|| ()),
-        |message| assert!(message.contains("worker pool is poisoned")),
-    );
 }
+
+::testing::set_allocator!();

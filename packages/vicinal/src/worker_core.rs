@@ -53,10 +53,6 @@ impl<'a> WorkerCore<'a> {
         .unwrap_or(IterationResult::Shutdown)
     }
 
-    /// Refreshes worker affinity and checks whether execution can start after dequeueing,
-    /// outside the queue lock.
-    // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
-    #[cfg_attr(test, mutants::skip)]
     #[cfg(test)]
     pub(crate) fn run_one_iteration_with<P>(
         &self,
@@ -80,6 +76,8 @@ impl<'a> WorkerCore<'a> {
         )
     }
 
+    // Mutating worker-exit decisions can strand independently scheduled lifecycle tests.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn run_one_iteration_with_worker<P>(
         &self,
         cleanup_runtime: Option<&PoolRuntime>,
@@ -173,7 +171,7 @@ fn execute_task<P>(
                 cleanup_runtime.is_some_and(PoolRuntime::has_retained_selected_failure);
             let task = task.expect("cancellation retains the dequeued task");
             let cleanup = if handling_selected_failure {
-                discard_task_after_failure(cleanup_runtime, task)
+                discard_task_after_failure(task)
             } else {
                 panic::catch_unwind(AssertUnwindSafe(|| drop(task)))
                     .err()
@@ -191,13 +189,8 @@ fn execute_task<P>(
             // Retain the original and stop admission before a dequeued capture destructor can
             // re-enter submission. Keep its cleanup paired with this publication, not with
             // whichever unrelated worker happened to publish first.
-            let (publication, selected_failure) = stop_pool(PanicFailures::new(payload));
-            // A clean stop can become visible before a running callback publishes the pool's
-            // first failure. Winning publication and retained poison, rather than the original
-            // stop reason, determine ownership of this dequeued task's cleanup.
-            let cleanup_runtime =
-                cleanup_runtime.filter(|runtime| selected_failure && runtime.is_poisoned());
-            let cleanup = task.and_then(|task| discard_task_after_failure(cleanup_runtime, task));
+            let (publication, _selected_failure) = stop_pool(PanicFailures::new(payload));
+            let cleanup = task.and_then(discard_task_after_failure);
             Err(WorkerTaskFailure::Execution(publication, cleanup))
         }
     }
@@ -313,17 +306,10 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        let scoped = std::sync::Arc::new(AtomicBool::new(false));
         regular.lock().unwrap().push_back(alloc_task(
             &pool,
             OnDrop(Some(Box::new({
-                let runtime = std::sync::Arc::clone(&runtime);
-                let scoped = std::sync::Arc::clone(&scoped);
                 move || {
-                    scoped.store(
-                        crate::cleaning_task_after_failure(&runtime),
-                        Ordering::Release,
-                    );
                     panic_any("cancellation callback failure");
                 }
             }))),
@@ -347,7 +333,6 @@ mod tests {
         };
 
         assert!(handling_selected_failure);
-        assert!(scoped.load(Ordering::Acquire));
         assert_eq!(
             cleanup.primary().downcast_ref::<&str>(),
             Some(&"cancellation callback failure")
@@ -366,20 +351,10 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        let scoped = std::sync::Arc::new(AtomicBool::new(false));
-        regular.lock().unwrap().push_back(alloc_task(
-            &pool,
-            OnDrop(Some(Box::new({
-                let runtime = std::sync::Arc::clone(&runtime);
-                let scoped = std::sync::Arc::clone(&scoped);
-                move || {
-                    scoped.store(
-                        crate::cleaning_task_after_failure(&runtime),
-                        Ordering::Release,
-                    );
-                }
-            }))),
-        ));
+        regular
+            .lock()
+            .unwrap()
+            .push_back(alloc_task(&pool, OnDrop(None)));
         let core = WorkerCore::new(&urgent, &regular, &shutdown);
 
         let failure = core
@@ -401,7 +376,6 @@ mod tests {
 
         assert!(runtime.is_shutdown());
         assert!(runtime.is_poisoned());
-        assert!(scoped.load(Ordering::Acquire));
         assert_eq!(
             runtime
                 .take_failure()
@@ -424,20 +398,10 @@ mod tests {
             None,
             crate::hooks::PoolHooksConfig::default(),
         );
-        let scoped = std::sync::Arc::new(AtomicBool::new(false));
-        regular.lock().unwrap().push_back(alloc_task(
-            &pool,
-            OnDrop(Some(Box::new({
-                let runtime = std::sync::Arc::clone(&runtime);
-                let scoped = std::sync::Arc::clone(&scoped);
-                move || {
-                    scoped.store(
-                        crate::cleaning_task_after_failure(&runtime),
-                        Ordering::Release,
-                    );
-                }
-            }))),
-        ));
+        regular
+            .lock()
+            .unwrap()
+            .push_back(alloc_task(&pool, OnDrop(None)));
         assert!(runtime.fail(PanicFailures::new(Box::new("selected failure"))));
         let core = WorkerCore::new(&urgent, &regular, &shutdown);
 
@@ -452,7 +416,6 @@ mod tests {
             panic!("a secondary worker failure does not own the selected cleanup scope");
         };
 
-        assert!(!scoped.load(Ordering::Acquire));
         assert_eq!(
             runtime
                 .take_failure()

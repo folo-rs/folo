@@ -1,126 +1,17 @@
 //! Panic payload ownership and bounded disposal during task and pool cleanup.
 
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use tracing::error;
 
-use crate::{PoolRuntime, TASK_LOG_TARGET};
+use crate::TASK_LOG_TARGET;
 
 // Ordinary payload chains require at most a few attempts. This finite budget prevents a
 // deliberately recursive destructor from turning terminal cleanup into an unbounded panic loop.
 const PANIC_DISPOSAL_ATTEMPTS: usize = 8;
-
-thread_local! {
-    static CLEANING_TASK_AFTER_FAILURE: TaskFailureCleanupThreadState =
-        const { TaskFailureCleanupThreadState::new() };
-    // This non-destructible token remains addressable after destructible thread-local state starts
-    // dropping. A nonzero-sized value gives every thread a distinct address for fallback scopes.
-    static FAILURE_CLEANUP_THREAD_TOKEN: u8 = const { 0 };
-}
-
-#[cfg(test)]
-pub(crate) fn cleaning_task_after_failure(runtime: &PoolRuntime) -> bool {
-    let thread_token = failure_cleanup_thread_token();
-    let thread_local = CLEANING_TASK_AFTER_FAILURE.try_with(|state| {
-        state
-            .scopes
-            .borrow()
-            .iter()
-            .any(|active| std::ptr::eq(*active, runtime))
-    });
-    thread_local.unwrap_or_else(|_| runtime.failure_cleanup_scope_in_fallback(thread_token))
-}
-
-/// Returns the stable address of this thread's non-destructible cleanup token.
-fn failure_cleanup_thread_token() -> usize {
-    FAILURE_CLEANUP_THREAD_TOKEN.with(|token| std::ptr::from_ref(token) as usize)
-}
-
-/// Owns active cleanup scopes while the thread-local key remains available.
-struct TaskFailureCleanupThreadState {
-    scopes: RefCell<Vec<*const PoolRuntime>>,
-    #[cfg(test)]
-    teardown: RefCell<Option<Box<dyn FnOnce()>>>,
-}
-
-impl TaskFailureCleanupThreadState {
-    const fn new() -> Self {
-        Self {
-            scopes: RefCell::new(Vec::new()),
-            #[cfg(test)]
-            teardown: RefCell::new(None),
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for TaskFailureCleanupThreadState {
-    fn drop(&mut self) {
-        if let Some(teardown) = self.teardown.get_mut().take() {
-            teardown();
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TaskFailureCleanupStorage {
-    ThreadLocal,
-    RuntimeFallback,
-}
-
-/// Restores one nested cleanup scope without invoking user code while changing membership.
-struct TaskFailureCleanupRestore<'a> {
-    runtime: &'a PoolRuntime,
-    thread_token: usize,
-    storage: TaskFailureCleanupStorage,
-}
-
-impl Drop for TaskFailureCleanupRestore<'_> {
-    fn drop(&mut self) {
-        match self.storage {
-            TaskFailureCleanupStorage::ThreadLocal => {
-                CLEANING_TASK_AFTER_FAILURE
-                    .try_with(|state| {
-                        state
-                            .scopes
-                            .borrow_mut()
-                            .pop()
-                            .expect("each cleanup scope guard removes the scope it pushed");
-                    })
-                    .expect("a thread-local cleanup guard outlives its scope");
-            }
-            TaskFailureCleanupStorage::RuntimeFallback => {
-                self.runtime.leave_failure_cleanup_scope(self.thread_token);
-            }
-        }
-    }
-}
-
-pub(crate) fn with_task_failure_cleanup<T>(runtime: &PoolRuntime, action: impl FnOnce() -> T) -> T {
-    let thread_token = failure_cleanup_thread_token();
-    // Borrowed storage and every synchronization lock end before cleanup-owned destructors run.
-    let storage = match CLEANING_TASK_AFTER_FAILURE.try_with(|state| {
-        state.scopes.borrow_mut().push(runtime);
-    }) {
-        Ok(()) => TaskFailureCleanupStorage::ThreadLocal,
-        Err(_) => {
-            runtime.enter_failure_cleanup_scope(thread_token);
-            TaskFailureCleanupStorage::RuntimeFallback
-        }
-    };
-    let restore = TaskFailureCleanupRestore {
-        runtime,
-        thread_token,
-        storage,
-    };
-    let result = action();
-    drop(restore);
-    result
-}
 
 /// Retains the first infrastructure panic through terminal cleanup and reporting.
 ///
@@ -295,17 +186,8 @@ pub(crate) fn discard_panic_safely(payload: Box<dyn Any + Send>) {
 // None would leave a destructor panic without a cleanup failure that the owning boundary must
 // propagate, stranding failure-handling fixtures that wait for that propagation.
 #[cfg_attr(test, mutants::skip)]
-pub(crate) fn discard_task_after_failure<T>(
-    runtime: Option<&PoolRuntime>,
-    task: T,
-) -> Option<PanicFailures> {
-    let payload = if let Some(runtime) = runtime {
-        with_task_failure_cleanup(runtime, || {
-            catch_unwind(AssertUnwindSafe(|| drop(task))).err()
-        })
-    } else {
-        catch_unwind(AssertUnwindSafe(|| drop(task))).err()
-    };
+pub(crate) fn discard_task_after_failure<T>(task: T) -> Option<PanicFailures> {
+    let payload = catch_unwind(AssertUnwindSafe(|| drop(task))).err();
     let payload = payload?;
     let message = extract_panic_message(&payload);
     let mut failures = PanicFailures::new(payload);
@@ -323,18 +205,11 @@ pub(crate) fn discard_task_after_failure<T>(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::Any;
-    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+    use std::panic::panic_any;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc::channel;
-    use std::thread;
-
-    use many_cpus::SystemHardware;
-    use many_cpus::fake::HardwareBuilder;
-    use new_zealand::nz;
 
     use super::*;
-    use crate::Pool;
 
     #[test]
     fn extract_panic_message_handles_str_ref() {
@@ -436,116 +311,5 @@ mod tests {
 
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         assert_eq!(Arc::strong_count(&drops), 1);
-    }
-
-    #[test]
-    fn tls_teardown_submission_delivers_original_failure_with_cleanup_scope() {
-        #[derive(Debug, Eq, PartialEq)]
-        enum TeardownOutcome {
-            OriginalFailure,
-            DifferentFailure,
-            NoPanic,
-        }
-
-        /// Records whether the poisoned submission drops its capture in the pool's cleanup scope.
-        struct CleanupCapture {
-            runtime: Arc<PoolRuntime>,
-            observed: Arc<AtomicBool>,
-        }
-
-        impl Drop for CleanupCapture {
-            fn drop(&mut self) {
-                self.observed.store(
-                    cleaning_task_after_failure(&self.runtime),
-                    Ordering::Release,
-                );
-            }
-        }
-
-        let pool = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .build()
-            .unwrap();
-        let scheduler = pool.scheduler();
-        let runtime = Arc::clone(&pool.inner.runtime);
-        assert!(runtime.fail(PanicFailures::new(Box::new(
-            "original TLS teardown failure"
-        ))));
-        let observed = Arc::new(AtomicBool::new(false));
-        let (outcome_sender, outcome_receiver) = channel();
-        let teardown = thread::spawn({
-            let runtime = Arc::clone(&runtime);
-            let observed = Arc::clone(&observed);
-            move || {
-                CLEANING_TASK_AFTER_FAILURE
-                    .try_with(|state| {
-                        *state.teardown.borrow_mut() = Some(Box::new(move || {
-                            let result = catch_unwind(AssertUnwindSafe(|| {
-                                scheduler.spawn_and_forget({
-                                    let capture = CleanupCapture { runtime, observed };
-                                    move || drop(capture)
-                                });
-                            }));
-                            let outcome = match result {
-                                Ok(()) => TeardownOutcome::NoPanic,
-                                Err(payload)
-                                    if payload.downcast_ref::<&str>()
-                                        == Some(&"original TLS teardown failure") =>
-                                {
-                                    TeardownOutcome::OriginalFailure
-                                }
-                                Err(_) => TeardownOutcome::DifferentFailure,
-                            };
-                            // A disconnected receiver must not turn TLS teardown into a second
-                            // panic and abort the process.
-                            _ = outcome_sender.send(outcome);
-                        }));
-                    })
-                    .expect("the teardown fixture initializes the cleanup thread-local key");
-            }
-        });
-
-        testing::with_watchdog(move || {
-            teardown.join().unwrap();
-            assert_eq!(
-                outcome_receiver.recv().unwrap(),
-                TeardownOutcome::OriginalFailure
-            );
-        });
-        assert!(observed.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn nested_a_b_a_cleanup_preserves_each_pool_membership() {
-        let first = PoolRuntime::new(
-            0,
-            "outer-cleanup".to_owned(),
-            None,
-            crate::hooks::PoolHooksConfig::default(),
-        );
-        let second = PoolRuntime::new(
-            1,
-            "inner-cleanup".to_owned(),
-            None,
-            crate::hooks::PoolHooksConfig::default(),
-        );
-
-        with_task_failure_cleanup(&first, || {
-            with_task_failure_cleanup(&second, || {
-                with_task_failure_cleanup(&first, || {
-                    assert!(cleaning_task_after_failure(&first));
-                    assert!(cleaning_task_after_failure(&second));
-                });
-                assert!(cleaning_task_after_failure(&first));
-                assert!(cleaning_task_after_failure(&second));
-            });
-            assert!(cleaning_task_after_failure(&first));
-            assert!(!cleaning_task_after_failure(&second));
-        });
-        assert!(!cleaning_task_after_failure(&first));
-        assert!(!cleaning_task_after_failure(&second));
     }
 }

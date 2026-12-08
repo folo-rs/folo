@@ -120,16 +120,13 @@ impl PoolInner {
             Ok(result) => match result {
                 Ok(result) => Ok(result),
                 Err(failure) => {
-                    SubmissionFailure::discard_cleanup(
-                        task.and_then(|task| discard_task_after_failure(Some(&self.runtime), task)),
-                    );
+                    SubmissionFailure::discard_cleanup(task.and_then(discard_task_after_failure));
                     Err(failure)
                 }
             },
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
-                let cleanup =
-                    task.and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
+                let cleanup = task.and_then(discard_task_after_failure);
                 Err(SubmissionFailure::new(failures, cleanup))
             }
         }
@@ -138,7 +135,7 @@ impl PoolInner {
     /// Rejects admission after the original failure has already been published.
     fn reject_poisoned<T>(&self, task: T) -> SubmissionFailure {
         let failures = self.runtime.take_failure();
-        let cleanup = discard_task_after_failure(Some(&self.runtime), task);
+        let cleanup = discard_task_after_failure(task);
         SubmissionFailure::new(failures, cleanup)
     }
 
@@ -211,9 +208,7 @@ impl PoolInner {
             Ok(outcome) => outcome,
             Err(payload) => {
                 let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task
-                    .take()
-                    .and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
+                let cleanup = task.take().and_then(discard_task_after_failure);
                 return Err(SubmissionFailure::new(failures, cleanup));
             }
         };
@@ -242,9 +237,7 @@ impl PoolInner {
             // Publish poison before disposing of a rejected task. A policy description can panic
             // while tracing, and the task's destructor may independently panic during rejection.
             let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = task
-                .take()
-                .and_then(|task| discard_task_after_failure(Some(&self.runtime), task));
+            let cleanup = task.take().and_then(discard_task_after_failure);
             let was_admitted = outcome == AdmissionOutcome::Admitted;
             return Err(SubmissionFailure::new(failures, cleanup).admitted(was_admitted));
         }
@@ -288,7 +281,6 @@ impl PoolInner {
         if let Err(payload) = result {
             let failures = self.runtime.fail_for_submission(payload);
             let cleanup = discard_task_after_failure(
-                Some(&self.runtime),
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );

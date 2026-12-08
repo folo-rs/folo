@@ -119,9 +119,12 @@ coordination guard completes `GroupAdded` state even when notification unwinds. 
 accounting first removes group participation, then emits `WorkerLeft`. This normally happens
 after the work loop ends, but a `WorkerJoined` callback panic causes it before the worker enters
 that loop. A separate runtime RAII guard keeps the shutdown waiter blocked until the callback
-finishes and prevents a callback failure from stranding it. Terminal result and cancellation guards
-preserve joined channel delivery before the worker publishes a called callback failure; destructor
-failure follows its owning cleanup boundary.
+finishes and prevents a callback failure from stranding it. `WorkerCore::execute_task` reserves and
+publishes a called callback failure, closing admission and making the poison cause claimable, before
+dropping the task and delivering its pending joined result. Deferred diagnostics and failure
+reporting finish afterward, so synchronous wakers awakened by joined-result delivery observe the
+poisoned state and can claim the original failure. Destructor failures follow their owning cleanup
+boundary.
 
 The first infrastructure failure records its original payload and closes admission as a single
 decision with respect to submissions. Do this before tracing, dropping captures or waking code

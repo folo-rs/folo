@@ -172,18 +172,14 @@ impl PoolInner {
 
         self.runtime.drain_groups(|result| {
             if let Err(payload) = result {
-                let handling_selected_failure = self.runtime.has_retained_selected_failure();
-                self.runtime
-                    .fail_task_cleanup(PanicFailures::new(payload), handling_selected_failure);
+                self.runtime.fail_task_cleanup(PanicFailures::new(payload));
             }
         });
         self.runtime.wait_for_workers();
 
         self.runtime.drain_groups(|result| {
             if let Err(payload) = result {
-                let handling_selected_failure = self.runtime.has_retained_selected_failure();
-                self.runtime
-                    .fail_task_cleanup(PanicFailures::new(payload), handling_selected_failure);
+                self.runtime.fail_task_cleanup(PanicFailures::new(payload));
             }
         });
         // Restore the established cleanup contract: initializer destruction is contained and
