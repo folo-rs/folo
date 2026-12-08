@@ -288,11 +288,11 @@ Two consequences follow, and the tool enforces both:
   A requirement that merely admits the target's version lets a consumer resolve
   a combination the workspace never built. A path-only development dependency
   escapes packaging and is not assessed by this release rule.
-* A package whose public origin releases a semver-incompatible version
-  must release one as well. Such a release changes the identity of the exposed
-  types, so a consumer holding the older dependency can no longer hand its
-  types to the dependent. This follows from the version move alone, however
-  unrelated the dependency's breaking change was to the items actually exposed.
+* An anchored package must release an incompatible version when an
+  allow-list-based public origin does. If the dependent exposes any types from
+  that origin, their identity can change incompatibly. The version move alone
+  enforces propagation, however unrelated the origin's breaking change is to
+  items exposed by the dependent.
 
 Only the second is a release decision. A requirement whose form is wrong is
 corrected by editing the requirement, not by incrementing anything.
@@ -453,8 +453,9 @@ it does not propagate a release decision.
 `check` is intended for a merge gate. It fails while any package needs an
 increment, a version group disagrees with itself, an intra-workspace
 requirement does not name the version its target declares, an exact
-intra-workspace requirement is malformed, or a package that exposes a public
-dependency stays compatible while that dependency releases a breaking change.
+intra-workspace requirement is malformed, or an anchored package stays
+compatible while an allow-list-based public origin releases an incompatible
+version.
 It points the maintainer to the `increment-versions` skill that prepares a plan.
 
 `--format github` additionally emits GitHub Actions error annotations. These are

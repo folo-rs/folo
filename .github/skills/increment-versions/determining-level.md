@@ -52,6 +52,16 @@ through exported items, not only the names in `pub use`. A facade's unchanged so
 or report status does not prove that its dependency-supplied API is unchanged.
 Use source changes, documented promises and relevant consumer tests.
 
+Treat `allowed_external_types` as a permission list, not proof of facade exposure.
+A private implementation may list a type used only by an unexposed internal `pub`
+helper, such as a benchmark helper. Check whether the changed identity is reachable
+through exported items, methods, trait implementations, bounds, generics or associated
+types. Assess reachable identities normally. For identities used only by unexposed
+helpers, assess the affected promises and released content; use `patch` when no stronger
+impact applies. Except for the mandatory workspace `public_origins` rule under
+[Breaking](#breaking), do not infer a public break from the permission list alone.
+State any uncertainty explicitly.
+
 The checker has a [cross-crate limitation](https://github.com/obi1kenobi/cargo-semver-checks/issues/638):
 dependency definitions are not fully present in a facade's rustdoc JSON. A passing facade
 comparison therefore does not establish compatibility of those definitions.
@@ -108,17 +118,20 @@ features disabled loses the item. Removing a feature is breaking when it withdra
 or public items a consumer could reach. Adding a new opt-in feature is not breaking; it is a
 compatible capability.
 
-A package also takes `breaking` when a defining package in its `public_origins`
-releases an incompatible version, whatever its own diff shows. This report field
-follows verified allow-list declarations transitively through exposed owners,
-including private implementation packages. It does not attribute the identity of
-every dependency transporting those types.
+An anchored package also takes `breaking` when a defining package in
+`public_origins` releases an incompatible version, regardless of that package's
+own diff. `public_origins` is a conservative, transitive workspace-only set built
+from whole `allowed_external_types` lists, including private implementation
+crates. An incompatible listed origin therefore propagates even when its breaking
+change touches an unrelated item. Do not weaken or bypass this rule. Use the
+reported origins, not ordinary dependency edges or version requirements. An
+unanchored package has no prior version to compare; follow
+[first-publication handling](#no-increment) instead.
 
-An incompatible origin version changes the identity of its types for consumers,
-even when its breaking source change touches an unrelated item. Conversely,
-sharing a compatible third package's types does not make an unrelated dependency
-break propagate. Use the report's origins rather than inferring public exposure
-from ordinary dependency edges.
+External defining crates never appear in `public_origins`. Assess an external
+identity change by tracing the facade reachability described above. If only an
+unexposed internal helper uses the identity, classify it from the affected promises
+and released content rather than as a public break, usually as `patch`.
 
 Inference or method-call ambiguity caused solely by coexisting dependency versions'
 trait implementations is intentionally considered nonbreaking. This exception does

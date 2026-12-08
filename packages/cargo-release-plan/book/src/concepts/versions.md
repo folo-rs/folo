@@ -128,24 +128,35 @@ Unsupported procedural-macro members are excluded from direct comparison after g
 selection, so a macro implementation change can still select the public facade.
 All publishable packages remain in dependency-first semantic assessment.
 
-A **public origin** is a workspace package defining types exposed by another
-package's public API, directly or through another exposed owner's API. Its
-incompatible version movement requires an incompatible release of the exposing
-package too. This is based on the version relationship, not a guess that the
-particular exposed types were unaffected.
+A **public origin** is a workspace defining package identified conservatively
+from another package's `allowed_external_types` declaration, directly or
+transitively. This declaration is a permission list, not proof of public facade
+exposure. A private implementation can allow-list a type used only by an unexposed
+internal `pub` helper, such as a benchmark helper.
 
-Exposure comes from each package's externally verified
-`allowed_external_types` declarations. Defining crate names can differ from the
-direct dependency through which a type is re-exported. The declarations are
-followed transitively through the defining packages, reachable through normal
-workspace dependencies. Sharing a third package's origin does not make a
-dependency's own types part of the consumer's API.
+`public_origins` is a conservative, transitive workspace-only set built from
+whole `allowed_external_types` lists, including private implementation crates.
+A listed workspace package counts only when normal workspace dependencies make
+it reachable. Merely supplying or re-exporting its types does not make an
+intermediate package an origin. An incompatible origin version requires an
+incompatible release from an anchored package whose `public_origins` includes
+it, even when the breaking change touches an unrelated item. This rule cannot
+be weakened or bypassed. An unanchored package has no prior version to compare.
+Automated publication workflows apply first-publication
+[handling](../operations/first-publication.md); standalone planning requires no
+bootstrap publication or Trusted Publisher setup.
 
-Private implementation packages do not interrupt breaking-change propagation.
-A re-exported type can expose another dependency through its methods without
-the outer library's allow-list enumerating every such type. Following the defining implementation package's own allow-list preserves that
-consumer contract. Using its whole allow-list can propagate changes from unrelated
-items, and exact-version groups can move an unaffected public member.
+External crates never appear in `public_origins`. Assess their identity changes
+by checking reachability through exported items, methods, trait implementations,
+bounds, generics and associated types. If only an unexposed internal helper uses
+the identity, assess the affected promises and released content, usually as
+`patch`, rather than inventing a public break. State uncertainty explicitly.
+
+Defining crate names can differ from the dependency through which a type is
+re-exported. A re-exported type can expose another dependency through its methods
+without the outer library listing that type. Following the defining implementation
+package's whole allow-list preserves these transitive origins, but can also
+propagate unrelated changes or move an unaffected public group member.
 
 Inference or method-call ambiguity introduced by coexisting dependency versions'
 trait implementations is intentionally considered nonbreaking. Implementation

@@ -239,10 +239,9 @@ helper = { path = "../helper", version = "1.0.0" }
     assert!(message.contains("1.1.0"), "{message}");
 }
 
-/// A package exposing a dependency that breaks must break as well.
+/// A package with a breaking allow-list-based public origin must release incompatibly.
 ///
-/// `demo` re-exports `helper` types, declared through its allow-list, so `helper` moving to an
-/// incompatible version changes the identity of what `demo` exposes.
+/// The whole allow-list participates conservatively, without requiring item-level exposure.
 #[cfg_attr(miri, ignore)] // Spawns git and cargo, which Miri cannot emulate.
 #[test]
 fn check_rejects_a_public_dependency_breaking_alone() {
@@ -256,12 +255,12 @@ fn check_rejects_a_public_dependency_breaking_alone() {
 
     assert!(!passed, "{message}");
     assert!(
-        message.contains("must release a breaking change of its own"),
+        message.contains("must release an incompatible version"),
         "{message}"
     );
 }
 
-/// A workspace whose `demo` exposes `helper` in its public API, at the given versions.
+/// A workspace whose `demo` allow-list names `helper`, at the given versions.
 fn public_dependency_fixture(helper: &str, demo: &str) -> Fixture {
     let fixture = Fixture::new("");
     write_public_dependency_packages(&fixture, helper, demo);

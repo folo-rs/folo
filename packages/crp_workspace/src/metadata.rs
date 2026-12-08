@@ -109,7 +109,9 @@ pub struct WorkPackage {
     pub manifest: PackageManifest,
     pub manifest_path: PathBuf,
     pub dependencies: Vec<ReportedDep>,
-    /// Defining workspace packages exposed directly or through another exposed owner's API.
+    /// Workspace defining packages derived conservatively from `allowed_external_types` allow-lists.
+    ///
+    /// The packages can appear directly or transitively.
     ///
     /// This sorted closure is independent of the dependencies supplying those types.
     /// Ref: packages/cargo-release-plan/docs/design.md, "Public dependencies".
