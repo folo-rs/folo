@@ -5,8 +5,7 @@ use std::hint::black_box;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use futures::executor::block_on;
 use many_cpus::SystemHardware;

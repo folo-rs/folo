@@ -4,7 +4,6 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::mem::replace;
 use std::ops::ControlFlow;
-
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
