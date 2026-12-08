@@ -1,18 +1,19 @@
 //! Scheduler for spawning tasks on a worker pool.
 
 use std::mem::size_of;
-use std::panic::Location;
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::sync::Arc;
 
 use tracing::trace;
 
-use crate::hooks::{TaskInfo, TaskPriority};
+use crate::hooks::{TaskAllocation, TaskInfo, TaskPriority};
 use crate::metrics::CLOCK;
 use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
+use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, ForgetReservation, JoinHandle, JoinedReservation, PoolInner,
-    TaskAdmissionTracking, TaskResult, VicinalTask, WorkerGroupState, cancel_joined_task,
-    init_task, wrap_task, wrap_task_and_forget,
+    TaskAdmissionTracking, TaskDispatch, TaskResult, VicinalTask, WorkerGroupState,
+    cancel_joined_task, discard_task_after_failure, init_task, wrap_task, wrap_task_and_forget,
 };
 
 /// A clonable handle for spawning tasks on a pool.
@@ -118,12 +119,16 @@ impl Scheduler {
         let submission = if self.inner.runtime.has_task_hook()
             && let Some(dispatch) = state.retain_task_dispatch()
         {
-            let info = TaskInfo::new(dispatch.pool_name(), group, priority, caller, body_size);
             let mut reservation =
                 JoinedReservation::new(task, sender, spawn_time, Arc::clone(&dispatch));
-            dispatch
-                .factory()
-                .create_and_allocate(info, &mut reservation);
+            reservation = self.create_and_allocate(
+                dispatch,
+                group,
+                priority,
+                caller,
+                body_size,
+                reservation,
+            )?;
             self.submit_joined_task(state, reservation.into_handle(), receiver, true, urgent)
         } else {
             let wrapped = wrap_task(
@@ -167,11 +172,15 @@ impl Scheduler {
         if self.inner.runtime.has_task_hook()
             && let Some(dispatch) = state.retain_task_dispatch()
         {
-            let info = TaskInfo::new(dispatch.pool_name(), group, priority, caller, body_size);
-            let mut reservation = ForgetReservation::new(task, spawn_time, Arc::clone(&dispatch));
-            dispatch
-                .factory()
-                .create_and_allocate(info, &mut reservation);
+            let reservation = ForgetReservation::new(task, spawn_time, Arc::clone(&dispatch));
+            let reservation = self.create_and_allocate(
+                dispatch,
+                group,
+                priority,
+                caller,
+                body_size,
+                reservation,
+            )?;
             _ = self
                 .inner
                 .enqueue_result::<true>(state, reservation.into_handle(), urgent)?;
@@ -183,6 +192,35 @@ impl Scheduler {
             self.submit_fire_and_forget_wrapped(state, wrapped, urgent)?;
         }
         Ok(())
+    }
+
+    /// Builds an observed task while retaining failure cleanup ownership through publication.
+    fn create_and_allocate<T>(
+        &self,
+        dispatch: Arc<TaskDispatch>,
+        group: WorkerGroupId,
+        priority: TaskPriority,
+        caller: &'static Location<'static>,
+        body_size: usize,
+        mut reservation: T,
+    ) -> Result<T, SubmissionFailure>
+    where
+        T: TaskAllocation,
+    {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            let info = TaskInfo::new(dispatch.pool_name(), group, priority, caller, body_size);
+            dispatch
+                .factory()
+                .create_and_allocate(info, &mut reservation);
+        })) {
+            // Claim the factory failure before disposing retained dispatch state. Dropping the
+            // factory capture can reenter the scheduler and must observe this poison first.
+            let failures = self.inner.runtime.fail_for_submission(payload);
+            let cleanup = discard_task_after_failure((reservation, dispatch));
+            return Err(SubmissionFailure::new(failures, cleanup));
+        }
+
+        Ok(reservation)
     }
 
     fn submit_joined_task<R>(

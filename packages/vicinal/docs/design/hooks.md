@@ -30,8 +30,10 @@ and drops on that worker before `completed`. `TaskObserver::completed` runs once
 
 Routing happens before observer construction. A routing failure therefore does not invoke the
 factory or notify an observer. After a factory returns, queue rejection reports `NotAdmitted`. A
-task admitted but not executed reports `Cancelled`. Joined cancellation sends the original
-closure in `TaskError` before hiding it from the observer's cleanup path.
+task admitted but not executed reports `Cancelled`. For joined cancellation, the observer's
+`completed` call runs with `Cancelled` or `NotAdmitted` before the joined handle receives the
+original closure in `TaskError`. The joined handle still receives the original closure if
+observer completion panics.
 
 `Option<O>` implements `TaskObserver`. A `None` observer still uses the hooked submission path but
 performs no user callbacks.

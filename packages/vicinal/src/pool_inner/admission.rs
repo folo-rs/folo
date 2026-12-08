@@ -38,7 +38,7 @@ pub(crate) struct SubmissionFailure {
 }
 
 impl SubmissionFailure {
-    fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
+    pub(crate) fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
         let failure = Self {
             failures,
             admitted: false,

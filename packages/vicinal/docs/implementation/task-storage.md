@@ -23,6 +23,20 @@ an unexecuted wrapper sends cancellation with that original body. Observer compl
 cancellation becomes visible and a cancellation guard preserves the body if observer completion
 panics.
 
+`TaskError` owns recovery state separately from its shared diagnostic source. Task captures and
+panic payloads therefore need only be `Send`, not `Sync`. Inspection does not expose or mutate
+user state, and extraction transfers exclusive ownership through the error. `TaskPanic` owns task
+panic payloads across either result-channel endpoint: ordinary destruction uses the protected
+panic-payload disposal boundary so a payload destructor cannot poison the pool, while
+`into_panic()` transfers disposal responsibility to the caller. Cancelled captures remain in the
+result until `into_body()` recovers them or the result is discarded.
+
+`into_diagnostic()` drops recovery state and moves the existing `OhnoCore` into a private,
+payload-free error. This preserves the original source chain, backtrace, and enrichment without
+formatting them into a new message or requiring recovery payloads to be `Sync`. Conversion exposes
+the resulting value through standard `Error + Send + Sync + 'static` bounds. A panicking recovery
+payload destructor propagates its panic before conversion returns.
+
 Result channels use a separate typed pool. Normal execution, panic results, and cancellation all
 retain the original channel behavior while observed tasks add the observer box and pending terminal
 handoff.

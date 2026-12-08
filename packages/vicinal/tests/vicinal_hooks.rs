@@ -160,12 +160,14 @@ fn factory_runs_on_submitter_and_option_none_stays_hooked() {
             fn completed(self, _: TaskCompletion) {}
         }
 
+        let submitter_thread = std::thread::current().id();
         let calls = Arc::new(AtomicUsize::new(0));
         let pool = Pool::builder()
             .worker_policy(WorkersPerSystem::new(nz!(1)))
             .on_task({
                 let calls = Arc::clone(&calls);
                 move |_| -> Option<Noop> {
+                    assert_eq!(std::thread::current().id(), submitter_thread);
                     calls.fetch_add(1, Ordering::Relaxed);
                     None
                 }
@@ -174,6 +176,86 @@ fn factory_runs_on_submitter_and_option_none_stays_hooked() {
             .unwrap();
         block_on(pool.scheduler().spawn(|| 1)).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+fn factory_failure_precedes_retained_dispatch_destruction() {
+    struct Observer;
+    impl TaskObserver for Observer {
+        type Guard<'a> = ();
+        fn started(&mut self, _: WorkerEvent<'_>) {}
+        fn completed(self, _: TaskCompletion) {}
+    }
+
+    struct FactoryCapture {
+        pool: Arc<Mutex<Option<Pool>>>,
+        scheduler: Arc<Mutex<Option<Scheduler>>>,
+    }
+
+    impl Drop for FactoryCapture {
+        fn drop(&mut self) {
+            let scheduler = {
+                let scheduler = self.scheduler.lock().unwrap();
+                scheduler
+                    .clone()
+                    .expect("scheduler is installed before factory dispatch is released")
+            };
+            scheduler.spawn_and_forget(|| ());
+            panic!("factory capture destruction panic");
+        }
+    }
+
+    with_watchdog(|| {
+        for joined in [false, true] {
+            let pool = Arc::new(Mutex::new(None));
+            let scheduler = Arc::new(Mutex::new(None));
+            let capture = FactoryCapture {
+                pool: Arc::clone(&pool),
+                scheduler: Arc::clone(&scheduler),
+            };
+            let built = Pool::builder()
+                .worker_policy(WorkersPerSystem::new(nz!(1)))
+                .on_task(move |_| -> Observer {
+                    drop(
+                        capture
+                            .pool
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("factory runs while the pool remains owned"),
+                    );
+                    panic!("original factory panic")
+                })
+                .build()
+                .unwrap();
+            *scheduler.lock().unwrap() = Some(built.scheduler());
+            *pool.lock().unwrap() = Some(built);
+
+            assert_panics_with(
+                || {
+                    let scheduler = {
+                        let scheduler = scheduler.lock().unwrap();
+                        scheduler.clone().unwrap()
+                    };
+                    if joined {
+                        drop(scheduler.spawn(|| ()));
+                    } else {
+                        scheduler.spawn_and_forget(|| ());
+                    }
+                },
+                |message| assert!(message.contains("original factory panic")),
+            );
+
+            let scheduler = {
+                let scheduler = scheduler.lock().unwrap();
+                scheduler.clone().unwrap()
+            };
+            assert_panics_with(
+                || scheduler.spawn_and_forget(|| ()),
+                |message| assert!(message.contains("worker pool is poisoned")),
+            );
+        }
     });
 }
 
