@@ -414,19 +414,31 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
                 .dispatch
                 .as_deref()
                 .expect("terminal cleanup retains dispatch state");
-            let observer_failure = this.observer.as_mut().and_then(|observer| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    observer.as_pin_mut().completed(pending.outcome);
-                }))
+            let runtime = runtime.runtime();
+            let reserved = this
+                .observer
+                .as_mut()
+                .and_then(|observer| {
+                    panic::catch_unwind(AssertUnwindSafe(|| {
+                        observer.as_pin_mut().completed(pending.outcome);
+                    }))
+                    .err()
+                    .map(PanicFailures::new)
+                })
+                .and_then(|failure| match runtime.reserve_callback_failure(failure) {
+                    Ok(reserved) => Some(reserved),
+                    Err(secondary) => {
+                        runtime.fail(secondary);
+                        None
+                    }
+                });
+            let finish_failure = panic::catch_unwind(AssertUnwindSafe(|| pending.finish()))
                 .err()
-                .map(PanicFailures::new)
-            });
-            if let Some(failure) = observer_failure {
-                runtime.runtime().fail(failure);
-            }
-            if let Some(payload) = panic::catch_unwind(AssertUnwindSafe(|| pending.finish())).err()
-            {
-                runtime.runtime().fail(PanicFailures::new(payload));
+                .map(PanicFailures::new);
+            if let Some(reserved) = reserved {
+                reserved.finish(finish_failure);
+            } else if let Some(finish_failure) = finish_failure {
+                runtime.fail(finish_failure);
             }
             drop(this.observer.take());
             drop(this.dispatch.take());
@@ -434,6 +446,12 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
         }
         if let Some(body) = this.body.take() {
             let cancellation = PendingCancellation { body: Some(body) };
+            let runtime = this
+                .dispatch
+                .as_deref()
+                .expect("observed cleanup retains dispatch state")
+                .runtime();
+            let mut reserved = None;
             if let Some(observer) = this.observer.as_mut() {
                 let outcome = if *this.admitted {
                     TaskCompletion::Cancelled
@@ -443,15 +461,23 @@ impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
                 if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
                     observer.as_pin_mut().completed(outcome);
                 })) {
-                    let runtime = this
-                        .dispatch
-                        .as_deref()
-                        .expect("observed cleanup retains dispatch state")
-                        .runtime();
-                    runtime.fail(PanicFailures::new(payload));
+                    reserved = match runtime.reserve_callback_failure(PanicFailures::new(payload)) {
+                        Ok(reserved) => Some(reserved),
+                        Err(secondary) => {
+                            runtime.fail(secondary);
+                            None
+                        }
+                    };
                 }
             }
-            cancellation.cancel();
+            if let Some(reserved) = reserved {
+                let later_failure = panic::catch_unwind(AssertUnwindSafe(|| cancellation.cancel()))
+                    .err()
+                    .map(PanicFailures::new);
+                reserved.finish(later_failure);
+            } else {
+                cancellation.cancel();
+            }
         }
         drop(this.observer.take());
         drop(this.dispatch.take());

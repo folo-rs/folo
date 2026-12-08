@@ -16,7 +16,7 @@ use vicinal::policies::WorkersPerSystem;
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use vicinal::{Pool, Scheduler};
+use vicinal::{JoinHandle, Pool, Scheduler};
 
 testing::init_tracing!();
 
@@ -145,7 +145,7 @@ fn task_info_reports_caller_and_body_size() {
 }
 
 #[track_caller]
-fn submit(pool: &Pool, value: u64) -> (vicinal::JoinHandle<u64>, &'static Location<'static>) {
+fn submit(pool: &Pool, value: u64) -> (JoinHandle<u64>, &'static Location<'static>) {
     let location = Location::caller();
     (pool.scheduler().spawn(move || value), location)
 }
@@ -811,6 +811,90 @@ fn cancelled_observer_failure_is_published_before_joined_waker() {
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"worker pool is poisoned")
+        );
+    });
+}
+
+#[test]
+fn queued_cancelled_observer_delivers_joined_result_before_draining_next_task() {
+    with_watchdog(|| {
+        struct Observer {
+            panic_on_cancel: bool,
+            callback_entered: Option<mpsc::Sender<()>>,
+        }
+
+        impl TaskObserver for Observer {
+            type Guard<'a> = ();
+            fn started(&mut self, _: WorkerEvent<'_>) {}
+            fn completed(self, completion: TaskCompletion) {
+                if self.panic_on_cancel && completion == TaskCompletion::Cancelled {
+                    self.callback_entered.unwrap().send(()).unwrap();
+                    panic!("queued cancellation observer panic");
+                }
+            }
+        }
+
+        struct ObserveCancellation {
+            handle: Option<JoinHandle<()>>,
+            observed: Arc<AtomicBool>,
+        }
+
+        impl Drop for ObserveCancellation {
+            fn drop(&mut self) {
+                let result = block_on(self.handle.take().unwrap());
+                assert!(result.unwrap_err().is_cancel());
+                // The release store publishes completion of the destructor's cancellation check.
+                self.observed.store(true, Ordering::Release);
+            }
+        }
+
+        let created = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicBool::new(false));
+        let (callback_entered_tx, callback_entered_rx) = mpsc::channel();
+        let (gate_started_tx, gate_started_rx) = mpsc::channel();
+        let (release_gate_tx, release_gate_rx) = mpsc::channel();
+        let release_gate_rx = Mutex::new(release_gate_rx);
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(1)))
+            .on_task({
+                let created = Arc::clone(&created);
+                move |_| {
+                    let index = created.fetch_add(1, Ordering::Relaxed);
+                    Observer {
+                        panic_on_cancel: index == 1,
+                        callback_entered: (index == 1).then(|| callback_entered_tx.clone()),
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        scheduler.spawn_and_forget(move || {
+            gate_started_tx.send(()).unwrap();
+            release_gate_rx.lock().unwrap().recv().unwrap();
+        });
+        gate_started_rx.recv().unwrap();
+
+        let handle1 = scheduler.spawn(|| ());
+        scheduler.spawn_and_forget({
+            let observed = Arc::clone(&observed);
+            let capture = ObserveCancellation {
+                handle: Some(handle1),
+                observed,
+            };
+            move || drop(capture)
+        });
+
+        let stopper = std::thread::spawn(move || drop(pool));
+        callback_entered_rx.recv().unwrap();
+        release_gate_tx.send(()).unwrap();
+        stopper.join().unwrap();
+
+        // The acquire load observes the completed cancellation check above.
+        assert!(observed.load(Ordering::Acquire));
+        assert_panics_with(
+            || scheduler.spawn(|| ()),
+            |message| assert!(message.contains("queued cancellation observer panic")),
         );
     });
 }
