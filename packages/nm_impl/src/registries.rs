@@ -287,15 +287,10 @@ impl GlobalEventRegistry {
     /// Merges any retained bags whose external handles have all been dropped into the archive map.
     fn compact_retained_writable_bags(state: &mut GlobalObservationBagsState) {
         let mut index = 0;
-        while index < state.retained_writable_bags.len() {
+        while let Some((_, bag)) = state.retained_writable_bags.get_mut(index) {
             // `Arc::get_mut` performs an acquiring uniqueness check so any final relaxed writes
             // performed before the external handle's Release drop are visible to `merge_from`.
-            let can_archive = state
-                .retained_writable_bags
-                .get_mut(index)
-                .is_some_and(|(_, bag)| Arc::get_mut(bag).is_some());
-
-            if can_archive {
+            if Arc::get_mut(bag).is_some() {
                 let (name, bag) = state.retained_writable_bags.swap_remove(index);
                 Self::archive_observation_bag(&mut state.archived_observation_bags, name, bag);
             } else {
