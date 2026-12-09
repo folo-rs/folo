@@ -1,9 +1,9 @@
 # Hook implementation
 
 `PoolHooks` owns lifecycle callbacks. `PoolRuntime` owns one immutable type-erased task-observer
-factory through `TaskDispatch`. Its presence keeps the ordinary task path free of observer
-allocation and wrapper overhead. Shutdown prevents further factory invocation before task
-construction.
+factory through `TaskDispatch`. When no task-observer factory is registered, submissions take the
+ordinary task path free of observer allocation and wrapper overhead. Shutdown prevents further
+factory invocation before task construction once observed on the submitting thread.
 
 Every scheduler resolves groups through a shared `PoolInner`, whose runtime owns the task dispatch.
 Submission borrows the dispatch while the runtime remains live, so task construction performs no

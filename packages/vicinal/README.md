@@ -153,12 +153,14 @@ or expose worker-management handles.
 hardware instance without starting any workers. [`PoolBuilder::build()`] binds the policy with
 that selection. Built-in policies start the configured number of workers in each selected group.
 The calling thread's affinity remains unchanged.
-Custom policies create their own threads and may ignore the selection. They must run or drop
-each [`Worker`] reserved during `bind()`, without waiting for `build()` to return. Before
-returning a pool, `build()` waits for these workers to finish initialization or for the policy
-to cancel their reservations by dropping them unrun, regardless of the selection. On startup
-failure, `build()` initiates pool shutdown and waits for participating workers before returning a
-`BuildError`. See [Shutdown](#shutdown) for the limits of that wait.
+Custom policies create their own threads and may ignore the selection. A custom
+`WorkerPolicy::bind()` must return without waiting for workers to initialize or report readiness,
+and must run or drop each [`Worker`] reserved during `bind()` without waiting for `build()` to
+return. Before returning a pool, `build()` waits for these workers to finish initialization or for
+the policy to cancel their reservations by dropping them unrun, regardless of the selection. On
+startup failure, `build()` initiates pool shutdown and waits for participating workers before
+returning a `BuildError` (or unwinding if startup panicked). See [Shutdown](#shutdown) for the
+limits of that wait.
 
 [`PoolBuilder::eager(processors)`]: https://docs.rs/vicinal/latest/vicinal/struct.PoolBuilder.html#method.eager
 [`PoolBuilder::build()`]: https://docs.rs/vicinal/latest/vicinal/struct.PoolBuilder.html#method.build
@@ -207,10 +209,12 @@ Dropping a handle does not cancel the task.
 
 ## Task observation
 
-`PoolBuilder::on_task` creates a `TaskObserver` for each submitted task. The factory receives
-the pool name, selected group, priority, caller location, and submitted closure size. The
-observer's worker-local guard surrounds task execution; its consuming `completed` method runs
-exactly once for execution, cancellation, or rejection. Observer failures poison the pool.
+`PoolBuilder::on_task` registers a factory that creates a `TaskObserver` on the submitting thread
+after routing selects a worker group (the factory may opt out of individual tasks by returning
+`Option::None`). The factory receives the pool name, selected group, priority, caller location,
+and submitted closure size. The observer's worker-local guard surrounds task execution; its
+consuming `completed` method runs exactly once for execution, cancellation, or rejection. Observer
+failures poison the pool.
 
 After shutdown starts, retained schedulers cancel tasks without invoking the factory. The factory
 may remain alive until the pool and retained schedulers drop. Concurrent submissions already in
@@ -240,9 +244,10 @@ observes its transition.
 The pool remains poisoned after its owner is dropped. The first submission to claim the
 failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.
 The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool runs shutdown cleanup
-for queued tasks and initialization state, whose failures continue normal cleanup poisoning and
-remain claimable by retained schedulers. A `PoolStopped` panic also poisons the pool during
-destruction. The bound policy is destroyed when the last shared pool owner, including every
+for queued tasks, builder initializers, and registered hooks; a panic in any of those cleanup
+steps poisons the pool (recording the panic as the poison cause if none was recorded yet) so
+retained schedulers can still claim it. The bound policy is destroyed when the last shared pool
+owner, including every
 scheduler, is dropped, so no scheduler remains to claim a policy-destructor panic; that panic
 still poisons the pool during destruction. Task panics do not poison the pool.
 

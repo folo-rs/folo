@@ -12,13 +12,14 @@ failures follow the cleanup boundary that owns the callback, observer, or guard.
 ## Pool and worker lifecycle
 
 `PoolBuilder::on_lifecycle` observes group addition, worker join and exit, pool poisoning, and
-pool stop. A `PoolStopped` event follows completion of pool-tracked worker participation and
-builder initializer release. It does not join policy-owned operating-system threads.
-Pool events are notifications, not globally instantaneous barriers for all threads. In
-particular, other workers may observe and react to shutdown or poisoning through their own
-group after `PoolPoisoned` begins publication, so an already-queued task can still start before
-that worker observes the transition. `PoolStopped` occurs after that convergence has completed
-for pool-tracked worker participation.
+pool stop. Lifecycle events are eventually consistent notifications, not globally ordered barriers
+across threads; for example, `GroupAdded`, `WorkerJoined`, and `PoolStopped` are not promised to
+appear in a single global order relative to one another across groups or concurrent callers. A
+`PoolStopped` event marks the end of pool-tracked worker participation (when participating workers
+leave `Worker::run()`) and builder initializer release; it does not wait for policy-owned
+operating-system threads to exit. Similarly, other workers may observe and react to shutdown or
+poisoning through their own group after `PoolPoisoned` begins publication, so an already-queued
+task can still start before that worker observes the transition.
 
 ## Pool task observers
 

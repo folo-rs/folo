@@ -179,12 +179,23 @@ impl PoolInner {
                 self.runtime.fail_task_cleanup(payload);
             }
         });
-        // Restore the established cleanup contract: initializer destruction is contained and
-        // poisons the pool. The guard still delivers `PoolStopped` and detaches hooks if other
-        // shutdown state unwinds.
+        // Initializer destruction is contained and poisons the pool. The guard still delivers
+        // `PoolStopped` and detaches hooks if other shutdown state unwinds.
         let hooks = ShutdownHookRelease::new(&self.runtime);
         self.runtime.release_thread_init();
         drop(hooks);
+    }
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        if let Some(policy) = self.policy.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy)))
+        {
+            self.runtime.fail(payload);
+        }
+        self.runtime.release_thread_init();
+        self.runtime.release_hooks();
     }
 }
 
@@ -210,18 +221,6 @@ impl Drop for ShutdownHookRelease<'_> {
         }
 
         // Let any hook-capture destructor panic unwind naturally.
-        self.runtime.release_hooks();
-    }
-}
-
-impl Drop for PoolInner {
-    fn drop(&mut self) {
-        if let Some(policy) = self.policy.take()
-            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy)))
-        {
-            self.runtime.fail(payload);
-        }
-        self.runtime.release_thread_init();
         self.runtime.release_hooks();
     }
 }

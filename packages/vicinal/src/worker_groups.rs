@@ -874,34 +874,34 @@ mod tests {
 
     #[test]
     fn nested_selection_unwind_aborts_only_its_notifications() {
-        let group_added_count = Arc::new(AtomicU64::new(0));
+        let notified_groups = Arc::new(Mutex::new(Vec::new()));
         let pool = Pool::builder()
             .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
                 nz!(1),
                 nz!(1),
             )))
             .on_lifecycle({
-                let group_added_count = Arc::clone(&group_added_count);
+                let notified_groups = Arc::clone(&notified_groups);
                 move |event| {
-                    if let LifecycleEvent::GroupAdded(_) = event {
-                        group_added_count.fetch_add(1, Ordering::Relaxed);
+                    if let LifecycleEvent::GroupAdded(group) = event {
+                        notified_groups.lock().unwrap().push(group.group_id());
                     }
                 }
             })
             .build()
             .unwrap();
         let outer = DeferredGroupAddedGuard::enter(&pool.inner.groups).unwrap();
-        _ = pool.inner.groups.add("outer");
+        let outer_group = pool.inner.groups.add("outer");
 
         assert_panics(|| {
             let _inner = DeferredGroupAddedGuard::enter(&pool.inner.groups).unwrap();
             _ = pool.inner.groups.add("aborted");
             panic!("nested selection failed");
         });
-        assert_eq!(group_added_count.load(Ordering::Relaxed), 0);
+        assert!(notified_groups.lock().unwrap().is_empty());
 
         outer.finish();
-        assert_eq!(group_added_count.load(Ordering::Relaxed), 1);
+        assert_eq!(*notified_groups.lock().unwrap(), vec![outer_group.id()]);
     }
 
     #[test]

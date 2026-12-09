@@ -6,6 +6,11 @@ use ohno::AppError;
 use vicinal::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
 use vicinal::{Pool, TaskError};
 
+/// Measures elapsed time from observer creation or worker start to task completion.
+///
+/// When the task starts on a worker, `completed` reports elapsed time since `started`. If the task
+/// is cancelled or not admitted before starting, `completed` reports elapsed time since the
+/// observer was created during submission.
 struct TimingObserver {
     created_at: Instant,
     started_at: Option<Instant>,
@@ -20,11 +25,17 @@ impl TaskObserver for TimingObserver {
     }
 
     fn completed(self, completion: TaskCompletion) {
-        let elapsed = self.started_at.map_or_else(
-            || Instant::now().saturating_duration_since(self.created_at),
-            |started| started.elapsed(),
-        );
-        println!("task completed as {completion:?} after {elapsed:?}");
+        if let Some(started_at) = self.started_at {
+            println!(
+                "task completed as {completion:?} after {:?} since started",
+                started_at.elapsed()
+            );
+        } else {
+            println!(
+                "task completed without starting as {completion:?} after {:?} since submission",
+                self.created_at.elapsed()
+            );
+        }
     }
 }
 

@@ -3,7 +3,8 @@
 //! This module provides events for observing task scheduling and execution latencies.
 //! The metrics use per-thread event instances to minimize contention. Worker task metrics use
 //! push publishing so task execution performs no atomic metric operations. A worker publishes its
-//! accumulated task metrics when its queue becomes empty and when it exits.
+//! accumulated task metrics when its queue becomes empty, after a bounded batch of completed tasks
+//! during continuous work, and when it exits.
 
 use std::cell::RefCell;
 
@@ -29,7 +30,8 @@ thread_local! {
     /// Publishes task observations accumulated by the current worker thread.
     ///
     /// Task execution only updates thread-local observation storage. The worker loop pushes the
-    /// accumulated values when the worker becomes idle or exits.
+    /// accumulated values when the worker becomes idle, after a bounded batch of completed tasks,
+    /// or when it exits.
     static WORKER_METRICS_PUSHER: MetricsPusher = MetricsPusher::new();
 
     /// Event for observing the delay between task spawn and task execution start.

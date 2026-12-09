@@ -22,8 +22,8 @@ pub(crate) fn inspect_groups(
 
 /// An immutable observation of one captured worker group.
 ///
-/// Numeric values remain fixed after creation, but the fields are sampled independently and do
-/// not form an atomic snapshot. The policy owns the description and may change its rendered value
+/// Numeric values remain fixed after creation, but the sample is not an atomic snapshot across all
+/// fields and groups. The policy owns the description and may change its rendered value
 /// independently; formatting it through [`Self::description`] reads that value when the caller
 /// invokes [`Display`].
 pub struct GroupSample<'a> {

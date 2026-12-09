@@ -336,12 +336,15 @@ impl PoolBuilder {
         self
     }
 
-    /// Registers a factory that creates an observer for each submitted task.
+    /// Registers a factory that creates an observer for submitted tasks.
+    ///
+    /// The factory runs on the submitting thread after routing selects a worker group. Returning
+    /// [`Option::None`] opts out of observing an individual task.
     ///
     /// A callback panic is an infrastructure failure that poisons the pool. Shutdown stops
-    /// further factory invocation. The factory may remain alive while a retained [`Scheduler`]
-    /// keeps the shared pool runtime alive, and is dropped when no remaining owner needs it. A
-    /// panic when releasing its captures can propagate.
+    /// further factory invocation once observed on the submitting thread. The factory may remain
+    /// alive while a retained [`Scheduler`] keeps the shared pool runtime alive, and is dropped
+    /// when no remaining owner needs it. A panic when releasing its captures can propagate.
     ///
     /// By default, no task observer is configured. Repeated calls replace the factory.
     #[must_use]

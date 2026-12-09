@@ -367,10 +367,11 @@ fn joined_dispatch(
     group.finish();
 }
 
-/// Measures idle-pool wake latency and CPU cost because idle pools are Vicinal's primary target.
+/// Measures round-robin wake latency and CPU cost across many sparsely used worker groups.
 ///
-/// Every task round-trips through a different parked worker. After warmup, a worker sees no
-/// work for the remainder of the ring, so each wake represents genuinely idle-pool behavior.
+/// This is a complementary latency benchmark for sparse/idle-pool wake behavior; each task
+/// targets the next group in a large ring so workers typically park between turns, though the
+/// harness does not synchronize on OS-level parking.
 fn spawn_idle_round_robin(
     group: &mut BenchmarkGroup<'_, WallTime>,
     allocs: &AllocSession,

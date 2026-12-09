@@ -8,7 +8,7 @@ use crate::worker_policy::WorkerGroupId;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum TaskPriority {
-    /// Normal queue priority (`spawn` / `spawn_and_forget`).
+    /// Regular queue priority (`spawn` / `spawn_and_forget`).
     Regular,
 
     /// Urgent queue priority (`spawn_urgent` / `spawn_urgent_and_forget`).
@@ -48,7 +48,7 @@ impl<'a> TaskInfo<'a> {
         }
     }
 
-    /// Returns the name of the pool receiving this task.
+    /// Returns the configured or generated name of the pool receiving this task.
     #[must_use]
     #[inline]
     pub const fn pool_name(&self) -> &'a str {
@@ -62,7 +62,7 @@ impl<'a> TaskInfo<'a> {
         self.group_id
     }
 
-    /// Returns the queue priority selected for this task.
+    /// Returns the queue priority requested by the `Scheduler::spawn*` call.
     #[must_use]
     #[inline]
     pub const fn priority(&self) -> TaskPriority {

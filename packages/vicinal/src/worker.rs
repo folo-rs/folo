@@ -20,7 +20,7 @@ type WorkerUpdate = AssertUnwindSafe<Mutex<Box<dyn FnMut() + Send>>>;
 ///
 /// A worker reserved while [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind] runs
 /// must be run or dropped without waiting for construction to complete. Dropping an unrun
-/// reservation cancels that binding-time target.
+/// reservation cancels that binding-time reservation.
 #[must_use = "reserved workers must be run or explicitly dropped"]
 pub struct Worker {
     group: WorkerGroup,

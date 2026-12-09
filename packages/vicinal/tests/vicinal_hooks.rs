@@ -563,7 +563,7 @@ fn record_lifecycle(events: &Mutex<Vec<RecordedLifecycle>>, event: LifecycleEven
 }
 
 #[test]
-fn lifecycle_ordering_survives_pool_task_observer_redesign() {
+fn lifecycle_events_follow_pool_and_worker_transitions() {
     with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
         let initialized = Arc::new(AtomicBool::new(false));

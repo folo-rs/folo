@@ -1,5 +1,7 @@
 //! Pool-created task observers and their type-erased storage bridge.
 
+use std::marker::PhantomData;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -7,6 +9,7 @@ use pin_project::pin_project;
 use plurality::{Box as PoolBox, MultiPool, coerce};
 
 use crate::hooks::{TaskInfo, WorkerEvent};
+use crate::with_task_pool;
 
 /// Observes one task through execution or cancellation.
 ///
@@ -33,8 +36,8 @@ pub trait TaskObserver: Send + 'static {
 
 /// Implements task observation conditionally.
 ///
-/// `None` still selects the pool's hooked submission path and completes without
-/// invoking an observer method.
+/// `Some(observer)` delegates to the contained observer; `None` returns no guard and does not
+/// invoke any observer methods.
 impl<O: TaskObserver> TaskObserver for Option<O> {
     type Guard<'a> = Option<O::Guard<'a>>;
 
@@ -125,17 +128,17 @@ pub(crate) trait TaskAllocation {
     fn initialize(&mut self, observer: ErasedTaskObserverHandle);
 }
 
-/// Concrete type-erased observer factory.
+/// Concrete adapter bridging a configured observer factory to [`TaskObserverFactory`].
 pub(crate) struct TypedTaskObserverFactory<F, O> {
     factory: F,
-    _observer: std::marker::PhantomData<fn() -> O>,
+    _observer: PhantomData<fn() -> O>,
 }
 
 impl<F, O> TypedTaskObserverFactory<F, O> {
     pub(crate) fn new(factory: F) -> Self {
         Self {
             factory,
-            _observer: std::marker::PhantomData,
+            _observer: PhantomData,
         }
     }
 }
@@ -150,7 +153,7 @@ where
         info: TaskInfo<'_>,
         reservation: &mut dyn TaskAllocation,
     ) -> ErasedTaskObserverHandle {
-        let mut observer_slot = crate::with_task_pool(|pool| {
+        let mut observer_slot = with_task_pool(|pool| {
             let observer_slot = pool.alloc_uninit_box::<ObserverSlot<O>>();
             reservation.reserve(pool);
             observer_slot
@@ -170,7 +173,7 @@ where
     }
 }
 
-pub(crate) type TaskObserverHook = std::panic::AssertUnwindSafe<Arc<dyn TaskObserverFactory>>;
+pub(crate) type TaskObserverHook = AssertUnwindSafe<Arc<dyn TaskObserverFactory>>;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -100,10 +100,8 @@ pub trait BoundPolicy: Debug + Send + Sync + UnwindSafe + RefUnwindSafe + 'stati
     ///
     /// Selection may create groups or workers, but keep established routing fast. If adding a
     /// group emits [`LifecycleEvent::GroupAdded`][crate::hooks::LifecycleEvent::GroupAdded],
-    /// this method must return before waiting for that group's `WorkerJoined` event. Workers wait
-    /// for the deferred `GroupAdded` callback to finish before reporting readiness, so waiting
-    /// inside selection deadlocks. Policies that retain a
-    /// [`WorkerGroup`][crate::worker_policy::WorkerGroup] can use
+    /// this method must return before waiting for that group's `WorkerJoined` event. Policies
+    /// that retain a [`WorkerGroup`][crate::worker_policy::WorkerGroup] can use
     /// [`WorkerGroup::queue_len`][crate::worker_policy::WorkerGroup::queue_len] to observe
     /// existing backlog without counting the incoming task.
     fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId;

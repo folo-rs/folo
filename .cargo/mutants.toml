@@ -50,8 +50,8 @@ exclude_re = [
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(signal_stop|finish_failure_publication) with \(\)$',
 
     # Shutdown must drop a queued capture before waiting for the worker it releases.
-    # Skipping either drain strands that initializer; keep non-no-op mutations enabled.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace (PoolRuntime::drain_groups|drain_queue) with \(\)$',
+    # Skipping any drain helper strands that initializer; keep non-no-op mutations enabled.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace (PoolRuntime::drain_groups|collect_groups_for_drain|drain_registered_groups|drain_registered_group) with \(\)$',
 
     # Reporting shutdown before startup prevents eager workers from reaching their
     # parked-worker hooks, stranding fixtures such as eager spawn refusal.
@@ -95,11 +95,11 @@ exclude_re = [
     # Failure publication and draining release queued captures that unblock participating
     # workers. Omitting these boundaries strands those workers before cleanup can complete.
     # As with the drain exclusions above, keep all non-no-op mutations enabled.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(fail_for_submission|complete_failure) -> Option<PanicFailures> with None$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(fail_for_submission|complete_failure) -> Option<Box<dyn Any \+ Send>> with None$',
 
-    # An escaping secondary destructor panic interrupts the failure cleanup that releases
-    # blocked workers. A separate test catching that panic cannot unblock every other fixture.
-    'packages/vicinal/src/task_panic\.rs:\d+:\d+: replace discard_panic_safely with \(\)$',
+    # Skipping lazy worker startup leaves published routes without workers, stranding
+    # lazy-initialization tests with mutation watchdogs disabled.
+    'packages/vicinal/src/built_in_worker_policy\.rs:\d+:\d+: replace BoundBuiltInPolicy::start_lazy_workers with \(\)$',
 
     # Intersection excludes the new processor, producing an empty affinity mask while holding
     # its write lock. The resulting unwind poisons that lock; worker diagnostics then fail

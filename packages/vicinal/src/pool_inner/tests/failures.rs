@@ -18,7 +18,7 @@ use crate::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
 use crate::{Pool, init_task};
 
 #[test]
-fn finished_hook_of_running_task_does_not_replace_independent_failure() {
+fn completed_observer_of_running_task_does_not_replace_independent_failure() {
     with_watchdog(|| {
         let policy = TestPolicy::new(0);
         let (finished, observed) = mpsc::channel();

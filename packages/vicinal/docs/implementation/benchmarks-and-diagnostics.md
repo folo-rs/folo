@@ -12,9 +12,10 @@ The `create` cases time `PoolBuilder::build()`, including eager worker readiness
 configuration and processor-selection cloning happen outside measurement. The `first_task` cases
 build a fresh pool and acquire its scheduler outside measurement, then time regular submission
 through successful join-handle completion using the same small CPU-only task as the dispatch
-benchmarks. Task storage lives in thread-local storage ([task-storage.md](task-storage.md)) and
-reuses slots on the submitting thread across fresh pools. Result channels, and in lazy mode worker
-startup, are cold on the first task of a fresh pool.
+benchmarks. Task storage lives in thread-local storage ([task-storage.md](task-storage.md)) and reuses slots
+on the submitting thread across fresh pools; the result-channel backing storage is similarly
+thread-local and reused across fresh pools. In lazy mode, worker startup is cold on the first task
+of a fresh pool.
 
 Per-iteration batching keeps pool teardown and worker waits outside both measurements and finishes
 them before preparing another pool. Criterion warmup also uses fresh pools rather than warming

@@ -8,8 +8,8 @@ interface, not a worker-management API.
 As the caller iterates, each group is resolved individually and sampled for its participating-worker
 count, regular queue depth, urgent queue depth and cumulative admitted-task count. A yielded sample
 retains those numeric values; later observations use a new `Pool::inspect_groups()` call. The
-fields are observed independently and do not form an atomic snapshot, so concurrent activity can
-make one sample combine observations from different instants. Group descriptions remain borrowed
+sample is not an atomic snapshot across all fields and groups, so concurrent activity can make one
+sample combine observations from different instants. Group descriptions remain borrowed
 formatters. Only caller formatting invokes the policy formatter, outside queue synchronization, and
 the text can change, be empty or duplicate without affecting group identity.
 
