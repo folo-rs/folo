@@ -46,9 +46,9 @@ whatever arithmetic is most convenient.
 
 It is OK to verify that type invariants still hold in `drop()` and panic if some
 have been violated, e.g. when an item is not in a valid state to be dropped.
-However, all such assertions must be guarded with a `thread::panicking()` check
-to ensure that the panic does not occur when already unwinding for another panic
-— we do not want to double-panic as that mangles the errors.
+Do not guard these assertions with `thread::panicking()`. If the assertion panics
+during another unwind, Rust's normal double-panic behavior applies. Do not catch or
+suppress the resulting panic to avoid terminating the process.
 
 ## Panics during failure cleanup
 

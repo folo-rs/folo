@@ -72,9 +72,11 @@ pub trait WorkerPolicy: Debug + 'static {
     /// A policy can create initial groups and workers with
     /// [`WorkerGroup::add_worker`][crate::worker_policy::WorkerGroup::add_worker] and may clone
     /// the supplied [`WorkerGroups`] to support later asynchronous group creation. The builder
-    /// waits for reserved workers to finish initialization before returning a pool. Dropping
-    /// an unrun worker cancels its reservation. The policy must resolve each reservation
-    /// without waiting for pool construction to return.
+    /// waits for reserved workers to finish initialization before returning a pool. A worker
+    /// cannot begin its update callback or initialization until binding returns successfully.
+    /// Dropping an unrun worker cancels its reservation. The policy must return from binding
+    /// without waiting for worker initialization or readiness, and must run or drop each
+    /// reservation without waiting for pool construction to return.
     fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError>
     where
         Self: Sized;
@@ -96,7 +98,9 @@ pub trait BoundPolicy: Debug + Send + Sync + UnwindSafe + RefUnwindSafe + 'stati
     /// admitting the task, so selection alone does not reserve queue capacity or guarantee that
     /// the task is accepted.
     ///
-    /// Selection may create groups or workers, but keep established routing fast. Policies
+    /// Selection may create groups or workers, but keep established routing fast. If adding a
+    /// group emits [`LifecycleEvent::GroupAdded`][crate::hooks::LifecycleEvent::GroupAdded],
+    /// this method must return before waiting for that group's `WorkerJoined` event. Policies
     /// that retain a [`WorkerGroup`][crate::worker_policy::WorkerGroup] can use
     /// [`WorkerGroup::queue_len`][crate::worker_policy::WorkerGroup::queue_len] to observe
     /// existing backlog without counting the incoming task.

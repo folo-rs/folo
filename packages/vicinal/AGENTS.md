@@ -6,5 +6,6 @@ using `vicinal`. Do not special-case a built-in in the registry or worker loop. 
 needs a capability the public policy API cannot express, design it for custom policies too.
 
 Keep the distinction between queue admission, worker setup and eager construction when changing
-startup or failure handling. See [the design](docs/design.md#scheduling) and
-[the implementation guide](docs/implementation.md#affinity-and-failure-coordination).
+startup or failure handling. See
+[scheduling and lifecycle](docs/design/scheduling-and-lifecycle.md#scheduling) and
+[affinity and failure coordination](docs/implementation/worker-lifecycle.md#affinity-and-failure-coordination).

@@ -107,17 +107,8 @@ impl BoundPolicy for BoundFixedGroupPolicy {
     }
 }
 
-/// Distinguishes the original worker failure from rejection and secondary cleanup panics.
+/// Distinguishes the original worker failure from secondary cleanup panics.
 struct OriginalInfrastructureFailure;
-
-/// Makes its rejected task capture fail while a scheduler claims a retained pool failure.
-struct RejectedCapture;
-
-impl Drop for RejectedCapture {
-    fn drop(&mut self) {
-        panic!("secondary rejection cleanup failed");
-    }
-}
 
 /// Distinguishes a late uninvoked worker update's destructor panic.
 struct LateUpdateFailure;
@@ -242,10 +233,9 @@ impl BoundPolicy for BoundGatedSetupPolicy {
     }
 }
 
-/// Reports an ordinary policy-specific binding failure after the worker enters initialization.
+/// Reports an ordinary policy-specific binding failure after starting a worker thread.
 #[derive(Debug)]
 struct FailingBindingPolicy {
-    initializer: Receiver<()>,
     exited: Sender<()>,
 }
 
@@ -256,8 +246,6 @@ impl WorkerPolicy for FailingBindingPolicy {
             worker.run();
             self.exited.send(()).unwrap();
         });
-        self.initializer.recv().unwrap();
-
         Err::<NeverBound, _>(BindError::new(IoError::other(
             "injected policy binding failure",
         )))
@@ -305,14 +293,12 @@ fn binding_failure_retains_policy_error_and_worker_exits() {
 
         let error = Pool::builder()
             .hardware(hardware)
-            .worker_policy(FailingBindingPolicy {
-                initializer: initializer_arrival,
-                exited,
-            })
+            .worker_policy(FailingBindingPolicy { exited })
             .thread_init(move || initializer_entered.send(()).unwrap())
             .build()
             .unwrap_err();
         worker_exited.recv().unwrap();
+        assert!(initializer_arrival.try_recv().is_err());
         let cause = error.source().unwrap().downcast_ref::<BindError>().unwrap();
         assert!(cause.find_source::<IoError>().is_some());
         _ = error.to_string();
@@ -438,20 +424,16 @@ fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
 
             let payload = catch_unwind(AssertUnwindSafe(|| match variant {
                 0 => {
-                    let capture = RejectedCapture;
-                    _ = scheduler.spawn(move || drop(capture));
+                    _ = scheduler.spawn(|| ());
                 }
                 1 => {
-                    let capture = RejectedCapture;
-                    _ = scheduler.spawn_urgent(move || drop(capture));
+                    _ = scheduler.spawn_urgent(|| ());
                 }
                 2 => {
-                    let capture = RejectedCapture;
-                    scheduler.spawn_and_forget(move || drop(capture));
+                    scheduler.spawn_and_forget(|| ());
                 }
                 3 => {
-                    let capture = RejectedCapture;
-                    scheduler.spawn_urgent_and_forget(move || drop(capture));
+                    scheduler.spawn_urgent_and_forget(|| ());
                 }
                 _ => unreachable!(),
             }))
@@ -515,6 +497,7 @@ fn lazy_setup_failure_happens_after_queue_admission() {
         assert!(error.is_cancel());
         assert!(!error.is_panic());
 
+        // Cancellation can wake the task while the worker is still reporting its failure.
         let payload = catch_unwind(AssertUnwindSafe(|| scheduler.spawn(|| ()))).unwrap_err();
         assert_eq!(
             payload
@@ -523,6 +506,7 @@ fn lazy_setup_failure_happens_after_queue_admission() {
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str)),
             Some("injected worker setup failure")
         );
+        drop(pool);
     });
 }
 

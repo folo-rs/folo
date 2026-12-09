@@ -43,9 +43,6 @@ pub(crate) fn exercise(capture: &TracingCapture) {
     exercise_live_description(capture);
 
     exercise_payload_destruction();
-    assert!(capture.snapshot().iter().any(|entry| {
-        entry.contains("payload destruction failed") && entry.contains("vicinal::task:")
-    }));
 }
 
 /// Formats the current value of policy state without allocating or freezing a description.

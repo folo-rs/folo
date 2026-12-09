@@ -1,42 +1,39 @@
 //! Pool-wide terminal state shared by every policy-created worker group.
 
 use std::any::Any;
-use std::collections::VecDeque;
 use std::mem::replace;
 use std::ops::ControlFlow;
-#[cfg(test)]
-use std::panic::panic_any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Result as ThreadResult;
 
-use events_once::EventLake;
 use tracing::error;
 
+use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook};
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState,
-    extract_panic_message,
-};
+use crate::worker_policy::WorkerGroupId;
+use crate::{NEVER_POISONED, ThreadInit, WorkerGroupState, extract_panic_message};
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
 /// It is shared by the pool, schedulers and every policy-created worker. Ref:
-/// docs/implementation.md, "Ownership and coordination" and "Affinity and failure coordination".
+/// docs/implementation/ownership-and-coordination.md and docs/implementation/worker-lifecycle.md.
 pub(crate) struct PoolRuntime {
     pool_id: u64,
     pool_name: Arc<str>,
+    task_dispatch: Option<crate::TaskDispatch>,
     // Failed construction must release the callback on the builder, even while
     // a departed policy thread still owns a runtime handle.
     thread_init: Mutex<Option<Arc<ThreadInit>>>,
-    shutdown: AtomicBool,
+    hooks: PoolHooks,
+    // The first stop request decides whether workers leaving the loop are cleaning up poison
+    // or ordinary shutdown. A later failure must not reclassify a clean stop.
+    shutdown: OnceLock<StopReason>,
     poisoned: AtomicBool,
     groups: Mutex<Vec<RegisteredGroup>>,
     workers: Mutex<WorkerLifecycle>,
@@ -47,8 +44,21 @@ pub(crate) struct PoolRuntime {
     // Signals the fixture while a live reservation still holds the builder at the wait.
     #[cfg(test)]
     pub(crate) before_binding_wait: OnceLock<Sender<()>>,
+    // Signals that a worker is registered and is about to wait for binding to finish.
+    #[cfg(test)]
+    pub(crate) before_worker_binding_wait: OnceLock<Sender<()>>,
+    #[cfg(test)]
+    // Lets a publishing policy thread finish once construction reaches the publication barrier.
+    pub(crate) before_build_failure_wait: OnceLock<Sender<()>>,
+    #[cfg(test)]
+    before_group_registration: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
+    // Pauses after reporting cleanup and before ending publication.
+    pub(crate) before_failure_publication_finish:
+        OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     failure: Mutex<FailureState>,
-    pub(crate) result_channel_pool: EventLake,
+    // Only construction waits for a publisher; reentrant submissions must never wait on it.
+    failure_published: Condvar,
 }
 
 impl PoolRuntime {
@@ -56,12 +66,20 @@ impl PoolRuntime {
         pool_id: u64,
         pool_name: String,
         thread_init: Option<ThreadInit>,
+        mut hooks: PoolHooksConfig,
     ) -> Arc<Self> {
+        let pool_name = Arc::from(pool_name);
+        let task_dispatch = hooks
+            .task
+            .take()
+            .map(|factory| crate::TaskDispatch::new(Arc::clone(&pool_name), factory));
         Arc::new(Self {
             pool_id,
-            pool_name: Arc::from(pool_name),
+            pool_name,
+            task_dispatch,
             thread_init: Mutex::new(thread_init.map(Arc::new)),
-            shutdown: AtomicBool::new(false),
+            hooks: PoolHooks::new(hooks),
+            shutdown: OnceLock::new(),
             poisoned: AtomicBool::new(false),
             groups: Mutex::new(Vec::new()),
             workers: Mutex::new(WorkerLifecycle::default()),
@@ -70,8 +88,16 @@ impl PoolRuntime {
             before_worker_wait: OnceLock::new(),
             #[cfg(test)]
             before_binding_wait: OnceLock::new(),
+            #[cfg(test)]
+            before_worker_binding_wait: OnceLock::new(),
+            #[cfg(test)]
+            before_build_failure_wait: OnceLock::new(),
+            #[cfg(test)]
+            before_group_registration: OnceLock::new(),
+            #[cfg(test)]
+            before_failure_publication_finish: OnceLock::new(),
             failure: Mutex::new(FailureState::Vacant),
-            result_channel_pool: EventLake::new(),
+            failure_published: Condvar::new(),
         })
     }
 
@@ -95,15 +121,48 @@ impl PoolRuntime {
     pub(crate) fn release_thread_init(&self) {
         let callback = self.thread_init.lock().expect(NEVER_POISONED).take();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(callback))) {
-            self.fail(PanicFailures::new(payload));
+            self.fail(payload);
         }
+    }
+
+    /// Keeps the group notification callback alive until its failure is published.
+    pub(crate) fn retain_group_added_hook(&self) -> Option<RetainedLifecycleHook> {
+        self.hooks.retain_lifecycle_hook()
+    }
+
+    pub(crate) fn notify_worker_joined(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_joined(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_worker_left(&self, group_id: WorkerGroupId) {
+        self.hooks.notify_worker_left(&self.pool_name, group_id);
+    }
+
+    pub(crate) fn notify_pool_stopped(&self) {
+        self.hooks.notify_pool_stopped(&self.pool_name);
+    }
+
+    /// Detaches pool and group hook ownership after terminal task cleanup.
+    pub(crate) fn release_hooks(&self) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.hooks.release(&self.pool_name);
+        })) {
+            self.fail(payload);
+        }
+    }
+
+    pub(crate) fn has_lifecycle_hook(&self) -> bool {
+        self.hooks.has_lifecycle()
+    }
+
+    pub(crate) fn task_dispatch(&self) -> Option<&crate::TaskDispatch> {
+        self.task_dispatch.as_ref()
     }
 
     // A false shutdown predicate prevents workers from leaving their terminal-state wait.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn is_shutdown(&self) -> bool {
-        // Acquisition observes terminal state published by stop_workers.
-        self.shutdown.load(Ordering::Acquire)
+        self.shutdown.get().is_some()
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -114,7 +173,11 @@ impl PoolRuntime {
 
     // Omitting terminal registration strands participating workers outside shutdown scans.
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn register_group(&self, group: &Arc<WorkerGroupState>) {
+    pub(crate) fn register_group(self: &Arc<Self>, group: &Arc<WorkerGroupState>) {
+        #[cfg(test)]
+        if let Some(before_registration) = self.before_group_registration.get() {
+            before_registration();
+        }
         let mut groups = self.groups.lock().expect(NEVER_POISONED);
         if self.is_poisoned() {
             drop(groups);
@@ -125,8 +188,24 @@ impl PoolRuntime {
             state: Arc::clone(group),
         });
         if self.is_shutdown() {
+            // A group can finish snapshot construction just after shutdown release inspected the
+            // registry. Signal that late group before exposing it to workers.
             group.signal_shutdown();
         }
+        drop(groups);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_group_registration(
+        &self,
+        observe: impl Fn() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) {
+        assert!(
+            self.before_group_registration
+                .set(Box::new(observe))
+                .is_ok(),
+            "registration observation is installed once"
+        );
     }
 
     pub(crate) fn begin_worker(&self) -> ControlFlow<()> {
@@ -179,16 +258,39 @@ impl PoolRuntime {
         self.workers_changed.notify_all();
     }
 
-    /// Stops assigning newly reserved workers to the completed binding phase.
+    /// Releases workers to initialize after binding has finished.
     pub(crate) fn end_worker_binding(&self) {
-        self.workers.lock().expect(NEVER_POISONED).binding = false;
+        let mut workers = self.workers.lock().expect(NEVER_POISONED);
+        workers.binding = false;
+        self.workers_changed.notify_all();
     }
 
-    /// Waits for binding-time worker reservations to resolve unless the pool is poisoned.
+    /// Holds registered workers until binding finishes or shutdown interrupts it.
+    // A mutated wait predicate can leave a registered worker asleep after the final binding or
+    // shutdown notification. No later event can distinguish that from a slow worker without
+    // using a timeout, and construction then waits indefinitely for its participation to end.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn wait_for_worker_binding(&self) -> ControlFlow<()> {
+        let mut workers = self.workers.lock().expect(NEVER_POISONED);
+        while workers.binding && !self.is_shutdown() {
+            #[cfg(test)]
+            if let Some(waiting) = self.before_worker_binding_wait.get() {
+                _ = waiting.send(());
+            }
+            workers = self.workers_changed.wait(workers).expect(NEVER_POISONED);
+        }
+        if self.is_shutdown() || self.is_poisoned() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Waits for binding-time worker reservations unless startup has stopped.
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn wait_for_binding_workers(&self) {
         let mut workers = self.workers.lock().expect(NEVER_POISONED);
-        while workers.binding_workers != 0 && !self.is_poisoned() {
+        while workers.binding_workers != 0 && !self.is_shutdown() && !self.is_poisoned() {
             #[cfg(test)]
             if let Some(waiting) = self.before_binding_wait.get() {
                 // Holding the mutex ensures cancellation cannot overtake the wait.
@@ -214,9 +316,37 @@ impl PoolRuntime {
     #[cfg_attr(test, mutants::skip)]
     /// Publishes pool shutdown and wakes every registered group to leave its worker loop.
     pub(crate) fn stop_workers(&self) {
-        // Release publishes the pool-wide terminal transition before the per-group wakeups.
+        self.signal_stop(StopReason::Shutdown);
+    }
+
+    /// Returns the reason for an observed stop, not whether the pool has since been poisoned.
+    pub(crate) fn stopped_for_failure(&self) -> bool {
+        matches!(self.shutdown.get(), Some(StopReason::Failure))
+    }
+
+    /// Returns whether this runtime still owns the failure that stopped the pool.
+    pub(crate) fn has_retained_selected_failure(&self) -> bool {
+        if !self.stopped_for_failure() {
+            return false;
+        }
+
+        matches!(
+            *self.failure.lock().expect(NEVER_POISONED),
+            FailureState::Publishing(_) | FailureState::Retained(_)
+        )
+    }
+
+    fn signal_stop(&self, reason: StopReason) {
+        // Publish the stop reason before waking any worker. Registration uses this same lock,
+        // so every group either receives this signal or observes the stop during registration.
         let groups = self.groups.lock().expect(NEVER_POISONED);
-        self.shutdown.store(true, Ordering::Release);
+        {
+            // Serialize stop publication with the worker's predicate check and wait. Otherwise
+            // the notification could precede the wait and leave a binding worker stranded.
+            let _workers = self.workers.lock().expect(NEVER_POISONED);
+            _ = self.shutdown.set(reason);
+            self.workers_changed.notify_all();
+        }
 
         for group in groups.iter() {
             group.state.signal_shutdown();
@@ -228,7 +358,6 @@ impl PoolRuntime {
                     .mark_startup_failed_if_started(self.is_poisoned());
             }
         }
-        self.workers_changed.notify_all();
     }
 
     #[cfg(test)]
@@ -258,150 +387,228 @@ impl PoolRuntime {
         self.workers.lock().expect(NEVER_POISONED).active
     }
 
-    /// Retains the original worker failure and reports later failures as secondary.
+    /// Returns whether this boundary published the first failure.
     ///
-    /// Ref: docs/implementation.md, "Affinity and failure coordination".
-    pub(crate) fn fail(&self, failures: PanicFailures) {
-        let (message, secondary) = {
+    /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
+    pub(crate) fn fail(&self, payload: Box<dyn Any + Send>) -> bool {
+        let (message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
-            match &mut *failure {
-                FailureState::Vacant => {
-                    let message = extract_panic_message(failures.primary());
-                    *failure = FailureState::Retained(failures);
-                    // Publication and permanent admission rejection become one decision for
-                    // submissions and reentrant cleanup. Tracing runs only after this release.
-                    self.poisoned.store(true, Ordering::Release);
-                    (Some(message), None)
-                }
-                FailureState::Retained(_) => (None, Some(failures)),
-                FailureState::Unavailable => {
-                    drop(failure);
-                    (None, Some(failures))
-                }
+            if !matches!(*failure, FailureState::Vacant) {
+                drop(failure);
+                self.report_secondary_failure(payload);
+                return false;
             }
+            let message = extract_panic_message(&payload);
+            // Reserve the hook before publishing poison so shutdown cannot detach it before
+            // reporting. Release the lock before any diagnostic or callback can reenter.
+            let lifecycle_hook = self.hooks.retain_lifecycle_hook();
+            *failure = FailureState::Publishing(Some(payload));
+            self.poisoned.store(true, Ordering::Release);
+            (message, lifecycle_hook)
         };
 
-        if let Some(secondary) = secondary {
-            self.report_secondary_failure(secondary);
-            return;
+        // Ensure publication transitions out of `Publishing` even if cleanup reporting unwinds,
+        // so `take_build_failure` cannot block indefinitely waiting for a departed publisher.
+        let _finish_publication = FinishFailurePublicationGuard(self);
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.complete_failure(&message, lifecycle_hook.as_ref());
+        })) {
+            self.report_secondary_failure(payload);
         }
+        drop(lifecycle_hook);
+        true
+    }
 
-        let Some(message) = message else {
-            return;
+    /// Reserves the first callback failure without completing publication.
+    ///
+    /// The caller has invoked a terminal callback and must run any remaining terminal hook while
+    /// admission is already closed. Submissions can claim the panic before reporting finishes.
+    pub(crate) fn reserve_callback_failure(
+        &self,
+        payload: Box<dyn Any + Send>,
+    ) -> Result<ReservedCallbackFailure<'_>, Box<dyn Any + Send>> {
+        let (lifecycle_hook, message) = {
+            let mut failure = self.failure.lock().expect(NEVER_POISONED);
+            if !matches!(*failure, FailureState::Vacant) {
+                return Err(payload);
+            }
+
+            let lifecycle_hook = self.hooks.retain_lifecycle_hook();
+            let message = extract_panic_message(&payload);
+            *failure = FailureState::Publishing(Some(payload));
+            self.poisoned.store(true, Ordering::Release);
+            (lifecycle_hook, message)
         };
+        // The terminal callback that reserved this failure still needs to finish running its
+        // remaining hooks. Stop workers now so another worker cannot take queued work while that
+        // callback is blocked.
+        self.signal_stop(StopReason::Failure);
 
-        if let Some(cleanup) = self.complete_failure(&message) {
-            self.report_secondary_failure(cleanup);
-        }
+        Ok(ReservedCallbackFailure {
+            runtime: self,
+            lifecycle_hook,
+            message,
+            finished: false,
+        })
+    }
+
+    /// Reports a later hook failure without replacing the first cause.
+    pub(crate) fn fail_cleanup_hook(&self, payload: Box<dyn Any + Send>) -> bool {
+        self.fail(payload)
+    }
+
+    /// Reports task cleanup failures without replacing an earlier failure.
+    pub(crate) fn fail_task_cleanup(&self, payload: Box<dyn Any + Send>) -> bool {
+        self.fail(payload)
     }
 
     /// Publishes a failure whose submitting thread owns the payload through diagnostic reentry.
     ///
     /// Only first publication performs diagnostics. An already-retained infrastructure panic
-    /// remains primary; a new submission panic joins the owned secondary payloads.
+    /// remains primary; a new submission panic is reported separately.
     pub(crate) fn fail_for_submission(
         &self,
         payload: Box<dyn Any + Send>,
-    ) -> Option<PanicFailures> {
-        let (mut failures, message) = {
+    ) -> Option<Box<dyn Any + Send>> {
+        let (claimed, message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
                 FailureState::Vacant => {
-                    let failures = PanicFailures::new(payload);
-                    let message = extract_panic_message(failures.primary());
+                    let message = extract_panic_message(&payload);
+                    // Reserve the lifecycle hook before publishing poison so concurrent shutdown
+                    // cannot detach the hook before `complete_failure` delivers `PoolPoisoned`.
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook();
                     self.poisoned.store(true, Ordering::Release);
-                    (failures, Some(message))
+                    (payload, Some(message), lifecycle_hook)
                 }
-                FailureState::Retained(mut retained) => {
-                    retained.append(PanicFailures::new(payload));
-                    (retained, None)
+                FailureState::Retained(retained) => {
+                    drop(failure);
+                    self.report_secondary_failure(payload);
+                    (retained, None, None)
+                }
+                FailureState::Publishing(mut publishing) => {
+                    let retained = publishing.take();
+                    *failure = FailureState::Publishing(publishing);
+                    drop(failure);
+                    self.report_secondary_failure(payload);
+                    return retained;
                 }
                 FailureState::Unavailable => {
                     drop(failure);
-                    self.report_secondary_failure(PanicFailures::new(payload));
+                    self.report_secondary_failure(payload);
                     return None;
                 }
             }
         };
 
-        if let Some(message) = message
-            && let Some(cleanup) = self.complete_failure(&message)
-        {
-            failures.append(cleanup);
+        if let Some(message) = message {
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| {
+                self.complete_failure(&message, lifecycle_hook.as_ref());
+            })) {
+                self.report_secondary_failure(secondary);
+            }
+            drop(lifecycle_hook);
         }
 
-        Some(failures)
+        Some(claimed)
     }
 
-    /// Reports first publication and drains queues without disposing of caught payloads.
-    fn complete_failure(&self, message: &str) -> Option<PanicFailures> {
+    /// Completes reporting without changing ownership of the first failure.
+    fn finish_failure_publication(&self) {
+        #[cfg(test)]
+        if let Some(before_finish) = self.before_failure_publication_finish.get() {
+            before_finish();
+        }
+
+        // The publishing state persists after a submission claims the payload so construction
+        // can still wait for reporting. No payload destructor runs while holding this lock.
+        let mut failure = self.failure.lock().expect(NEVER_POISONED);
+        let FailureState::Publishing(retained) = replace(&mut *failure, FailureState::Unavailable)
+        else {
+            unreachable!("the first failure remains publishing until reporting finishes");
+        };
+        if let Some(retained) = retained {
+            *failure = FailureState::Retained(retained);
+        }
+        self.failure_published.notify_all();
+    }
+
+    /// Reports first publication and drains queues.
+    fn complete_failure(&self, message: &str, lifecycle_hook: Option<&RetainedLifecycleHook>) {
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
-        self.stop_workers();
-        let mut failures = catch_unwind(AssertUnwindSafe(|| {
-            error!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.pool_id,
-                message,
-                "worker pool infrastructure failed"
-            );
-        }))
-        .err()
-        .map(PanicFailures::new);
+        self.signal_stop(StopReason::Failure);
+        error!(
+            target: POOL_LOG_TARGET,
+            pool_id = self.pool_id,
+            message,
+            "worker pool infrastructure failed"
+        );
         self.drain_groups(|result| {
             if let Err(payload) = result {
                 let message = extract_panic_message(&payload);
-                let mut cleanup = PanicFailures::new(payload);
-                cleanup.record_diagnostic(|| {
-                    error!(message, "failure during worker pool cleanup");
-                });
-                PanicFailures::accumulate(&mut failures, cleanup);
+                error!(message, "failure during worker pool cleanup");
             }
         });
-        failures
+        // Emit `PoolPoisoned` after terminal state is published and queues are drained,
+        // outside all locks.
+        if let Some(hook) = lifecycle_hook {
+            hook.notify_pool_poisoned(&self.pool_name);
+        }
     }
 
     /// Reports a secondary failure without replacing or re-panicking the retained cause.
-    // A no-op still safely disposes of `failures`. Only its diagnostic disappears; the
+    // A no-op still drops `payload`. Only its diagnostic disappears; the
     // process-isolated tracing integration target, not library mutation tests, observes it.
     #[cfg_attr(test, mutants::skip)]
-    fn report_secondary_failure(&self, mut failures: PanicFailures) {
-        let message = extract_panic_message(failures.primary());
-        failures.record_diagnostic(|| {
+    fn report_secondary_failure(&self, payload: Box<dyn Any + Send>) {
+        let message = extract_panic_message(&payload);
+        _ = catch_unwind(AssertUnwindSafe(|| {
             trace_secondary_failure(self.pool_id, &message);
-        });
+        }));
+        drop(payload);
     }
 
     /// Drains every registered queue outside the registry lock after terminal publication.
     pub(crate) fn drain_groups(&self, mut record_failure: impl FnMut(ThreadResult<()>)) {
-        let groups = self
-            .groups
+        let groups = self.collect_groups_for_drain();
+        drain_registered_groups(self, groups, &mut record_failure);
+    }
+
+    fn collect_groups_for_drain(&self) -> Vec<Arc<WorkerGroupState>> {
+        self.groups
             .lock()
             .expect(NEVER_POISONED)
             .iter()
             .map(|group| Arc::clone(&group.state))
-            .collect::<Vec<_>>();
-        for group in groups {
-            drain_queue(&group.urgent_queue, &mut record_failure);
-            drain_queue(&group.regular_queue, &mut record_failure);
-        }
+            .collect()
     }
 
     /// Transfers a runtime-retained failure exactly once to the next scheduler submission.
     ///
     /// An unavailable submission-owned payload remains unavailable so reentrant shutdown
     /// cannot consume it.
-    pub(crate) fn take_failure(&self) -> Option<PanicFailures> {
+    pub(crate) fn take_failure(&self) -> Option<Box<dyn Any + Send>> {
         let mut failure = self.failure.lock().expect(NEVER_POISONED);
-        match replace(&mut *failure, FailureState::Unavailable) {
-            FailureState::Retained(failures) => Some(failures),
-            FailureState::Vacant => {
-                *failure = FailureState::Vacant;
-                None
-            }
-            FailureState::Unavailable => None,
-        }
+        failure.take_retained()
+    }
+
+    /// Claims a build failure after its publisher finishes reporting, even when a policy
+    /// registers groups on a thread that never participates as a worker.
+    pub(crate) fn take_build_failure(&self) -> Option<Box<dyn Any + Send>> {
+        let failure = self.failure.lock().expect(NEVER_POISONED);
+        self.failure_published
+            .wait_while(failure, |state| {
+                let publishing = matches!(state, FailureState::Publishing(_));
+                #[cfg(test)]
+                if publishing && let Some(waiting) = self.before_build_failure_wait.get() {
+                    _ = waiting.send(());
+                }
+                publishing
+            })
+            .expect(NEVER_POISONED)
+            .take_retained()
     }
 }
 
@@ -415,13 +622,78 @@ struct RegisteredGroup {
 
 /// Tracks which boundary owns propagation of infrastructure and incidental failures.
 ///
-/// The retained owner keeps the first payload primary and later failures secondary. Ownership
+/// Once a payload is recorded in the poison slot, later failures never overwrite it. Ownership
 /// stays explicit so a worker, submission and later cleanup cannot consume the same payload
 /// concurrently.
 enum FailureState {
     Vacant,
-    Retained(PanicFailures),
+    Retained(Box<dyn Any + Send>),
+    Publishing(Option<Box<dyn Any + Send>>),
     Unavailable,
+}
+
+/// Finalizes failure publication on drop so waiters never block on a departed publisher.
+struct FinishFailurePublicationGuard<'a>(&'a PoolRuntime);
+
+impl Drop for FinishFailurePublicationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_failure_publication();
+    }
+}
+
+/// Owns lifecycle-hook delivery between callback-failure reservation and publication.
+pub(crate) struct ReservedCallbackFailure<'a> {
+    runtime: &'a PoolRuntime,
+    lifecycle_hook: Option<RetainedLifecycleHook>,
+    message: String,
+    finished: bool,
+}
+
+impl ReservedCallbackFailure<'_> {
+    /// Reports a later terminal callback panic and completes failure publication.
+    pub(crate) fn finish(mut self, later_failure: Option<Box<dyn Any + Send>>) {
+        if let Some(payload) = later_failure {
+            _ = self.runtime.fail_cleanup_hook(payload);
+        }
+
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime
+                .complete_failure(&self.message, self.lifecycle_hook.as_ref());
+        })) {
+            self.runtime.report_secondary_failure(payload);
+        }
+        self.finished = true;
+        self.runtime.finish_failure_publication();
+        drop(self.lifecycle_hook.take());
+    }
+}
+
+impl Drop for ReservedCallbackFailure<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.runtime.finish_failure_publication();
+        }
+    }
+}
+
+impl FailureState {
+    /// Transfers the first cause even while its publisher is still running callbacks.
+    fn take_retained(&mut self) -> Option<Box<dyn Any + Send>> {
+        match self {
+            Self::Publishing(payload) => payload.take(),
+            Self::Retained(_) => match replace(self, Self::Unavailable) {
+                Self::Retained(payload) => Some(payload),
+                _ => unreachable!("the retained state was just observed"),
+            },
+            Self::Vacant | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Identifies the request that actually stopped workers, independently of subsequent failures.
+enum StopReason {
+    Shutdown,
+    Failure,
 }
 
 /// Counts live participation and outstanding binding targets for shutdown barriers.
@@ -435,17 +707,33 @@ struct WorkerLifecycle {
     binding_workers: usize,
 }
 
-fn drain_queue(
-    queue: &Mutex<VecDeque<ErasedTaskHandle>>,
+fn drain_registered_group(
+    runtime: &PoolRuntime,
+    group: &WorkerGroupState,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
+    // Pop one task at a time so remaining queued tasks stay visible if a task's cancellation or
+    // destructor reentrantly triggers shutdown.
     loop {
-        let task = queue.lock().expect(NEVER_POISONED).pop_front();
-        let Some(task) = task else {
-            return;
+        let Some((mut task, _urgent)) = group.queues.lock().expect(NEVER_POISONED).pop() else {
+            break;
         };
+        // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
+        // invoked while another destructor is unwinding.
+        let result = catch_unwind(AssertUnwindSafe(|| task.as_pin_mut().cancel(runtime)));
+        record_failure(result);
+        let result = catch_unwind(AssertUnwindSafe(|| drop(task)));
+        record_failure(result);
+    }
+}
 
-        record_failure(catch_unwind(AssertUnwindSafe(|| drop(task))));
+fn drain_registered_groups(
+    runtime: &PoolRuntime,
+    groups: Vec<Arc<WorkerGroupState>>,
+    record_failure: &mut impl FnMut(ThreadResult<()>),
+) {
+    for group in groups {
+        drain_registered_group(runtime, &group, record_failure);
     }
 }
 
@@ -465,8 +753,11 @@ fn trace_secondary_failure(pool_id: u64, message: &str) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::Any;
+    use std::panic::panic_any;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use std::thread::spawn;
 
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
@@ -512,7 +803,7 @@ mod tests {
 
     #[test]
     fn ending_worker_binding_rejects_later_reservations() {
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
 
         runtime.begin_worker_binding();
         assert!(runtime.reserve_binding_worker());
@@ -527,7 +818,7 @@ mod tests {
         /// Identifies the original infrastructure payload before diagnostics run.
         struct OriginalFailure;
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
         let state_was_ready = Arc::new(AtomicBool::new(false));
         let subscriber = InspectingSubscriber {
             runtime: Arc::clone(&runtime),
@@ -536,14 +827,13 @@ mod tests {
 
         with_default(subscriber, || {
             let failure: Box<dyn Any + Send> = Box::new(OriginalFailure);
-            runtime.fail(PanicFailures::new(failure));
+            runtime.fail(failure);
         });
 
         assert!(state_was_ready.load(Ordering::Relaxed));
         let failure = runtime
             .take_failure()
-            .expect("the infrastructure failure remains claimable")
-            .into_primary();
+            .expect("the infrastructure failure remains claimable");
         assert!(failure.is::<OriginalFailure>());
     }
 
@@ -557,16 +847,14 @@ mod tests {
             }
         }
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
-        runtime.fail(PanicFailures::new(Box::new("primary")));
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        runtime.fail(Box::new("primary"));
         let drops = Arc::new(AtomicUsize::new(0));
 
-        runtime.fail(PanicFailures::new(Box::new(SecondaryPayload(Arc::clone(
-            &drops,
-        )))));
+        runtime.fail(Box::new(SecondaryPayload(Arc::clone(&drops))));
 
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        let failure = runtime.take_failure().unwrap().into_primary();
+        let failure = runtime.take_failure().unwrap();
         assert_eq!(failure.downcast_ref::<&str>(), Some(&"primary"));
     }
 
@@ -587,15 +875,77 @@ mod tests {
             }
         }
 
-        let runtime = PoolRuntime::new(1, "test".to_string(), None);
-        runtime.fail(PanicFailures::new(Box::new("primary")));
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        runtime.fail(Box::new("primary"));
         let unlocked = Arc::new(AtomicBool::new(false));
-        let failures = runtime.fail_for_submission(Box::new(ReentrantPayload {
+        let later = ReentrantPayload {
             runtime: Arc::clone(&runtime),
             unlocked: Arc::clone(&unlocked),
-        }));
-        drop(failures);
+        };
+        let failure = runtime.fail_for_submission(Box::new(later));
 
+        // An independent submission hook failure neither replaces the worker cause nor
+        // holds its lock while disposing of the secondary payload.
+        assert_eq!(failure.unwrap().downcast_ref::<&str>(), Some(&"primary"));
         assert!(unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn publishing_failure_is_claimable_before_cleanup_finishes() {
+        testing::with_watchdog(check_publishing_failure_ownership);
+    }
+
+    fn check_publishing_failure_ownership() {
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        let (entered, arrival) = channel();
+        // Only the publishing thread owns the sender. If publication skips its checkpoint
+        // or the thread unwinds, the receiver disconnects instead of awaiting a timeout.
+        let entered = Arc::new(entered);
+        let checkpoint = Arc::downgrade(&entered);
+        let (release, wait) = channel();
+        let wait = Mutex::new(wait);
+        runtime
+            .before_failure_publication_finish
+            .set(Box::new(move || {
+                checkpoint.upgrade().unwrap().send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }))
+            .unwrap_or_else(|_| panic!("the publication pause is installed once"));
+
+        let publisher = spawn({
+            let runtime = Arc::clone(&runtime);
+            move || {
+                runtime.fail(Box::new("primary"));
+                drop(entered);
+            }
+        });
+        arrival.recv().unwrap();
+        runtime.fail(Box::new("unrelated observer"));
+        let failure = runtime
+            .take_failure()
+            .expect("the original cause is claimable during publication");
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"primary"));
+        assert!(runtime.take_failure().is_none());
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+        assert!(runtime.take_failure().is_none());
+    }
+
+    #[test]
+    fn unclaimed_failure_is_dropped_with_runtime() {
+        struct Payload(Arc<AtomicUsize>);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
+        runtime.fail(Box::new(Payload(Arc::clone(&drops))));
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(runtime);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

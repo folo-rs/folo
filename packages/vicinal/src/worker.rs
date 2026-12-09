@@ -19,8 +19,8 @@ type WorkerUpdate = AssertUnwindSafe<Mutex<Box<dyn FnMut() + Send>>>;
 /// barriers. The policy retains ownership of thread creation and joining outside this API.
 ///
 /// A worker reserved while [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind] runs
-/// must be run or dropped before binding completes so construction can establish whether every
-/// selected worker initialized. Dropping an unrun reservation cancels that binding-time target.
+/// must be run or dropped without waiting for construction to complete. Dropping an unrun
+/// reservation cancels that binding-time reservation.
 #[must_use = "reserved workers must be run or explicitly dropped"]
 pub struct Worker {
     group: WorkerGroup,
@@ -39,7 +39,7 @@ impl Worker {
 
     /// Runs a policy-owned state refresh before initialization and at update boundaries.
     ///
-    /// The callback first runs when this worker enters [`run`][Self::run], before the pool's
+    /// The callback first runs during [`run`][Self::run], before the pool's
     /// initialization callback. The policy calls [`WorkerGroup::enqueue_update`] after changing
     /// shared state to request another invocation before the worker starts another task.
     pub fn on_update(mut self, update: impl FnMut() + Send + 'static) -> Self {
@@ -53,6 +53,9 @@ impl Worker {
     /// worker leaves during shutdown or after an infrastructure failure. If configured through
     /// [`on_update`][Self::on_update], the initial policy callback runs on this thread before the
     /// pool's initialization callback. The policy must call this method at most once.
+    /// While policy binding is in progress, this method waits for binding to return before
+    /// running the update or initialization callback. A policy must not call it synchronously
+    /// from binding or wait there for worker initialization.
     pub fn run(self) {
         let Self {
             group,

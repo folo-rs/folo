@@ -1,201 +1,123 @@
-//! Scheduler for spawning tasks on the worker pool.
+//! Scheduler for spawning tasks on a worker pool.
 
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::sync::Arc;
 
 use tracing::trace;
 
+use crate::hooks::{TaskAllocation, TaskInfo, TaskPriority};
 use crate::metrics::CLOCK;
-use crate::pool_inner::{POOL_LOG_TARGET, SubmissionFailure};
+use crate::pool_inner::{AdmissionOutcome, POOL_LOG_TARGET, SubmissionFailure};
+use crate::worker_policy::WorkerGroupId;
 use crate::{
-    ErasedTaskHandle, JoinHandle, NEVER_POISONED, PoolInner, VicinalTask, WorkerGroupState,
-    cancel_joined_task, init_task, wrap_task, wrap_task_and_forget,
+    ErasedTaskHandle, ForgetReservation, JoinHandle, JoinedReservation, PoolInner,
+    TaskAdmissionTracking, TaskDispatch, TaskResult, VicinalTask, WorkerGroupState,
+    cancel_joined_task, init_task, rent_result_channel, wrap_task, wrap_task_and_forget,
 };
 
-/// A handle for spawning tasks on a [`Pool`][crate::Pool].
+/// A clonable handle for spawning tasks on a pool.
 ///
-/// Submissions that reach [routing][crate::worker_policy::BoundPolicy::select_group] use the
-/// [`BoundPolicy`][crate::worker_policy::BoundPolicy] to choose a group before admission.
-/// Submissions that observe clean shutdown before routing skip policy selection and do not
-/// enter the pool. Selection does not guarantee admission.
-/// The built-in policies select a worker group for the submitting processor, its memory region,
-/// or the whole system. A shared group's affinity includes its eagerly selected processors and
-/// each submitting processor for which the policy selects that group.
-/// Tasks execute synchronously and must preserve worker affinity.
-///
-/// # Cloning
-///
-/// Schedulers are cheaply cloneable and can be shared across threads. All clones
-/// submit work to the same pool.
-///
-/// # Lifetime
-///
-/// Scheduler clones do not keep worker threads running after their [`Pool`][crate::Pool]
-/// is dropped. Submissions after clean shutdown are cancelled without execution. Joined tasks
-/// retain their captures for recovery through
-/// [`TaskError::into_body()`][crate::TaskError::into_body]. Fire-and-forget tasks release their
-/// captures before returning.
-///
-/// # Worker failures
-///
-/// Infrastructure failures, including thread creation, initialization and affinity setup or
-/// refresh, are logged and stop the entire pool. Queued joined tasks are cancelled recoverably;
-/// queued fire-and-forget tasks release their captures. Executing tasks may finish.
-/// The pool becomes permanently poisoned: every subsequent submission panics synchronously,
-/// including through retained schedulers after the pool is dropped.
-///
-/// The failure site emits an error event immediately. The first submission to claim the retained
-/// failure resumes the original panic payload; later submissions panic with a generic message.
-/// This exactly-once claim remains available after the pool owner is dropped. A worker-side
-/// failure can therefore occur after the triggering submission returns without changing that
-/// call's result. Task panics retain their separate joined/fire-and-forget behavior and do not
-/// poison the pool.
-///
-/// # Example
-///
-/// ```rust
-/// # use std::error::Error;
-/// use vicinal::Pool;
-/// # use futures::executor::block_on;
-///
-/// # block_on(async {
-/// let pool = Pool::new();
-/// let scheduler = pool.scheduler();
-///
-/// // Spawn from the main thread.
-/// let handle1 = scheduler.spawn(|| "hello");
-///
-/// // Clone and use in another context.
-/// let scheduler2 = scheduler.clone();
-/// let handle2 = scheduler.spawn(move || scheduler2.spawn(|| "nested"));
-///
-/// assert_eq!(handle1.await?, "hello");
-/// assert_eq!(handle2.await?.await?, "nested");
-/// # Ok::<(), Box<dyn Error>>(())
-/// # }).unwrap();
-/// ```
+/// Submissions observe the pool's terminal state during admission. Shutdown and poisoning are
+/// eventually consistent across workers: after either transition starts, a worker that has not
+/// yet observed its group signal can still begin an already-queued task. A submission that
+/// observes the terminal state is rejected or cancelled without execution. Dropping the pool waits
+/// for participating workers, so no pool-tracked task execution remains after that drop completes.
 #[derive(Clone, Debug)]
 pub struct Scheduler {
     inner: Arc<PoolInner>,
 }
 
 impl Scheduler {
-    /// Creates a new scheduler for the given pool.
     pub(crate) fn new(inner: Arc<PoolInner>) -> Self {
         Self { inner }
     }
 
-    /// Spawns a task near the caller, according to the pool's worker policy.
+    /// Spawns a task near the caller.
     ///
-    /// The task has normal priority and executes within the policy's permitted processor set.
-    ///
-    /// Spawned tasks may be executed in any order. Urgent tasks are scheduled
-    /// preferentially, without preempting tasks that are already executing.
-    ///
-    /// # Returns
-    ///
-    /// A [`JoinHandle`] yielding the task's return value or a [`TaskError`][crate::TaskError].
-    /// Task panics are returned as errors, as is cancellation before execution.
-    ///
-    /// # Panics
-    ///
-    /// This call panics on [worker failure](Self#worker-failures).
+    /// The task observer receives this method's caller location. Queue admission remains subject
+    /// to the eventually consistent shutdown and poisoning contract on [`Scheduler`].
+    #[track_caller]
+    #[must_use]
     pub fn spawn<R, F>(&self, task: F) -> JoinHandle<R>
     where
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
-        self.inner
-            .submit_result(task, |task| self.spawn_internal(task, false))
+        let caller = Location::caller();
+        let body_size = size_of::<F>();
+        self.inner.submit_result(task, |task| {
+            self.spawn_internal(task, false, caller, body_size)
+        })
     }
 
-    /// Spawns an urgent task near the caller, according to the worker policy.
+    /// Spawns an urgent task near the caller.
     ///
-    /// Urgent tasks are preferred over regular tasks. Use this for time-sensitive work.
-    ///
-    /// Spawned tasks may be executed in any order. Urgent tasks are scheduled
-    /// preferentially, without preempting tasks that are already executing.
-    ///
-    /// # Returns
-    ///
-    /// A [`JoinHandle`] yielding the task's return value or a [`TaskError`][crate::TaskError].
-    /// Task panics are returned as errors, as is cancellation before execution.
-    ///
-    /// # Panics
-    ///
-    /// This call panics on [worker failure](Self#worker-failures).
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
+    #[track_caller]
+    #[must_use]
     pub fn spawn_urgent<R, F>(&self, task: F) -> JoinHandle<R>
     where
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
-        self.inner
-            .submit_result(task, |task| self.spawn_internal(task, true))
+        let caller = Location::caller();
+        let body_size = size_of::<F>();
+        self.inner.submit_result(task, |task| {
+            self.spawn_internal(task, true, caller, body_size)
+        })
     }
 
-    /// Spawns a fire-and-forget task according to the pool's worker policy.
+    /// Spawns a fire-and-forget task near the caller.
     ///
-    /// Unlike [`spawn`](Self::spawn), this method does not return a [`JoinHandle`].
-    /// The task's result is discarded, and panics are logged rather than propagated.
-    ///
-    /// Use this when:
-    /// - The task's return value is not needed
-    /// - Panic propagation is not required
-    /// - Working with trait objects that cannot support generic return types
-    ///
-    /// # Panics
-    ///
-    /// This call panics on [worker failure](Self#worker-failures).
-    ///
-    /// Task panics are logged but are not propagated to the caller.
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
+    #[track_caller]
     pub fn spawn_and_forget<F>(&self, task: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        self.inner
-            .submit_result(task, |task| self.spawn_internal_and_forget(task, false));
+        let caller = Location::caller();
+        let body_size = size_of::<F>();
+        self.inner.submit_result(task, |task| {
+            self.spawn_internal_and_forget(task, false, caller, body_size)
+        });
     }
 
-    /// Spawns an urgent fire-and-forget task according to the worker policy.
+    /// Spawns an urgent fire-and-forget task near the caller.
     ///
-    /// This is the fire-and-forget equivalent of [`spawn_urgent`](Self::spawn_urgent).
-    /// The task has urgent priority but does not return a [`JoinHandle`].
-    ///
-    /// Use this for time-sensitive operations where the result is not needed.
-    ///
-    /// # Panics
-    ///
-    /// This call panics on [worker failure](Self#worker-failures).
-    ///
-    /// Task panics are logged but are not propagated to the caller.
+    /// Queue admission remains subject to the eventually consistent shutdown and poisoning
+    /// contract on [`Scheduler`].
+    #[track_caller]
     pub fn spawn_urgent_and_forget<F>(&self, task: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        self.inner
-            .submit_result(task, |task| self.spawn_internal_and_forget(task, true));
+        let caller = Location::caller();
+        let body_size = size_of::<F>();
+        self.inner.submit_result(task, |task| {
+            self.spawn_internal_and_forget(task, true, caller, body_size)
+        });
     }
 
-    /// Prepares a joined task while retaining its captures across each fallible ownership transfer.
     fn spawn_internal<R, F>(
         &self,
         task: &mut Option<F>,
         urgent: bool,
+        caller: &'static Location<'static>,
+        body_size: usize,
     ) -> Result<JoinHandle<R>, SubmissionFailure>
     where
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
         if self.inner.runtime.is_shutdown() {
-            trace!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.inner.pool_id,
-                "abandoned task during shutdown"
-            );
-            // Rent before moving the body so submit can contain capture cleanup if rent panics.
-            let (sender, receiver) = self.inner.runtime.result_channel_pool.rent();
+            trace!(target: POOL_LOG_TARGET, pool_id = self.inner.pool_id, "abandoned task during shutdown");
+            let (sender, receiver) = rent_result_channel();
             cancel_joined_task(
                 task.take()
-                    .expect("cancellation consumes the body only after renting its channel"),
+                    .expect("shutdown cancellation consumes the body"),
                 sender,
             );
             return Ok(JoinHandle::new(receiver));
@@ -203,630 +125,210 @@ impl Scheduler {
 
         let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
         let group = self.inner.select_group();
+        if self.inner.runtime.is_poisoned() {
+            return Err(self.inner.reject_after_selection(task));
+        }
         let state = self.inner.groups.resolve(group);
-        let (sender, receiver) = state.result_channel_pool.rent();
+        let (sender, receiver) = rent_result_channel();
+        let priority = TaskPriority::from_urgent(urgent);
 
-        let wrapped = wrap_task(
-            task.take()
-                .expect("submission keeps the task in this Option until first wrapping"),
-            sender,
-            spawn_time,
-        );
+        let submission = if let Some(dispatch) = self.inner.runtime.task_dispatch() {
+            let mut reservation = JoinedReservation::new(task, sender, spawn_time);
+            reservation = self.create_and_allocate(
+                dispatch,
+                group,
+                priority,
+                caller,
+                body_size,
+                reservation,
+            )?;
+            self.submit_joined_task(state, reservation.into_handle(), receiver, true, urgent)
+        } else {
+            let wrapped = wrap_task(
+                task.take().expect("ordinary wrapping consumes the body"),
+                sender,
+                spawn_time,
+            );
+            self.submit_joined_wrapped(state, wrapped, receiver, urgent)
+        }?;
 
-        // Retain both endpoints outside preparation's unwind: cancellation can move captures
-        // into the receiver, whose destruction must also happen behind the cleanup boundary.
-        self.inner
-            .submit_nested((Some(wrapped), receiver), |submission| {
-                let (wrapped, _) = submission.as_mut().expect(
-                    "nested submit moves the wrapped task only after this borrow is released",
-                );
-                let task = allocate_task(state, wrapped);
-                self.inner.enqueue_result(state, task, urgent)?;
-
-                let (_, receiver) = submission.take().expect(
-                    "successful admission is the sole branch that consumes the result receiver",
-                );
-                Ok(JoinHandle::new(receiver))
-            })
+        Ok(submission.0)
     }
 
-    /// Prepares a task without a result channel, retaining captures across allocation failure.
-    // Omitting admission strands every fire-and-forget synchronization fixture because no task
-    // can reach the worker that publishes its completion signal.
-    #[cfg_attr(test, mutants::skip)]
     fn spawn_internal_and_forget<F>(
         &self,
         task: &mut Option<F>,
         urgent: bool,
+        caller: &'static Location<'static>,
+        body_size: usize,
     ) -> Result<(), SubmissionFailure>
     where
         F: FnOnce() + Send + 'static,
     {
         if self.inner.runtime.is_shutdown() {
-            trace!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.inner.pool_id,
-                "abandoned task during shutdown"
-            );
+            trace!(target: POOL_LOG_TARGET, pool_id = self.inner.pool_id, "abandoned task during shutdown");
             drop(
                 task.take()
-                    .expect("shutdown wrapping is the first operation that consumes this task"),
+                    .expect("shutdown cancellation consumes the body"),
             );
             return Ok(());
         }
 
         let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
         let group = self.inner.select_group();
+        if self.inner.runtime.is_poisoned() {
+            return Err(self.inner.reject_after_selection(task));
+        }
         let state = self.inner.groups.resolve(group);
+        let priority = TaskPriority::from_urgent(urgent);
 
-        let wrapped = wrap_task_and_forget(
-            task.take()
-                .expect("fire-and-forget wrapping is the first operation that consumes this task"),
-            spawn_time,
-        );
+        if let Some(dispatch) = self.inner.runtime.task_dispatch() {
+            let reservation = ForgetReservation::new(task, spawn_time);
+            let reservation = self.create_and_allocate(
+                dispatch,
+                group,
+                priority,
+                caller,
+                body_size,
+                reservation,
+            )?;
+            _ = self
+                .inner
+                .enqueue_result::<true>(state, reservation.into_handle(), urgent)?;
+        } else {
+            let wrapped = wrap_task_and_forget(
+                task.take().expect("ordinary wrapping consumes the body"),
+                spawn_time,
+            );
+            self.submit_fire_and_forget_wrapped(state, wrapped, urgent)?;
+        }
+        Ok(())
+    }
 
+    /// Builds an observed task while retaining failure cleanup ownership through publication.
+    fn create_and_allocate<T>(
+        &self,
+        dispatch: &TaskDispatch,
+        group: WorkerGroupId,
+        priority: TaskPriority,
+        caller: &'static Location<'static>,
+        body_size: usize,
+        mut reservation: T,
+    ) -> Result<T, SubmissionFailure>
+    where
+        T: TaskAllocation,
+    {
+        let allocation = catch_unwind(AssertUnwindSafe(|| {
+            let info = TaskInfo::new(dispatch.pool_name(), group, priority, caller, body_size);
+            dispatch
+                .factory()
+                .create_and_allocate(info, &mut reservation)
+        }));
+        if let Err(payload) = allocation {
+            // Claim the factory failure before disposing retained dispatch state. Dropping the
+            // factory capture can reenter the scheduler and must observe this poison first.
+            let payload = self.inner.runtime.fail_for_submission(payload);
+            drop(reservation);
+            return Err(SubmissionFailure::new(payload));
+        }
+        let observer = allocation.expect("successful factory invocation retains its observer");
+        reservation.initialize(observer);
+
+        Ok(reservation)
+    }
+
+    fn submit_joined_task<R>(
+        &self,
+        state: &WorkerGroupState,
+        task: ErasedTaskHandle,
+        receiver: events_once::PooledReceiver<TaskResult<R>>,
+        track: bool,
+        urgent: bool,
+    ) -> Result<(JoinHandle<R>, AdmissionOutcome), SubmissionFailure>
+    where
+        R: Send + 'static,
+    {
+        debug_assert!(track);
+        self.inner
+            .submit_nested((Some(task), receiver), |submission| {
+                let (task, _) = submission
+                    .as_mut()
+                    .expect("nested submission retains joined ownership");
+                let task = task
+                    .take()
+                    .expect("joined admission consumes its task once");
+                let outcome = self.inner.enqueue_result::<true>(state, task, urgent)?;
+                let (_, receiver) = submission
+                    .take()
+                    .expect("admission transfers the retained receiver");
+                Ok((JoinHandle::new(receiver), outcome))
+            })
+    }
+
+    fn submit_joined_wrapped<R, T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        receiver: events_once::PooledReceiver<TaskResult<R>>,
+        urgent: bool,
+    ) -> Result<(JoinHandle<R>, AdmissionOutcome), SubmissionFailure>
+    where
+        R: Send + 'static,
+        T: VicinalTask + TaskAdmissionTracking + 'static,
+    {
+        self.inner
+            .submit_nested((Some(wrapped), receiver), |submission| {
+                let (wrapped, _) = submission
+                    .as_mut()
+                    .expect("nested submission retains ownership");
+                let task = allocate_task(wrapped);
+                let outcome = if T::TRACK_ADMISSION {
+                    self.inner.enqueue_result::<true>(state, task, urgent)?
+                } else {
+                    self.inner.enqueue_result::<false>(state, task, urgent)?
+                };
+                let (_, receiver) = submission.take().expect("admission consumes the receiver");
+                Ok((JoinHandle::new(receiver), outcome))
+            })
+    }
+
+    fn submit_fire_and_forget_wrapped<T>(
+        &self,
+        state: &WorkerGroupState,
+        wrapped: T,
+        urgent: bool,
+    ) -> Result<AdmissionOutcome, SubmissionFailure>
+    where
+        T: VicinalTask + TaskAdmissionTracking + 'static,
+    {
         self.inner.submit_nested(wrapped, |wrapped| {
-            let task = allocate_task(state, wrapped);
-            self.inner.enqueue_result(state, task, urgent)
+            let task = allocate_task(wrapped);
+            if T::TRACK_ADMISSION {
+                self.inner.enqueue_result::<true>(state, task, urgent)
+            } else {
+                self.inner.enqueue_result::<false>(state, task, urgent)
+            }
         })
     }
 }
 
-/// Allocates and initializes a task without invoking task code under the pool lock.
-fn allocate_task<T: VicinalTask>(
-    state: &WorkerGroupState,
-    task: &mut Option<T>,
-) -> ErasedTaskHandle {
-    let slot = {
-        let pool = state.task_pool.lock().expect(NEVER_POISONED);
-        pool.try_alloc_uninit_box()
-    };
-
-    let slot = match slot {
-        Ok(slot) => slot,
-        Err(error) => panic!("task pool allocation failed: {error}"),
-    };
-
+fn allocate_task<T: VicinalTask>(task: &mut Option<T>) -> ErasedTaskHandle {
+    let slot = crate::alloc_uninit_task_slot();
     init_task(
         slot,
         task.take()
-            .expect("initialization consumes the wrapped task only after allocation succeeds"),
+            .expect("initialization consumes the wrapped task"),
     )
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::any::type_name;
-    use std::fmt::{Debug, Formatter, Result as FmtResult};
-    use std::panic;
-    use std::panic::{RefUnwindSafe, UnwindSafe, panic_any};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::panic::{RefUnwindSafe, UnwindSafe};
 
-    use events_once::EventPool;
-    use futures::FutureExt;
-    use futures::executor::block_on;
-    use many_cpus::SystemHardware;
-    use many_cpus::fake::HardwareBuilder;
-    use new_zealand::nz;
     use static_assertions::assert_impl_all;
-    use testing::{assert_panics, assert_panics_with, with_watchdog};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::subscriber::with_default;
-    use tracing::{Event, Metadata, Subscriber};
 
-    use crate::metrics::CLOCK;
-    use crate::pool_inner::{OnDrop, POOL_LOG_TARGET, PanickingPayload, TestPolicy};
-    use crate::worker_policy::{
-        BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
-    };
-    use crate::{PanicFailures, Pool, PoolRuntime, Scheduler, extract_panic_message};
+    use super::Scheduler;
 
-    assert_impl_all!(Scheduler: UnwindSafe, RefUnwindSafe);
-
-    /// Drops a captured pool when it receives the infrastructure-failure diagnostic.
-    struct PoolDroppingSubscriber {
-        pool: Mutex<Option<Pool>>,
-        dropped: Arc<AtomicUsize>,
-    }
-
-    impl Subscriber for PoolDroppingSubscriber {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            if event.metadata().target() == POOL_LOG_TARGET
-                && let Some(pool) = self.pool.lock().unwrap().take()
-            {
-                drop(pool);
-                // The subscriber call is synchronous; this counter only reports that its
-                // same-thread reentrant action completed.
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        fn enter(&self, _span: &Id) {}
-
-        fn exit(&self, _span: &Id) {}
-    }
-
-    /// Publishes a worker failure after the outer submission starts but before nested admission.
-    #[derive(Clone)]
-    struct PoisonOnSelectionPolicy {
-        state: Arc<PoisonOnSelectionState>,
-    }
-
-    /// Shares the bound route and controller runtime with the selection policy.
-    struct PoisonOnSelectionState {
-        group: OnceLock<WorkerGroup>,
-        runtime: OnceLock<Arc<PoolRuntime>>,
-    }
-
-    impl PoisonOnSelectionPolicy {
-        fn new() -> Self {
-            Self {
-                state: Arc::new(PoisonOnSelectionState {
-                    group: OnceLock::new(),
-                    runtime: OnceLock::new(),
-                }),
-            }
-        }
-    }
-
-    impl Debug for PoisonOnSelectionPolicy {
-        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-            f.debug_struct(type_name::<Self>())
-                .field("has_group", &self.state.group.get().is_some())
-                .field("has_runtime", &self.state.runtime.get().is_some())
-                .finish_non_exhaustive()
-        }
-    }
-
-    impl WorkerPolicy for PoisonOnSelectionPolicy {
-        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-            self.state
-                .group
-                .set(context.groups().add("selection failure"))
-                .unwrap();
-            Ok(self)
-        }
-    }
-
-    impl BoundPolicy for PoisonOnSelectionPolicy {
-        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
-            self.state
-                .runtime
-                .get()
-                .unwrap()
-                .fail(PanicFailures::new(Box::new(SelectionFailure)));
-            self.state.group.get().unwrap().id()
-        }
-    }
-
-    /// Identifies the worker failure published before nested joined admission.
-    #[derive(Debug)]
-    struct SelectionFailure;
-
-    /// Publishes a worker failure and a secondary panic from the admission diagnostic.
-    struct PoisoningSubscriber {
-        runtime: Arc<PoolRuntime>,
-        triggered: AtomicBool,
-    }
-
-    impl Subscriber for PoisoningSubscriber {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            if event.metadata().target() == POOL_LOG_TARGET
-                && !self.triggered.swap(true, Ordering::AcqRel)
-            {
-                self.runtime
-                    .fail(PanicFailures::new(Box::new(DiagnosticFailure)));
-                panic_any(DiagnosticSecondaryFailure);
-            }
-        }
-
-        fn enter(&self, _span: &Id) {}
-
-        fn exit(&self, _span: &Id) {}
-    }
-
-    /// Identifies the retained worker failure in the diagnostic race.
-    #[derive(Debug)]
-    struct DiagnosticFailure;
-
-    /// Identifies the secondary tracing panic from the same submission.
-    #[derive(Debug)]
-    struct DiagnosticSecondaryFailure;
-
-    fn fake_pool() -> Pool {
-        Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(TestPolicy::new(1))
-            .build()
-            .unwrap()
-    }
-
-    fn assert_primary_panic(f: impl FnOnce(), expected: &str) {
-        let payload = panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_err();
-        assert!(!payload.is::<PanickingPayload>());
-        assert!(extract_panic_message(&payload).contains(expected));
-    }
-
-    /// Rejected capture cleanup must remain contained even through a retained poisoned scheduler.
-    fn assert_poisoned_capture_released(submit: impl FnOnce(&Scheduler, OnDrop)) {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        pool.inner.stop_admission();
-        drop(pool);
-
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let capture = OnDrop(Some(Box::new({
-            let dropped = Arc::clone(&dropped);
-            move || {
-                dropped.fetch_add(1, Ordering::Relaxed);
-                panic_any(PanickingPayload);
-            }
-        })));
-
-        assert_primary_panic(|| submit(&scheduler, capture), "worker pool is poisoned");
-
-        assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn poisoned_spawn_contains_capture_destruction() {
-        assert_poisoned_capture_released(|scheduler, capture| {
-            _ = scheduler.spawn(move || drop(capture));
-        });
-    }
-
-    #[test]
-    fn poisoned_urgent_spawn_contains_capture_destruction() {
-        assert_poisoned_capture_released(|scheduler, capture| {
-            _ = scheduler.spawn_urgent(move || drop(capture));
-        });
-    }
-
-    #[test]
-    fn poisoned_forget_contains_capture_destruction() {
-        assert_poisoned_capture_released(|scheduler, capture| {
-            scheduler.spawn_and_forget(move || drop(capture));
-        });
-    }
-
-    #[test]
-    fn poisoned_urgent_forget_contains_capture_destruction() {
-        assert_poisoned_capture_released(|scheduler, capture| {
-            scheduler.spawn_urgent_and_forget(move || drop(capture));
-        });
-    }
-
-    /// An existing clock borrow forces failure before topology/channel preparation
-    /// consumes the task.
-    #[test]
-    fn preparation_failure_contains_unwrapped_capture() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-
-        CLOCK.with_borrow_mut(|_| {
-            assert_primary_panic(
-                || {
-                    _ = scheduler.spawn(move || drop(capture));
-                },
-                "already borrowed",
-            );
-        });
-
-        assert!(pool.inner.runtime.is_poisoned());
-        assert!(pool.inner.runtime.is_shutdown());
-        pool.inner.runtime.wait_for_workers();
-        assert_eq!(pool.inner.runtime.active_workers(), 0);
-    }
-
-    #[test]
-    fn preparation_cleanup_drains_queued_tasks_before_panicking() {
-        let pool = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(TestPolicy::new(0))
-            .build()
-            .unwrap();
-        let scheduler = pool.scheduler();
-        let queued = scheduler.spawn(|| 42);
-        let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-
-        CLOCK.with_borrow_mut(|_| {
-            assert_primary_panic(
-                || {
-                    _ = scheduler.spawn(move || drop(capture));
-                },
-                "already borrowed",
-            );
-        });
-
-        assert!(queued.now_or_never().unwrap().unwrap_err().is_cancel());
-        assert!(pool.inner.runtime.is_poisoned());
-        assert!(pool.inner.runtime.is_shutdown());
-    }
-
-    /// Immediate cancellation does not prepare execution timing and returns the original body.
-    #[test]
-    fn joined_submissions_after_shutdown_cancel_without_reading_the_clock() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        drop(pool);
-
-        // Hold the clock borrow so any attempt to prepare execution timing would panic.
-        CLOCK.with_borrow_mut(|_| {
-            for (urgent, expected) in [(false, "regular task body"), (true, "urgent task body")] {
-                let capture = String::from(expected);
-                let task = move || capture;
-                let handle = if urgent {
-                    scheduler.spawn_urgent(task)
-                } else {
-                    scheduler.spawn(task)
-                };
-                let error = handle.now_or_never().unwrap().unwrap_err();
-                assert!(error.is_cancel());
-                assert_eq!(error.into_body().unwrap()(), expected);
-            }
-        });
-    }
-
-    /// A poisoned allocation lock forces failure after wrapping but before task storage exists.
-    #[test]
-    fn allocation_failure_contains_wrapped_capture() {
-        with_watchdog(|| {
-            for joined in [false, true] {
-                let pool = fake_pool();
-                let scheduler = pool.scheduler();
-                let group = pool.inner.select_group();
-                let state = pool.inner.groups.resolve(group);
-
-                assert_panics(|| {
-                    let _guard = state.task_pool.lock().unwrap();
-                    panic!("injected allocator lock failure");
-                });
-
-                let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-                assert_primary_panic(
-                    || {
-                        if joined {
-                            _ = scheduler.spawn(move || drop(capture));
-                        } else {
-                            scheduler.spawn_and_forget(move || drop(capture));
-                        }
-                    },
-                    "we never panic while holding this lock",
-                );
-
-                assert!(pool.inner.runtime.is_poisoned());
-                assert!(pool.inner.runtime.is_shutdown());
-                pool.inner.runtime.wait_for_workers();
-                assert_eq!(pool.inner.runtime.active_workers(), 0);
-            }
-        });
-    }
-
-    #[test]
-    fn failure_diagnostic_can_drop_pool_on_submitting_thread() {
-        with_watchdog(|| {
-            let pool = fake_pool();
-            let scheduler = pool.scheduler();
-            let group = pool.inner.select_group();
-            let state = pool.inner.groups.resolve(group);
-
-            assert_panics(|| {
-                let _guard = state.task_pool.lock().unwrap();
-                panic!("injected allocator lock failure");
-            });
-
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let subscriber = PoolDroppingSubscriber {
-                pool: Mutex::new(Some(pool)),
-                dropped: Arc::clone(&dropped),
-            };
-
-            with_default(subscriber, || {
-                assert_panics_with(
-                    || {
-                        _ = scheduler.spawn(|| 42);
-                    },
-                    |message| assert!(message.contains("we never panic while holding this lock")),
-                );
-            });
-
-            assert_eq!(dropped.load(Ordering::Relaxed), 1);
-            assert!(scheduler.inner.runtime.is_poisoned());
-            scheduler.inner.runtime.wait_for_workers();
-            assert_eq!(scheduler.inner.runtime.active_workers(), 0);
-        });
-    }
-
-    #[test]
-    fn joined_rejection_preserves_claimed_failure_across_nested_submission() {
-        let policy = PoisonOnSelectionPolicy::new();
-        let pool = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(policy.clone())
-            .build()
-            .unwrap();
-        policy
-            .state
-            .runtime
-            .set(Arc::clone(&pool.inner.runtime))
-            .unwrap_or_else(|_| panic!());
-        let scheduler = pool.scheduler();
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let capture = OnDrop(Some(Box::new({
-            let dropped = Arc::clone(&dropped);
-            move || {
-                dropped.fetch_add(1, Ordering::AcqRel);
-                panic_any(PanickingPayload);
-            }
-        })));
-
-        let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            _ = scheduler.spawn(move || drop(capture));
-        }))
-        .unwrap_err();
-
-        assert!(payload.is::<SelectionFailure>());
-        assert_eq!(dropped.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn fire_and_forget_diagnostic_claims_concurrent_worker_failure() {
-        with_watchdog(|| {
-            let pool = fake_pool();
-            let scheduler = pool.scheduler();
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let capture = OnDrop(Some(Box::new({
-                let dropped = Arc::clone(&dropped);
-                move || {
-                    dropped.fetch_add(1, Ordering::AcqRel);
-                }
-            })));
-            let subscriber = PoisoningSubscriber {
-                runtime: Arc::clone(&pool.inner.runtime),
-                triggered: AtomicBool::new(false),
-            };
-
-            let payload = with_default(subscriber, || {
-                panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                    scheduler.spawn_and_forget(move || drop(capture));
-                }))
-                .unwrap_err()
-            });
-
-            // Admission precedes the diagnostic, so a worker may already own the capture.
-            // Pool destruction waits for that worker before we check capture disposal.
-            drop(pool);
-
-            assert!(payload.is::<DiagnosticFailure>());
-            assert!(!payload.is::<DiagnosticSecondaryFailure>());
-            assert_eq!(dropped.load(Ordering::Acquire), 1);
-        });
-    }
-
-    #[test]
-    fn spawn_returns_join_handle() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-
-        let handle = scheduler.spawn(|| 42);
-        let result = block_on(handle).unwrap();
-
-        assert_eq!(result, 42);
-    }
-
-    #[test]
-    fn spawn_urgent_returns_join_handle() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-
-        let handle = scheduler.spawn_urgent(|| "urgent result");
-        let result = block_on(handle).unwrap();
-
-        assert_eq!(result, "urgent result");
-    }
-
-    #[test]
-    fn scheduler_is_cloneable() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        let scheduler2 = scheduler.clone();
-
-        let handle1 = scheduler.spawn(|| 1);
-        let handle2 = scheduler2.spawn(|| 2);
-
-        assert_eq!(block_on(handle1).unwrap(), 1);
-        assert_eq!(block_on(handle2).unwrap(), 2);
-    }
-
-    #[test]
-    fn spawn_captures_panic() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-
-        let handle = scheduler.spawn(|| {
-            panic!("test panic");
-        });
-
-        assert!(block_on(handle).unwrap_err().is_panic());
-    }
-
-    #[test]
-    fn spawn_accepts_not_unpin_task() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-
-        // Create a !Unpin task by capturing a !Unpin future.
-        let not_unpin_future = async {};
-        let handle = scheduler.spawn(move || {
-            let _unused = not_unpin_future;
-            42
-        });
-
-        let result = block_on(handle).unwrap();
-        assert_eq!(result, 42);
-    }
-
-    #[test]
-    fn spawn_and_forget_completes() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        let event_pool = EventPool::<()>::new();
-
-        let (tx, rx) = event_pool.rent();
-        scheduler.spawn_and_forget(move || {
-            tx.send(());
-        });
-
-        block_on(rx).unwrap();
-    }
-
-    #[test]
-    fn spawn_urgent_and_forget_completes() {
-        let pool = fake_pool();
-        let scheduler = pool.scheduler();
-        let event_pool = EventPool::<()>::new();
-
-        let (tx, rx) = event_pool.rent();
-        scheduler.spawn_urgent_and_forget(move || {
-            tx.send(());
-        });
-
-        block_on(rx).unwrap();
-    }
+    assert_impl_all!(Scheduler: Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
 }

@@ -153,12 +153,14 @@ or expose worker-management handles.
 hardware instance without starting any workers. [`PoolBuilder::build()`] binds the policy with
 that selection. Built-in policies start the configured number of workers in each selected group.
 The calling thread's affinity remains unchanged.
-Custom policies create their own threads and may ignore the selection. They must run or drop
-each [`Worker`] reserved during `bind()`, without waiting for `build()` to return. Before
-returning a pool, `build()` waits for these workers to finish initialization or for the policy
-to cancel their reservations by dropping them unrun, regardless of the selection. On startup
-failure, `build()` stops the pool and waits for participating workers before returning a
-`BuildError`. See [Shutdown](#shutdown) for the limits of that wait.
+Custom policies create their own threads and may ignore the selection. A custom
+`WorkerPolicy::bind()` must return without waiting for workers to initialize or report readiness,
+and must run or drop each [`Worker`] reserved during `bind()` without waiting for `build()` to
+return. Before returning a pool, `build()` waits for these workers to finish initialization or for
+the policy to cancel their reservations by dropping them unrun, regardless of the selection. On
+startup failure, `build()` initiates pool shutdown and waits for participating workers before
+returning a `BuildError` (or unwinding if startup panicked). See [Shutdown](#shutdown) for the
+limits of that wait.
 
 [`PoolBuilder::eager(processors)`]: https://docs.rs/vicinal/latest/vicinal/struct.PoolBuilder.html#method.eager
 [`PoolBuilder::build()`]: https://docs.rs/vicinal/latest/vicinal/struct.PoolBuilder.html#method.build
@@ -205,25 +207,49 @@ application-level error reporting without turning the task error into a string.
 
 Dropping a handle does not cancel the task.
 
+## Task observation
+
+`PoolBuilder::on_task` registers a factory that creates a `TaskObserver` on the submitting thread
+after routing selects a worker group (the factory may opt out of individual tasks by returning
+`Option::None`). The factory receives the pool name, selected group, priority, caller location,
+and submitted closure size. The observer's worker-local guard surrounds task execution; its
+consuming `completed` method runs exactly once for execution, cancellation, or rejection. Observer
+failures poison the pool.
+
+After shutdown starts, retained schedulers cancel tasks without invoking the factory. The factory
+may remain alive until the pool and retained schedulers drop. Concurrent submissions already in
+flight may retain and finish their observer state.
+
 ## Shutdown
 
-Dropping the pool cancels queued tasks and waits for every participating worker to leave
-`Worker::run()`. It does not join policy-owned operating-system threads after that point.
+Dropping the pool closes admission, drains queued work and waits for every participating worker
+to leave `Worker::run()`. It does not join policy-owned operating-system threads after that point.
 Cancelled joined tasks retain their captures for recovery until the handle, error or recovered
 body is dropped or the body executes. Fire-and-forget cancellation releases captures.
-Retained schedulers return cancelled join handles for submissions after clean shutdown.
+Shutdown and poisoning propagate independently to worker groups and are eventually consistent
+across them. An already-queued task can still begin on a worker that has not yet observed its
+group's transition. These events therefore do not promise immediate global cessation of task
+execution. Retained schedulers return cancelled join handles for submissions that observe clean
+shutdown.
 Await required work before dropping the pool.
 Do not release the last pool owner from one of its worker callbacks; capture a scheduler
 for follow-up submissions and retain the pool owner until required work finishes.
 
 Infrastructure failures, including worker startup and affinity refresh, log an error at the
-failure site and stop the entire pool. Queued joined tasks are cancelled recoverably; queued
-fire-and-forget tasks release their captures. Executing tasks may finish.
+failure site and close admission to the entire pool. Tasks drained before execution are cancelled:
+joined tasks retain their bodies for recovery and fire-and-forget tasks release their captures.
+Executing tasks may finish, and queued tasks can still begin until the worker group involved
+observes its transition.
 
 The pool remains poisoned after its owner is dropped. The first submission to claim the
 failure resumes the original panic payload; other submissions use a generic poisoned-pool panic.
-The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool never propagates the
-original panic or cleanup failures. Task panics do not poison the pool.
+The claim is shared by all `Scheduler::spawn*` variants. Dropping the pool runs shutdown cleanup
+for queued tasks, builder initializers, and registered hooks; a panic in any of those cleanup
+steps poisons the pool (recording the panic as the poison cause if none was recorded yet) so
+retained schedulers can still claim it. The bound policy is destroyed when the last shared pool
+owner, including every
+scheduler, is dropped, so no scheduler remains to claim a policy-destructor panic; that panic
+still poisons the pool during destruction. Task panics do not poison the pool.
 
 ## Platform support
 

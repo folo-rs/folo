@@ -6,7 +6,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::io;
 #[cfg(test)]
 use std::num::NonZero;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -15,12 +15,14 @@ use std::thread::{Builder, JoinHandle};
 
 use many_cpus::{ProcessorSet, SystemHardware};
 
+use crate::hooks::PoolHooksConfig;
+use crate::worker_groups::DeferredGroupAddedGuard;
 #[cfg(test)]
 use crate::worker_policy::WorkerGroup;
 use crate::worker_policy::{
     BindContext, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicyBinding,
 };
-use crate::{BuildError, PanicFailures, PoolRuntime, ThreadInit, validate_eager_processors};
+use crate::{BuildError, PoolRuntime, ThreadInit, validate_eager_processors};
 #[cfg(test)]
 use crate::{SubmissionTarget, WorkerEntry};
 
@@ -48,19 +50,20 @@ impl PoolInner {
         hardware: &SystemHardware,
         policy: Box<dyn WorkerPolicyBinding>,
         thread_init: Option<ThreadInit>,
+        hooks: PoolHooksConfig,
         eager: Option<&ProcessorSet>,
     ) -> Result<Self, BuildError> {
         if let Some(processors) = eager
             && let Err(error) = validate_eager_processors(hardware, processors)
         {
-            // Configuration destructors may panic. Dispose of their captured state before
-            // allocating the fallible return value so that this incidental panic cannot
-            // bypass normal destruction of the eager-hardware error during unwind.
-            drop(thread_init);
+            // Release non-hook build state before dropping hooks so a panicking hook destructor
+            // cannot skip cleanup of the remaining build state before propagating.
             drop(policy);
+            drop(thread_init);
+            drop(hooks);
             return Err(error.into());
         }
-        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init);
+        let runtime = PoolRuntime::new(pool_id, pool_name, thread_init, hooks);
         let groups = WorkerGroups::new(Arc::clone(&runtime));
         runtime.begin_worker_binding();
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -71,26 +74,26 @@ impl PoolInner {
                 runtime.pool_name(),
             ))
         }));
-        runtime.end_worker_binding();
-
         let bound = match result {
             Ok(bound) => bound,
             Err(payload) => {
-                runtime.fail(PanicFailures::new(payload));
+                runtime.fail(payload);
                 finish_failed_binding(&runtime);
-                let error = runtime_build_error(&runtime)
-                    .expect("runtime.fail retained the binding panic before cleanup");
-                return Err(error);
+                resume_build_failure(&runtime);
             }
         };
         let (policy, policy_type) = match bound {
             Ok(policy) => policy,
             Err(error) => {
                 finish_failed_binding(&runtime);
-                let error = runtime_build_error(&runtime).unwrap_or_else(|| error.into());
-                return Err(error);
+                release_build_state(&runtime);
+                if let Some(payload) = runtime.take_build_failure() {
+                    resume_unwind(payload);
+                }
+                return Err(error.into());
             }
         };
+        runtime.end_worker_binding();
         runtime.wait_for_binding_workers();
         // Custom binding can return after a participating worker independently records
         // a failure. Construction must propagate that published failure rather than returning
@@ -98,11 +101,9 @@ impl PoolInner {
         if runtime.is_poisoned() {
             runtime.wait_for_workers();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy))) {
-                runtime.fail(PanicFailures::new(payload));
+                runtime.fail(payload);
             }
-            let error = runtime_build_error(&runtime)
-                .expect("poisoned construction retains the selected primary failure");
-            return Err(error);
+            resume_build_failure(&runtime);
         }
 
         Ok(Self {
@@ -146,10 +147,16 @@ impl PoolInner {
 
     /// Selects a route through the immutable bound policy without exposing its ownership slot.
     pub(crate) fn select_group(&self) -> WorkerGroupId {
-        self.policy
+        let policy = self
+            .policy
             .as_deref()
-            .expect("the bound policy remains owned until the last pool handle is destroyed")
-            .select_group(&self.groups)
+            .expect("the bound policy remains owned until the last pool handle is destroyed");
+        let Some(defer) = DeferredGroupAddedGuard::enter(&self.groups) else {
+            return policy.select_group(&self.groups);
+        };
+        let group_id = policy.select_group(&self.groups);
+        defer.finish();
+        group_id
     }
 
     /// Publishes shutdown, contains queue cleanup and waits for all participating workers.
@@ -162,17 +169,21 @@ impl PoolInner {
 
         self.runtime.drain_groups(|result| {
             if let Err(payload) = result {
-                self.runtime.fail(PanicFailures::new(payload));
+                self.runtime.fail_task_cleanup(payload);
             }
         });
         self.runtime.wait_for_workers();
 
         self.runtime.drain_groups(|result| {
             if let Err(payload) = result {
-                self.runtime.fail(PanicFailures::new(payload));
+                self.runtime.fail_task_cleanup(payload);
             }
         });
+        // Initializer destruction is contained and poisons the pool. The guard still delivers
+        // `PoolStopped` and detaches hooks if other shutdown state unwinds.
+        let hooks = ShutdownHookRelease::new(&self.runtime);
         self.runtime.release_thread_init();
+        drop(hooks);
     }
 }
 
@@ -181,9 +192,37 @@ impl Drop for PoolInner {
         if let Some(policy) = self.policy.take()
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(policy)))
         {
-            self.runtime.fail(PanicFailures::new(payload));
+            self.runtime.fail(payload);
         }
         self.runtime.release_thread_init();
+        self.runtime.release_hooks();
+    }
+}
+
+/// Delivers `PoolStopped` and releases registrations after worker participation ends.
+struct ShutdownHookRelease<'a> {
+    runtime: &'a PoolRuntime,
+}
+
+impl<'a> ShutdownHookRelease<'a> {
+    fn new(runtime: &'a PoolRuntime) -> Self {
+        Self { runtime }
+    }
+}
+
+impl Drop for ShutdownHookRelease<'_> {
+    fn drop(&mut self) {
+        // `PoolStopped` is called user code. Its panic remains an infrastructure failure even
+        // when shutdown itself is already unwinding from an incidental destructor.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.runtime.notify_pool_stopped();
+        })) {
+            self.runtime.fail(payload);
+        }
+
+        // Detach hook registrations and contain destructor panics as pool failures so shutdown
+        // completes cleanly even if a hook capture panics on drop.
+        self.runtime.release_hooks();
     }
 }
 
@@ -196,20 +235,28 @@ impl Drop for PoolInner {
 #[cfg_attr(test, mutants::skip)]
 fn finish_failed_binding(runtime: &PoolRuntime) {
     runtime.stop_workers();
+    runtime.end_worker_binding();
     runtime.wait_for_binding_workers();
     runtime.wait_for_workers();
 }
 
-/// Releases builder-owned initialization state before converting the selected primary failure.
-///
-/// Ref: docs/implementation.md, "Affinity and failure coordination".
-// Returning no error after a retained failure makes failed construction continue into waiters
-// with no result boundary to propagate the retained payload.
+/// Releases builder-owned initialization state and hooks after failed construction.
 #[cfg_attr(test, mutants::skip)]
-fn runtime_build_error(runtime: &PoolRuntime) -> Option<BuildError> {
+fn release_build_state(runtime: &PoolRuntime) {
     runtime.release_thread_init();
-    let failure = runtime.take_failure();
-    failure.map(|failures| BuildError::from_panic(failures.into_primary()))
+    runtime.release_hooks();
+}
+
+/// Releases builder-owned state and resumes the retained construction panic.
+///
+/// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
+#[cfg_attr(test, mutants::skip)]
+fn resume_build_failure(runtime: &PoolRuntime) -> ! {
+    release_build_state(runtime);
+    let payload = runtime
+        .take_build_failure()
+        .expect("poisoned construction retains the selected primary failure");
+    resume_unwind(payload);
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

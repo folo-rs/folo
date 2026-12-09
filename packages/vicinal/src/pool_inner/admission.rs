@@ -1,21 +1,26 @@
 //! Submission ownership, policy selection and queue admission.
 
+use std::any::Any;
 #[cfg(test)]
 use std::mem::take;
-use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
 
-use event_listener::IntoNotification;
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolInner, WorkerGroupState,
-    discard_task_after_failure,
-};
+use crate::{ErasedTaskHandle, NEVER_POISONED, PoolInner, PoolRuntime, WorkerGroupState};
+
+/// Outcome of attempting to enqueue a prepared task into a worker group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionOutcome {
+    /// The task was pushed onto the worker group's queue.
+    Admitted,
+    /// The task was rejected because the pool had already started clean shutdown.
+    RejectedByShutdown,
+}
 
 /// Carries a claimed infrastructure failure across nested submission boundaries.
 ///
@@ -23,40 +28,40 @@ use crate::{
 /// may report only the generic poisoned state.
 pub(crate) struct SubmissionFailure {
     /// The first-claim owner, absent after another submission has taken the original panic.
-    failures: Option<PanicFailures>,
+    payload: Option<Box<dyn Any + Send>>,
 }
 
 impl SubmissionFailure {
-    fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
-        let mut failure = Self { failures };
-        failure.append(cleanup);
-        failure
-    }
-
-    /// Retains cleanup failures behind an already-claimed primary panic.
-    // Immediate disposal still contains cleanup panics and preserves the claimed primary.
-    // The public contract does not promise the relative release order of secondary payloads.
-    #[cfg_attr(test, mutants::skip)]
-    fn append(&mut self, cleanup: Option<PanicFailures>) {
-        if let Some(cleanup) = cleanup {
-            if let Some(failures) = &mut self.failures {
-                failures.append(cleanup);
-            } else {
-                drop(cleanup);
-            }
-        }
+    pub(crate) fn new(payload: Option<Box<dyn Any + Send>>) -> Self {
+        Self { payload }
     }
 
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
-    fn resume(self) -> ! {
-        if let Some(failures) = self.failures {
-            failures.resume();
+    pub(crate) fn resume(self) -> ! {
+        if let Some(payload) = self.payload {
+            resume_unwind(payload);
         }
         panic!("worker pool is poisoned");
     }
 }
 
+/// Cancels and drops a prepared task that was not admitted to a worker group queue.
+fn cancel_rejected_task(runtime: &PoolRuntime, task: Option<ErasedTaskHandle>) {
+    if let Some(mut task) = task {
+        task.as_pin_mut().cancel(runtime);
+        drop(task);
+    }
+}
+
 impl PoolInner {
+    /// Rejects ownership captured by a submission when selection exposes a new poison.
+    pub(crate) fn reject_after_selection<T>(&self, task: &mut Option<T>) -> SubmissionFailure {
+        let task = task
+            .take()
+            .expect("post-selection rejection consumes submission state once");
+        self.reject_poisoned(task)
+    }
+
     /// Holds caller-owned state outside fallible preparation and poisoned rejection.
     #[cfg(test)]
     #[cfg_attr(test, mutants::skip)]
@@ -96,26 +101,24 @@ impl PoolInner {
         let result = catch_unwind(AssertUnwindSafe(|| action(&mut task)));
 
         match result {
-            Ok(result) => match result {
-                Ok(result) => Ok(result),
-                Err(mut failure) => {
-                    failure.append(task.and_then(discard_task_after_failure));
-                    Err(failure)
-                }
-            },
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(failure)) => {
+                drop(task);
+                Err(failure)
+            }
             Err(payload) => {
-                let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.and_then(discard_task_after_failure);
-                Err(SubmissionFailure::new(failures, cleanup))
+                let payload = self.runtime.fail_for_submission(payload);
+                drop(task);
+                Err(SubmissionFailure::new(payload))
             }
         }
     }
 
     /// Rejects admission after the original failure has already been published.
     fn reject_poisoned<T>(&self, task: T) -> SubmissionFailure {
-        let failures = self.runtime.take_failure();
-        let cleanup = discard_task_after_failure(task);
-        SubmissionFailure::new(failures, cleanup)
+        let payload = self.runtime.take_failure();
+        drop(task);
+        SubmissionFailure::new(payload)
     }
 
     /// Admits a prepared task directly to policy-selected group storage.
@@ -127,64 +130,70 @@ impl PoolInner {
         task: ErasedTaskHandle,
         urgent: bool,
     ) {
-        match self.enqueue_result(state, task, urgent) {
-            Ok(()) => {}
+        match self.enqueue_result::<false>(state, task, urgent) {
+            Ok(_) => {}
             Err(failure) => failure.resume(),
         }
     }
 
     /// Admits a task while retaining any claimed failure for an enclosing submission.
+    ///
+    /// Enqueues a prepared task into `state`, returning whether it was admitted or rejected by
+    /// clean shutdown.
     #[cfg_attr(test, mutants::skip)]
-    pub(crate) fn enqueue_result(
+    pub(crate) fn enqueue_result<const TRACK_ADMISSION: bool>(
         self: &Arc<Self>,
         state: &WorkerGroupState,
         task: ErasedTaskHandle,
         urgent: bool,
-    ) -> Result<(), SubmissionFailure> {
-        let queue = if urgent {
-            &state.urgent_queue
-        } else {
-            &state.regular_queue
-        };
+    ) -> Result<AdmissionOutcome, SubmissionFailure> {
         let mut task = Some(task);
-        let admitted = catch_unwind(AssertUnwindSafe(|| {
-            let mut queue = queue.lock().expect(NEVER_POISONED);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut queues = state.queues.lock().expect(NEVER_POISONED);
 
             if self.runtime.is_poisoned() {
-                drop(queue);
+                drop(queues);
                 panic!("worker pool is poisoned");
             }
             if self.runtime.is_shutdown() {
-                return ControlFlow::Break(());
+                return AdmissionOutcome::RejectedByShutdown;
             }
 
-            queue.push_back(
-                task.take()
-                    .expect("the queue branch is the only consumer of this prepared task"),
-            );
+            let mut prepared = task
+                .take()
+                .expect("the queue branch is the only consumer of this prepared task");
+            // The const branch removes the virtual no-op entirely from the ordinary task path.
+            // Observed tasks need this under the queue lock so their drop can distinguish an
+            // admitted-then-cancelled task from one rejected before admission.
+            if TRACK_ADMISSION {
+                prepared.as_pin_mut().mark_admitted();
+            }
+            queues.push(prepared, urgent);
+            let should_notify = queues.waiting_workers > 0;
             // Keep the queue locked until the observation is published so a worker cannot
             // finish an admitted task before inspection can record the admission.
-            state.record_task_admitted();
-            drop(queue);
-            state.wake_event.notify(1.additional());
+            drop(queues);
+            if should_notify {
+                state.wake_condvar.notify_one();
+            }
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();
             }
-            ControlFlow::Continue(())
+            AdmissionOutcome::Admitted
         }));
 
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
             Err(payload) => {
-                let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.take().and_then(discard_task_after_failure);
-                return Err(SubmissionFailure::new(failures, cleanup));
+                let payload = self.runtime.fail_for_submission(payload);
+                cancel_rejected_task(&self.runtime, task.take());
+                return Err(SubmissionFailure::new(payload));
             }
         };
 
-        let diagnostic = match admitted {
-            ControlFlow::Continue(()) => catch_unwind(AssertUnwindSafe(|| {
+        let diagnostic = match outcome {
+            AdmissionOutcome::Admitted => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
@@ -193,7 +202,7 @@ impl PoolInner {
                     "spawned task"
                 );
             })),
-            ControlFlow::Break(()) => catch_unwind(AssertUnwindSafe(|| {
+            AdmissionOutcome::RejectedByShutdown => catch_unwind(AssertUnwindSafe(|| {
                 trace!(
                     target: POOL_LOG_TARGET,
                     pool_id = self.pool_id,
@@ -205,12 +214,21 @@ impl PoolInner {
 
         if let Err(payload) = diagnostic {
             // Publish poison before disposing of a rejected task. A policy description can panic
-            // while tracing, and the task's destructor may independently panic during rejection.
-            let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = task.take().and_then(discard_task_after_failure);
-            return Err(SubmissionFailure::new(failures, cleanup));
+            // while tracing; if cleanup also panics, it naturally overrides the original failure.
+            let payload = self.runtime.fail_for_submission(payload);
+            cancel_rejected_task(&self.runtime, task.take());
+            return Err(SubmissionFailure::new(payload));
         }
-        Ok(())
+        if outcome == AdmissionOutcome::RejectedByShutdown {
+            let cancellation = catch_unwind(AssertUnwindSafe(|| {
+                cancel_rejected_task(&self.runtime, task.take());
+            }));
+            if let Err(payload) = cancellation {
+                let payload = self.runtime.fail_for_submission(payload);
+                return Err(SubmissionFailure::new(payload));
+            }
+        }
+        Ok(outcome)
     }
 
     /// Adapts controlled worker startup into the production admission path for race fixtures.
@@ -249,11 +267,11 @@ impl PoolInner {
         }
         if let Err(payload) = result {
             let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = discard_task_after_failure(
+            drop(
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );
-            SubmissionFailure::new(failures, cleanup).resume();
+            SubmissionFailure::new(failures).resume();
         }
 
         self.enqueue(

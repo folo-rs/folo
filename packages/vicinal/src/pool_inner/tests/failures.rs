@@ -3,6 +3,7 @@
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::mem::forget;
 use std::panic::{self, panic_any};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use futures::executor::block_on;
@@ -13,7 +14,141 @@ use tracing::subscriber::with_default;
 use tracing::{Event, Metadata, Subscriber};
 
 use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
-use crate::{PanicFailures, Pool, init_task};
+use crate::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
+use crate::{Pool, init_task};
+
+#[test]
+fn completed_observer_of_running_task_does_not_replace_independent_failure() {
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let (finished, observed) = mpsc::channel();
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_task(move |_| {
+                struct Observer(mpsc::Sender<()>);
+                impl TaskObserver for Observer {
+                    type Guard<'a> = ();
+                    fn started(&mut self, _: WorkerEvent<'_>) {}
+                    fn completed(self, _: TaskCompletion) {
+                        self.0.send(()).unwrap();
+                        panic!("finished hook");
+                    }
+                }
+                Observer(finished.clone())
+            })
+            .build()
+            .unwrap();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        let scheduler = pool.scheduler();
+        scheduler.spawn_and_forget(move || {
+            // The task is already running when a separate boundary closes admission. Its
+            // normal Completed event is not part of cleanup of that failure.
+            runtime.fail(Box::new("independent failure"));
+        });
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        observed.try_recv().unwrap();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"independent failure"));
+    });
+}
+
+#[test]
+fn observer_cancelling_dequeued_task_preserves_its_start_failure() {
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_task(|_| FailingStart)
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        scheduler.spawn_and_forget(move || {
+            // Missing the start failure must not leave the manual worker parked.
+            runtime.stop_workers();
+        });
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"start failure"));
+    });
+}
+
+struct FailingStart;
+
+impl TaskObserver for FailingStart {
+    type Guard<'a> = ();
+    fn started(&mut self, _: WorkerEvent<'_>) {
+        panic!("start failure");
+    }
+    fn completed(self, _: TaskCompletion) {}
+}
+
+#[test]
+fn worker_left_preserves_the_ready_failure_it_cleans_up() {
+    with_watchdog(|| {
+        let policy = TestPolicy::new(0);
+        let poisoned = AtomicBool::new(false);
+        let pool = Pool::builder()
+            .hardware(hardware())
+            .worker_policy(policy.clone())
+            .on_lifecycle(move |event| match event {
+                LifecycleEvent::WorkerJoined(_) => panic!("ready failure"),
+                LifecycleEvent::PoolPoisoned(_) => poisoned.store(true, Ordering::Relaxed),
+                LifecycleEvent::WorkerLeft(_) => {
+                    // Both events run on this worker. A leaving panic must not pass this
+                    // test by becoming the first failure in the absence of the ready panic.
+                    assert!(poisoned.load(Ordering::Relaxed));
+                    panic!("leaving failure");
+                }
+                _ => {}
+            })
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let runtime = Arc::clone(&pool.inner.runtime);
+        scheduler.spawn_and_forget(move || runtime.stop_workers());
+        policy.group().add_worker().run();
+        let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"ready failure"));
+    });
+}
+
+#[test]
+fn worker_left_follows_the_reason_the_worker_was_stopped() {
+    with_watchdog(|| {
+        for clean_stop_first in [false, true] {
+            let policy = TestPolicy::new(0);
+            let (leaving, observed) = mpsc::channel();
+            let pool = Pool::builder()
+                .hardware(hardware())
+                .worker_policy(policy.clone())
+                .on_lifecycle(move |event| {
+                    if matches!(event, LifecycleEvent::WorkerLeft(_)) {
+                        leaving.send(()).unwrap();
+                        panic!("leaving failure");
+                    }
+                })
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+            let runtime = Arc::clone(&pool.inner.runtime);
+            scheduler.spawn_and_forget(move || {
+                // Both cases are poisoned when WorkerLeft runs. Only a stop actually
+                // requested by failure publication makes the callback cleanup of that cause.
+                if clean_stop_first {
+                    runtime.stop_workers();
+                }
+                runtime.fail(Box::new("original failure"));
+            });
+            policy.group().add_worker().run();
+            let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
+            observed.try_recv().unwrap();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"original failure"));
+        }
+    });
+}
 
 /// Formats recorded values so tests exercise policy-supplied descriptions in diagnostics.
 struct FormattingSubscriber;
@@ -114,10 +249,8 @@ fn poisoned_enqueue_preserves_existing_runtime_failure() {
         .unwrap();
     let group = policy.group();
     let state = group.state();
-    pool.inner
-        .runtime
-        .fail(PanicFailures::new(Box::new(OriginalFailure)));
-    let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+    pool.inner.runtime.fail(Box::new(OriginalFailure));
+    let slot = crate::alloc_uninit_task_slot();
 
     let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         pool.inner.enqueue(state, init_task(slot, NoopTask), false);
@@ -157,7 +290,7 @@ fn shutdown_description_failure_poisons_before_task_cleanup() {
     let (poisoned, cleanup_state) = mpsc::channel();
     pool.inner.runtime.stop_workers();
 
-    let task = probe(state, {
+    let task = probe({
         move || {
             poisoned.send(runtime.is_poisoned()).unwrap();
             panic_any(TaskCleanupFailure);
@@ -170,7 +303,9 @@ fn shutdown_description_failure_poisons_before_task_cleanup() {
         .unwrap_err()
     });
 
-    assert!(payload.is::<DescriptionFailure>());
+    // The panic during rejected-task cleanup overrides the description formatting panic, while
+    // the pool is already poisoned before rejected-task cleanup runs.
+    assert!(payload.is::<TaskCleanupFailure>());
     assert!(cleanup_state.recv().unwrap());
     assert!(pool.inner.runtime.is_poisoned());
 }

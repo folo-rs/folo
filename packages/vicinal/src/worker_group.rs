@@ -11,23 +11,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(test)]
-use std::sync::Condvar;
-#[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
 use std::thread::JoinHandle;
 
-use event_listener::Event;
-use events_once::EventLake;
 #[cfg(test)]
 use many_cpus::ProcessorSet;
-use plurality::MultiPool;
 use tracing::{debug, error};
 
 #[cfg(test)]
@@ -36,8 +31,7 @@ use crate::pool_inner::{POOL_LOG_TARGET, worker_loop_with};
 use crate::worker_groups::GroupRegistration;
 use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{
-    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolRuntime,
-    extract_panic_message,
+    BindingReservation, ErasedTaskHandle, NEVER_POISONED, PoolRuntime, extract_panic_message,
 };
 
 /// Owns a policy-provided formatter and contains failures from destroying it.
@@ -75,15 +69,11 @@ impl Drop for WorkerGroupDescription {
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(description)))
         {
             let message = extract_panic_message(&payload);
-            let mut failures = PanicFailures::new(payload);
-            failures.record_diagnostic(|| {
-                error!(
-                    target: POOL_LOG_TARGET,
-                    message,
-                    "worker group description destruction failed"
-                );
-            });
-            drop(failures);
+            error!(
+                target: POOL_LOG_TARGET,
+                message,
+                "worker group description destruction failed"
+            );
         }
     }
 }
@@ -100,6 +90,11 @@ pub struct WorkerGroup {
 }
 
 impl WorkerGroup {
+    #[cfg(test)]
+    pub(crate) fn pool_is_poisoned(&self) -> bool {
+        self.runtime.is_poisoned()
+    }
+
     pub(crate) fn new(runtime: Arc<PoolRuntime>, registration: GroupRegistration) -> Self {
         let (id, state) = registration.into_parts();
         runtime.register_group(&state);
@@ -120,9 +115,9 @@ impl WorkerGroup {
     /// Observes how many workers currently participate in this group.
     ///
     /// Participation begins when a worker enters the pool lifecycle, so this includes workers
-    /// still running their initializer. It excludes [`Self::add_worker`] reservations that have not
-    /// reached [`Worker::run`][crate::worker_policy::Worker::run]. The value is an instantaneous
-    /// observation, not a capacity reservation.
+    /// waiting for policy binding or still running their initializer. It excludes
+    /// [`Self::add_worker`] reservations that have not reached [`Worker::run`]. The value is an
+    /// instantaneous observation, not a capacity reservation.
     #[must_use]
     #[inline]
     pub fn worker_count(&self) -> usize {
@@ -134,8 +129,9 @@ impl WorkerGroup {
     /// Reservation precedes thread creation. A worker reserved while
     /// [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind] runs
     /// contributes a reservation that [`Worker::run`] completes upon initialization.
-    /// Dropping the unrun worker cancels the reservation. Resolve every binding-time
-    /// reservation without waiting for pool construction to return.
+    /// Dropping the unrun worker cancels the reservation. Run or drop every binding-time
+    /// reservation without waiting for pool construction to return. Worker initialization
+    /// cannot begin until binding returns.
     #[inline]
     pub fn add_worker(&self) -> Worker {
         Worker::new(
@@ -153,13 +149,27 @@ impl WorkerGroup {
         // Release publishes policy state written before this method. Each worker acquires the
         // revision before invoking its callback on its own thread.
         self.state.update_revision.fetch_add(1, Ordering::Release);
-        self.state.wake_event.notify(usize::MAX);
+        let queues = self.state.queues.lock().expect(NEVER_POISONED);
+        let should_notify = queues.waiting_workers > 0;
+        drop(queues);
+        if should_notify {
+            self.state.wake_condvar.notify_all();
+        }
     }
 
     /// Lets the cancellation fixture wait for a live builder readiness wait.
     #[cfg(test)]
     pub(crate) fn observe_binding_wait(&self, waiting: Sender<()>) {
         self.runtime.before_binding_wait.set(waiting).unwrap();
+    }
+
+    /// Signals that a worker reached the binding barrier.
+    #[cfg(test)]
+    pub(crate) fn observe_worker_binding_wait(&self, waiting: Sender<()>) {
+        self.runtime
+            .before_worker_binding_wait
+            .set(waiting)
+            .unwrap();
     }
 
     /// Signals that failed construction started waiting for a participating fixture worker.
@@ -189,15 +199,7 @@ impl WorkerGroup {
     /// happens before its admission to a queue.
     #[must_use]
     pub fn queue_len(&self) -> usize {
-        // Both queues are held to prevent workers from changing the observed total between
-        // the two lengths. Existing queue operations lock at most one queue at a time.
-        let urgent = self.state.urgent_queue.lock().expect(NEVER_POISONED);
-        let regular = self.state.regular_queue.lock().expect(NEVER_POISONED);
-
-        urgent
-            .len()
-            .checked_add(regular.len())
-            .expect("both queue allocations coexist in one addressable process space")
+        self.state.queues.lock().expect(NEVER_POISONED).len()
     }
 
     pub(crate) fn execute_worker(
@@ -211,7 +213,8 @@ impl WorkerGroup {
         }
         let exit = WorkerExitGuard {
             group: self,
-            participating: false,
+            phase: WorkerExitPhase::Registered,
+            handling_failure: false,
             #[cfg(test)]
             initialized: false,
         };
@@ -221,7 +224,7 @@ impl WorkerGroup {
     /// Runs one already-registered worker through initialization, work and cleanup.
     ///
     /// The runtime participation count remains held until failure containment and group
-    /// accounting finish. Ref: docs/implementation.md, "Affinity and failure coordination".
+    /// accounting finish. Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
     fn run_worker(
         &self,
         mut reservation: BindingReservation,
@@ -229,13 +232,16 @@ impl WorkerGroup {
         mut exit: WorkerExitGuard<'_>,
     ) {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // This counter identifies workers in diagnostics; runtime participation publishes the
-            // worker-count handshake separately.
-            let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
-            // Startup tracing can re-enter submission. Participation is published first so
-            // reentrant shutdown observes this worker before the subscriber can drop its pool.
             self.mark_worker_participating();
-            exit.participating = true;
+            exit.phase = WorkerExitPhase::Participating;
+            if self.runtime.wait_for_worker_binding().is_break() {
+                return Ok(());
+            }
+
+            // This counter identifies workers in diagnostics; runtime participation publishes the
+            // worker-count handshake separately. Participation is published before startup
+            // tracing, which can re-enter submission or drop the pool.
+            let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             if let Some(before_startup_trace) = self.state.before_startup_trace.get() {
                 before_startup_trace();
@@ -257,6 +263,11 @@ impl WorkerGroup {
                 (thread_init.0)();
             }
 
+            // Emit `WorkerJoined` after initialization and before unblocking the builder's
+            // binding barrier so eager-build callers see `WorkerJoined` before `build()` returns.
+            exit.phase = WorkerExitPhase::Joined;
+            self.runtime.notify_worker_joined(self.id);
+
             #[cfg(test)]
             let binding_pending = reservation.is_binding_pending();
             reservation.initialize();
@@ -265,9 +276,10 @@ impl WorkerGroup {
                 self.observe_worker_initialized(binding_pending);
                 exit.initialized = true;
             }
-            worker_loop_with(
+            exit.handling_failure = worker_loop_with(
                 &self.runtime,
                 &self.state,
+                self.id,
                 worker_index,
                 applied_revision,
                 &mut update,
@@ -277,8 +289,8 @@ impl WorkerGroup {
             Ok(())
         }));
 
-        if let Err(failures) = result.map_err(PanicFailures::new).flatten() {
-            self.runtime.fail(failures);
+        if let Err(payload) = result.flatten() {
+            exit.handling_failure |= self.runtime.fail(payload);
             #[cfg(test)]
             self.state.notify_initialization_failure();
             #[cfg(test)]
@@ -286,17 +298,18 @@ impl WorkerGroup {
                 before_exit();
             }
         }
-        self.discard_update(update);
+        exit.handling_failure |= self.discard_update(update);
     }
 
     /// Contains failure from dropping an update callback that the worker never executes or owns
     /// after leaving the worker loop.
-    fn discard_update(&self, update: Option<Box<dyn FnMut() + Send>>) {
+    fn discard_update(&self, update: Option<Box<dyn FnMut() + Send>>) -> bool {
         if let Some(update) = update
             && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(update)))
         {
-            self.runtime.fail(PanicFailures::new(payload));
+            return self.runtime.fail(payload);
         }
+        false
     }
 
     // Lifecycle events are covered by the process-isolated tracing integration target; omitting
@@ -353,7 +366,7 @@ impl WorkerGroup {
     /// Counts all participants the lazy readiness wait must account for after spawning.
     #[cfg(test)]
     fn participation_target(&self, count: NonZero<u32>) -> usize {
-        // Ref: docs/implementation.md, "Worker initialization".
+        // Ref: docs/implementation/worker-lifecycle.md, "Worker initialization".
         // Lazy startup reserves participation only; initializer completion remains a separate
         // eager/custom policy target.
         self.state
@@ -562,16 +575,70 @@ impl Debug for WorkerGroup {
     }
 }
 
-/// Releases worker lifecycle accounting if failure handling starts unwinding.
+/// Tracks how far a worker progressed during startup so drop cleanup pairs every transition.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerExitPhase {
+    /// Registered with the runtime, before group participation was recorded.
+    Registered,
+    /// Participating in the group, before `WorkerJoined` was emitted.
+    Participating,
+    /// `WorkerJoined` was emitted, so `WorkerLeft` must pair with it on exit.
+    Joined,
+}
+
+/// Releases worker lifecycle accounting and emits `WorkerLeft` if startup or execution
+/// completes or unwinds.
 struct WorkerExitGuard<'a> {
     group: &'a WorkerGroup,
-    participating: bool,
+    phase: WorkerExitPhase,
+    // WorkerLeft is cleanup of the primary cause only if that cause stopped this worker.
+    handling_failure: bool,
     #[cfg(test)]
     initialized: bool,
 }
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
+        let mut accounting = WorkerExitAccounting {
+            group: self.group,
+            phase: self.phase,
+            group_released: false,
+            #[cfg(test)]
+            initialized: self.initialized,
+        };
+        accounting.release_group_participation();
+
+        if self.phase == WorkerExitPhase::Joined
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                self.group.runtime.notify_worker_left(self.group.id);
+            }))
+        {
+            if self.handling_failure {
+                _ = self.group.runtime.fail_cleanup_hook(payload);
+            } else {
+                self.group.runtime.fail(payload);
+            }
+        }
+        drop(accounting);
+    }
+}
+
+/// Releases worker participation even when `WorkerLeft` notification unwinds.
+struct WorkerExitAccounting<'a> {
+    group: &'a WorkerGroup,
+    phase: WorkerExitPhase,
+    group_released: bool,
+    #[cfg(test)]
+    initialized: bool,
+}
+
+impl WorkerExitAccounting<'_> {
+    /// Removes the worker from group participation before reporting `WorkerLeft`.
+    fn release_group_participation(&mut self) {
+        if self.group_released {
+            return;
+        }
+
         #[cfg(test)]
         if self.initialized {
             self.group
@@ -580,9 +647,19 @@ impl Drop for WorkerExitGuard<'_> {
                 .fetch_sub(1, Ordering::Release);
         }
 
-        if self.participating {
+        if matches!(
+            self.phase,
+            WorkerExitPhase::Participating | WorkerExitPhase::Joined
+        ) {
             self.group.mark_worker_finished();
         }
+        self.group_released = true;
+    }
+}
+
+impl Drop for WorkerExitAccounting<'_> {
+    fn drop(&mut self) {
+        self.release_group_participation();
         self.group.runtime.end_worker();
     }
 }
@@ -597,6 +674,66 @@ fn worker_entry(
     move || worker.on_update(move || pin(&affinity)).run()
 }
 
+/// Owns a worker group's pending tasks and cumulative admission count.
+///
+/// All values change together under the group's queue mutex. Task handles leave this scope before
+/// execution or destruction so user-provided destructors cannot re-enter queue operations.
+pub(crate) struct TaskQueues {
+    urgent: VecDeque<ErasedTaskHandle>,
+    regular: VecDeque<ErasedTaskHandle>,
+    admitted_tasks: u64,
+    /// Counts workers blocked in or re-acquiring from `wake_condvar` so notifications can be
+    /// omitted when no worker can be waiting for them.
+    pub(crate) waiting_workers: usize,
+}
+
+impl TaskQueues {
+    pub(crate) fn new() -> Self {
+        Self {
+            urgent: VecDeque::new(),
+            regular: VecDeque::new(),
+            admitted_tasks: 0,
+            waiting_workers: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, task: ErasedTaskHandle, urgent: bool) {
+        if urgent {
+            self.urgent.push_back(task);
+        } else {
+            self.regular.push_back(task);
+        }
+        self.admitted_tasks = self.admitted_tasks.wrapping_add(1);
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<(ErasedTaskHandle, bool)> {
+        self.urgent
+            .pop_front()
+            .map(|task| (task, true))
+            .or_else(|| self.regular.pop_front().map(|task| (task, false)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.regular.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.urgent
+            .len()
+            .checked_add(self.regular.len())
+            .expect("both queue allocations coexist in one addressable process space")
+    }
+
+    pub(crate) fn queue_depths(&self) -> (usize, usize) {
+        (self.regular.len(), self.urgent.len())
+    }
+
+    pub(crate) fn admitted_tasks(&self) -> u64 {
+        self.admitted_tasks
+    }
+}
+
 /// Owns the queues and shared state of one worker group.
 ///
 /// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
@@ -604,15 +741,12 @@ fn worker_entry(
 pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
 
-    pub(crate) urgent_queue: Mutex<VecDeque<ErasedTaskHandle>>,
-    pub(crate) regular_queue: Mutex<VecDeque<ErasedTaskHandle>>,
-    pub(crate) wake_event: Event,
+    pub(crate) queues: Mutex<TaskQueues>,
+    // `queues` is also the condition predicate mutex. Workers check queues and shutdown while
+    // holding it, then enter `wait` without a gap in which a notifier can miss them.
+    pub(crate) wake_condvar: Condvar,
     pub(crate) shutdown_flag: AtomicBool,
     pub(crate) update_revision: AtomicUsize,
-
-    pub(crate) task_pool: Mutex<MultiPool>,
-    pub(crate) result_channel_pool: EventLake,
-    pub(crate) admitted_tasks: AtomicU64,
 
     next_worker_index: AtomicU32,
     // Acquire observations in worker_count() pair with Release updates from worker threads.
@@ -647,14 +781,10 @@ impl WorkerGroupState {
     pub(crate) fn new(description: impl Display + Send + Sync + 'static) -> Self {
         Self {
             description: WorkerGroupDescription::new(description),
-            urgent_queue: Mutex::new(VecDeque::new()),
-            regular_queue: Mutex::new(VecDeque::new()),
-            wake_event: Event::new(),
+            queues: Mutex::new(TaskQueues::new()),
+            wake_condvar: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             update_revision: AtomicUsize::new(0),
-            task_pool: Mutex::new(MultiPool::new()),
-            result_channel_pool: EventLake::new(),
-            admitted_tasks: AtomicU64::new(0),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -679,17 +809,13 @@ impl WorkerGroupState {
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn signal_shutdown(&self) {
         // This group-local terminal bit is distinct from the runtime shutdown and poison flags.
-        // The worker's post-listener Acquire observes this Release and the caller's preceding
-        // terminal-state writes, then the event notification closes the register/recheck/wait
-        // gap. The atomic does not replace queue locks or publish all queue access.
+        // A worker observes this Release through Acquire while holding the queue predicate
+        // mutex. Shutdown takes and releases that mutex before notifying, so no worker can check
+        // a stale value and enter wait after the final notification. The atomic does not publish
+        // or replace queue access itself.
         self.shutdown_flag.store(true, Ordering::Release);
-        self.wake_event.notify(usize::MAX);
-    }
-
-    pub(crate) fn record_task_admitted(&self) {
-        // This is a value-only monotonic observation counter; no other state is published
-        // through it, so Relaxed is sufficient.
-        self.admitted_tasks.fetch_add(1, Ordering::Relaxed);
+        drop(self.queues.lock().expect(NEVER_POISONED));
+        self.wake_condvar.notify_all();
     }
 
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
@@ -703,11 +829,6 @@ impl WorkerGroupState {
             .expect("worker initialization state remains valid");
         self.initialization_changed.notify_all();
         drop(progress);
-    }
-
-    pub(crate) fn admitted_tasks(&self) -> u64 {
-        // Pair with record_task_admitted(): inspection reads only the counter value.
-        self.admitted_tasks.load(Ordering::Relaxed)
     }
 
     pub(crate) fn worker_count(&self) -> usize {

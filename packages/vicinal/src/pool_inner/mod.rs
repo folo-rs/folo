@@ -2,7 +2,7 @@ mod admission;
 mod inner;
 mod worker_loop;
 
-pub(crate) use admission::SubmissionFailure;
+pub(crate) use admission::{AdmissionOutcome, SubmissionFailure};
 pub(crate) use inner::*;
 pub(crate) use worker_loop::*;
 
@@ -11,4 +11,4 @@ pub(crate) use worker_loop::*;
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::helpers::{OnDrop, PanickingPayload, TestPolicy};
+pub(crate) use tests::helpers::{OnDrop, PanickingPayload};

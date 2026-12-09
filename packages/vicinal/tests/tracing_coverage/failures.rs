@@ -8,6 +8,7 @@ use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use testing::{TracingCapture, assert_panics, assert_panics_with};
 use vicinal::Pool;
+use vicinal::hooks::{TaskCompletion, TaskObserver, WorkerEvent};
 use vicinal::policies::WorkersPerProcessor;
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
@@ -39,9 +40,6 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
         |message| assert!(message.contains("result disposal canary")),
     );
 
-    // Poisoned rejection must clean up the new capture behind its own unwind boundary.
-    let capture_on_rejection = PanicOnDrop("rejected capture canary");
-    assert_panics(|| scheduler.spawn(move || drop(capture_on_rejection)));
     let snapshot = capture.snapshot();
     let entries = snapshot.get(first_entry..).unwrap();
     assert!(entries.iter().any(|entry| {
@@ -49,10 +47,33 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
             && entry.contains("result disposal canary")
             && entry.contains("pool_id=")
     }));
+}
+
+/// The first infrastructure diagnostic retains the hook panic's string cause.
+pub(crate) fn wrapped_hook_cleanup(capture: &TracingCapture) {
+    let first_entry = capture.snapshot().len();
+    let pool = Pool::builder()
+        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+            nz!(1),
+            nz!(1),
+        )))
+        .worker_policy(WorkersPerProcessor::new(nz!(1)))
+        .on_task(|_| -> PanicObserver { panic!("wrapped hook cause") })
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+
+    assert_panics(|| {
+        _ = scheduler.spawn(|| ());
+    });
+    drop(pool);
+
+    let snapshot = capture.snapshot();
+    let entries = snapshot.get(first_entry..).unwrap();
     assert!(entries.iter().any(|entry| {
-        entry.contains("task cleanup failed")
-            && entry.contains("vicinal::task:")
-            && entry.contains("rejected capture canary")
+        entry.contains("infrastructure failed")
+            && entry.contains("wrapped hook cause")
+            && entry.contains("pool_id=")
     }));
 }
 
@@ -130,4 +151,12 @@ pub(crate) fn owner_destruction(capture: &TracingCapture) {
             && entry.contains("group description destruction canary")
             && entry.contains("vicinal::pool_inner::inner:")
     }));
+}
+
+struct PanicObserver;
+
+impl TaskObserver for PanicObserver {
+    type Guard<'a> = ();
+    fn started(&mut self, _worker: WorkerEvent<'_>) {}
+    fn completed(self, _completion: TaskCompletion) {}
 }

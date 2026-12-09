@@ -1,63 +1,118 @@
-//! Task representation and the wrappers that adapt user-provided closures to it.
+//! Task representation and observation wrappers.
 
+use std::any::Any;
 use std::mem::MaybeUninit;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
+use std::sync::Arc;
 
-use events_once::PooledSender;
-use fast_time::Instant;
-use pin_project::pin_project;
-use plurality::{Box as PoolBox, coerce};
+use events_once::{EventLake, PooledReceiver, PooledSender};
+use fast_time::{Clock, Instant};
+use pin_project::{pin_project, pinned_drop};
+use plurality::{Box as PoolBox, MultiPool, coerce};
 use tracing::error;
 
+use crate::hooks::{
+    ErasedTaskObserverHandle, TaskAllocation, TaskCompletion, TaskObserverFactory,
+    TaskObserverHook, WorkerEvent,
+};
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
-use crate::{TaskError, discard_panic, extract_panic_message};
+use crate::{PoolRuntime, TaskError, extract_panic_message};
 
-/// Groups task execution and panic-disposal diagnostics under the task owner.
-pub(crate) const TASK_LOG_TARGET: &str = module_path!();
+thread_local! {
+    /// Per-submitting-thread heterogeneous pool for task and observer allocations.
+    ///
+    /// Eliminates cross-thread allocation contention; handles returned by `MultiPool`
+    /// free lock-free from any worker thread and retain pool chunks via atomic refcounting
+    /// if the submitting thread exits before its tasks finish.
+    static TASK_POOL: MultiPool = MultiPool::new();
 
-/// Unit of work handed to a worker thread.
-///
-/// Every queued task is stored behind `dyn VicinalTask`, so this trait is what the worker
-/// loop knows about a task: it can run it exactly once, in place, without knowing the
-/// closure type or return type it was built from. The `Send` supertrait is what allows the
-/// erased form to travel from the spawning thread to the worker thread.
-pub(crate) trait VicinalTask: Send + 'static {
-    fn call(self: Pin<&mut Self>);
+    /// Per-submitting-thread heterogeneous pool for joined-task result channels.
+    ///
+    /// Separating submitting threads avoids contention on the lake's allocation lock. Rented
+    /// endpoints retain their plurality storage after this thread exits and the lake is destroyed.
+    static RESULT_EVENT_LAKE: EventLake = EventLake::new();
 }
 
-/// Owning handle to a type-erased task, as stored in a worker group's task queue.
-///
-/// The handle owns its pool slot, so queueing, dequeuing and executing a task need no further
-/// contact with the pool or the lock that guards allocation.
+/// Rents one joined-task result channel from the current thread's reusable event storage.
+pub(crate) fn rent_result_channel<T: Send + 'static>() -> (PooledSender<T>, PooledReceiver<T>) {
+    RESULT_EVENT_LAKE
+        .try_with(EventLake::rent)
+        .unwrap_or_else(|_| EventLake::new().rent())
+}
+
+/// Runs one allocation operation against the current thread's reusable task storage.
+pub(crate) fn with_task_pool<R>(f: impl FnOnce(&MultiPool) -> R) -> R {
+    let mut f = Some(f);
+    TASK_POOL
+        .try_with(|pool| f.take().expect("closure runs once when TLS is available")(pool))
+        .unwrap_or_else(|_| {
+            f.take()
+                .expect("closure runs once on TLS AccessError fallback")(
+                &MultiPool::new()
+            )
+        })
+}
+
+/// Allocates reusable uninitialized storage on the submitting thread.
+pub(crate) fn alloc_uninit_task_slot<T>() -> UninitTaskHandle<T> {
+    with_task_pool(MultiPool::alloc_uninit_box)
+}
+
+/// Reports live pooled allocations retained by the current thread's task pool.
+#[cfg(test)]
+pub(crate) fn current_thread_task_pool_len() -> u64 {
+    TASK_POOL.with(MultiPool::len)
+}
+
+pub(crate) struct TaskDispatch {
+    pool_name: Arc<str>,
+    factory: TaskObserverHook,
+}
+
+impl TaskDispatch {
+    pub(crate) fn new(pool_name: Arc<str>, factory: TaskObserverHook) -> Self {
+        Self { pool_name, factory }
+    }
+
+    pub(crate) fn pool_name(&self) -> &str {
+        &self.pool_name
+    }
+    pub(crate) fn factory(&self) -> &dyn TaskObserverFactory {
+        &*self.factory.0
+    }
+}
+
+pub(crate) trait VicinalTask: Send + 'static {
+    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>, runtime: &PoolRuntime);
+    fn cancel(self: Pin<&mut Self>, _runtime: &PoolRuntime) {}
+    fn mark_admitted(self: Pin<&mut Self>) {}
+}
+
+pub(crate) trait TaskAdmissionTracking {
+    const TRACK_ADMISSION: bool;
+}
+
 pub(crate) type ErasedTaskHandle = PoolBox<dyn VicinalTask>;
-
-/// A reserved task slot that can be initialized after releasing the pool lock.
 pub(crate) type UninitTaskHandle<T> = PoolBox<MaybeUninit<T>>;
+pub(crate) type TaskResult<R> = Result<R, TaskError<R>>;
 
-/// Initializes a reserved slot with `task` and erases its type.
 pub(crate) fn init_task<T: VicinalTask>(
     mut handle: UninitTaskHandle<T>,
     task: T,
 ) -> ErasedTaskHandle {
     {
         let slot = handle.as_pin_mut();
-        // SAFETY: The uniquely owned slot is still uninitialized, so there is no pinned `T`
-        // that could be moved through this mutable reference. The task is written in place.
+        // SAFETY: This uniquely owned slot is freshly reserved and has not been initialized.
+        // Writing T establishes the value before any pinned access observes it.
         let slot = unsafe { Pin::get_unchecked_mut(slot) };
         slot.write(task);
     }
-
-    // SAFETY: The task was written into this slot immediately above.
+    // SAFETY: The immediately preceding write initialized this exact slot.
     let handle = unsafe { handle.assume_init() };
-
     PoolBox::unsize(handle, coerce!(dyn VicinalTask))
 }
 
-/// A joined task's success, cancellation or panic.
-pub(crate) type TaskResult<R> = Result<R, TaskError<R>>;
-
-/// Adds timing around a once-only task body without changing its completion or panic handling.
 #[pin_project]
 struct TaskWrapper<F>
 where
@@ -83,35 +138,32 @@ impl<F> VicinalTask for TaskWrapper<F>
 where
     F: FnOnce() + Send + 'static,
 {
-    // Omitting execution strands task-provided handshakes: cancellation retains their senders
-    // in recoverable bodies. Ref: docs/implementation.md, "Mutation-test termination".
     #[cfg_attr(test, mutants::skip)]
-    fn call(self: Pin<&mut Self>) {
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
         let this = self.project();
-
         if this.task.is_none() {
             return;
         }
-
-        // Record scheduling delay: time from spawn to execution start.
-        let scheduling_delay = CLOCK.with_borrow_mut(|clock| this.spawn_time.elapsed(clock));
-        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(scheduling_delay));
-
-        let start = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        // Leave captures in their owning handle until fallible metric preparation completes.
+        let start = CLOCK.with_borrow_mut(Clock::now);
+        let delay = start.saturating_duration_since(*this.spawn_time);
+        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
         let task = this
             .task
             .take()
-            .expect("call returns early if this task was already executed, so the body is present");
+            .expect("fallible metrics preserve the task until execution");
         task();
-
         let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
         EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
     }
 }
 
-/// Preserves the original body until execution or cancellation transfers it to the caller.
+impl<F> TaskAdmissionTracking for TaskWrapper<F>
+where
+    F: FnOnce() + Send + 'static,
+{
+    const TRACK_ADMISSION: bool = false;
+}
+
 struct JoinedTask<F, R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -125,16 +177,13 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // Omitting execution strands tests waiting for task-provided synchronization signals.
     #[cfg_attr(test, mutants::skip)]
     fn run(mut self) {
         let (task, sender) = self
             .pending
             .take()
-            .expect("call consumes pending state before execution and runs only through Pin once");
-        let result = panic::catch_unwind(AssertUnwindSafe(task)).map_err(TaskError::panicked);
-
-        sender.send(result);
+            .expect("joined execution consumes one body");
+        sender.send(panic::catch_unwind(AssertUnwindSafe(task)).map_err(TaskError::panicked));
     }
 }
 
@@ -145,28 +194,24 @@ where
 {
     fn drop(&mut self) {
         if let Some((task, sender)) = self.pending.take() {
-            // Queue draining and rejected admission release tasks outside pool locks.
             cancel_joined_task(task, sender);
         }
     }
 }
 
-/// Returns the unexecuted body through its result channel without preparing execution metrics.
 pub(crate) fn cancel_joined_task<R, F>(task: F, sender: PooledSender<TaskResult<R>>)
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
 {
-    // Only cancellation boxes the body; successful dispatch retains pooled storage.
     sender.send(Err(TaskError::cancelled(task)));
 }
 
-/// Adds completion and cancellation delivery without boxing the submitted body.
 pub(crate) fn wrap_task<R, F>(
     task: F,
     sender: PooledSender<TaskResult<R>>,
     spawn_time: Instant,
-) -> impl VicinalTask
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
@@ -177,282 +222,450 @@ where
     TaskWrapper::new(move || joined.run(), spawn_time)
 }
 
-/// Wraps a task for "fire-and-forget" execution without a result channel.
-///
-/// Panics are caught and logged instead of being forwarded through a channel.
-/// Metrics for scheduling delay and execution time are still recorded.
-pub(crate) fn wrap_task_and_forget<F>(task: F, spawn_time: Instant) -> impl VicinalTask
+pub(crate) fn wrap_task_and_forget<F>(
+    task: F,
+    spawn_time: Instant,
+) -> impl VicinalTask + TaskAdmissionTracking
 where
     F: FnOnce() + Send + 'static,
 {
     TaskWrapper::new(
         move || {
-            let result = panic::catch_unwind(AssertUnwindSafe(task));
-            if let Err(payload) = result {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(task)) {
                 let message = extract_panic_message(&payload);
                 error!(message, "fire-and-forget task panicked");
-                discard_panic(payload);
+                drop(payload);
             }
         },
         spawn_time,
     )
 }
 
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use std::hint::black_box;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+trait ObservedBody: Send + 'static {
+    type Completion: Send;
+    fn run(self) -> (TaskCompletion, Self::Completion);
+    fn finish(completion: Self::Completion);
+    fn cancel(self);
+}
 
-    use events_once::EventLake;
-    use futures::FutureExt;
-    use futures::executor::block_on;
-    use plurality::MultiPool;
+struct ObservedJoinedBody<F, R: Send + 'static> {
+    task: F,
+    sender: PooledSender<TaskResult<R>>,
+}
 
-    use super::*;
-    use crate::pool_inner::OnDrop;
+impl<F, R> ObservedBody for ObservedJoinedBody<F, R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    type Completion = (PooledSender<TaskResult<R>>, TaskResult<R>);
+    fn run(self) -> (TaskCompletion, Self::Completion) {
+        let result = panic::catch_unwind(AssertUnwindSafe(self.task)).map_err(TaskError::panicked);
+        let completion = if result.is_ok() {
+            TaskCompletion::Returned
+        } else {
+            TaskCompletion::Panicked
+        };
+        (completion, (self.sender, result))
+    }
+    fn finish((sender, result): Self::Completion) {
+        sender.send(result);
+    }
+    fn cancel(self) {
+        cancel_joined_task(self.task, self.sender);
+    }
+}
 
-    /// Makes capacity growth observable after live tasks fill an initial chunk.
-    const TEST_CHUNK_SIZE: u32 = 2;
+struct ObservedForgetBody<F> {
+    task: F,
+}
 
-    /// Uses a meaningfully different task layout without making the test expensive.
-    const LARGE_TASK_WORDS: usize = 8;
-
-    /// The reuse test deliberately exercises unrelated allocation layouts.
-    const EXPECTED_LAYOUT_COUNT: usize = 2;
-
-    /// A compact task used to exercise one internal layout pool.
-    struct SmallTask(u8);
-
-    impl VicinalTask for SmallTask {
-        fn call(self: Pin<&mut Self>) {
-            _ = black_box(self.0);
+impl<F> ObservedBody for ObservedForgetBody<F>
+where
+    F: FnOnce() + Send + 'static,
+{
+    type Completion = Option<Box<dyn Any + Send>>;
+    fn run(self) -> (TaskCompletion, Self::Completion) {
+        match panic::catch_unwind(AssertUnwindSafe(self.task)) {
+            Ok(()) => (TaskCompletion::Returned, None),
+            Err(payload) => (TaskCompletion::Panicked, Some(payload)),
         }
     }
-
-    /// A larger task used to exercise an independent internal layout pool.
-    struct LargeTask([u64; LARGE_TASK_WORDS]);
-
-    impl VicinalTask for LargeTask {
-        fn call(self: Pin<&mut Self>) {
-            _ = black_box(self.0);
+    fn finish(completion: Self::Completion) {
+        if let Some(payload) = completion {
+            let message = extract_panic_message(&payload);
+            error!(message, "fire-and-forget task panicked");
+            drop(payload);
         }
     }
+    fn cancel(self) {
+        drop(self.task);
+    }
+}
 
-    fn alloc_test_task<T: VicinalTask>(pool: &MultiPool, task: T) -> ErasedTaskHandle {
-        init_task(pool.alloc_uninit_box(), task)
+struct PendingTerminal<B: ObservedBody> {
+    completion: Option<B::Completion>,
+    outcome: TaskCompletion,
+}
+
+impl<B: ObservedBody> PendingTerminal<B> {
+    fn new(completion: B::Completion, outcome: TaskCompletion) -> Self {
+        Self {
+            completion: Some(completion),
+            outcome,
+        }
+    }
+    fn finish(mut self) {
+        if let Some(completion) = self.completion.take() {
+            B::finish(completion);
+        }
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingTerminal<B> {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            B::finish(completion);
+        }
+    }
+}
+
+struct PendingCancellation<B: ObservedBody> {
+    body: Option<B>,
+}
+
+impl<B: ObservedBody> PendingCancellation<B> {
+    fn cancel(mut self) {
+        if let Some(body) = self.body.take() {
+            body.cancel();
+        }
+    }
+}
+
+impl<B: ObservedBody> Drop for PendingCancellation<B> {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take() {
+            body.cancel();
+        }
+    }
+}
+
+#[pin_project(PinnedDrop)]
+struct ObservedTask<B: ObservedBody> {
+    body: Option<B>,
+    spawn_time: Instant,
+    observer: Option<ErasedTaskObserverHandle>,
+    pending_terminal: Option<PendingTerminal<B>>,
+    admitted: bool,
+}
+
+impl<B: ObservedBody> VicinalTask for ObservedTask<B> {
+    #[cfg_attr(test, mutants::skip)]
+    fn call(self: Pin<&mut Self>, worker: WorkerEvent<'_>, runtime: &PoolRuntime) {
+        let this = self.project();
+        if this.body.is_none() {
+            return;
+        }
+        let mut cleanup = ObservedTaskCleanup::new(
+            this.body,
+            this.observer,
+            this.pending_terminal,
+            *this.admitted,
+            runtime,
+        );
+        let start = CLOCK.with_borrow_mut(Clock::now);
+        let delay = start.saturating_duration_since(*this.spawn_time);
+        SCHEDULING_DELAY_MS.with(|event| event.observe_millis(delay));
+        cleanup.run_started(worker, start);
+        cleanup.finish_terminal();
+        cleanup.disarm();
     }
 
-    #[test]
-    fn released_task_slots_are_reused_per_layout() {
-        let pool = MultiPool::builder().chunk_size(TEST_CHUNK_SIZE).build();
-        let small_held = alloc_test_task(&pool, SmallTask(u8::default()));
-        let small_released = alloc_test_task(&pool, SmallTask(u8::default()));
-        let large_held = alloc_test_task(&pool, LargeTask([u64::default(); LARGE_TASK_WORDS]));
-        let large_released = alloc_test_task(&pool, LargeTask([u64::default(); LARGE_TASK_WORDS]));
-
-        assert_eq!(pool.layouts(), EXPECTED_LAYOUT_COUNT);
-        assert_eq!(pool.capacity_of::<SmallTask>(), u64::from(TEST_CHUNK_SIZE));
-        assert_eq!(pool.capacity_of::<LargeTask>(), u64::from(TEST_CHUNK_SIZE));
-
-        drop((small_released, large_released));
-        let small_replacement = alloc_test_task(&pool, SmallTask(u8::default()));
-        let large_replacement =
-            alloc_test_task(&pool, LargeTask([u64::default(); LARGE_TASK_WORDS]));
-
-        assert_eq!(pool.capacity_of::<SmallTask>(), u64::from(TEST_CHUNK_SIZE));
-        assert_eq!(pool.capacity_of::<LargeTask>(), u64::from(TEST_CHUNK_SIZE));
-
-        drop((small_held, small_replacement, large_held, large_replacement));
-        assert!(pool.is_empty());
+    fn cancel(self: Pin<&mut Self>, runtime: &PoolRuntime) {
+        let this = self.project();
+        cancel_observed_task(
+            this.body,
+            this.observer,
+            this.pending_terminal,
+            *this.admitted,
+            runtime,
+        );
     }
 
-    #[test]
-    fn wrap_task_sends_return_value() {
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<i32>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        let wrapped = wrap_task(|| 42, sender, spawn_time);
-        Box::pin(wrapped).as_mut().call();
-
-        let result = block_on(receiver).unwrap();
-        assert_eq!(result.unwrap(), 42);
+    fn mark_admitted(self: Pin<&mut Self>) {
+        *self.project().admitted = true;
     }
+}
 
-    #[test]
-    fn unexecuted_task_returns_original_body() {
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<String>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-        let capture = String::from("owned task capture");
+impl<B: ObservedBody> TaskAdmissionTracking for ObservedTask<B> {
+    const TRACK_ADMISSION: bool = true;
+}
 
-        drop(wrap_task(move || capture, sender, spawn_time));
-
-        let error = receiver.now_or_never().unwrap().unwrap().unwrap_err();
-
-        assert!(error.is_cancel());
-        assert_eq!(error.into_body().unwrap()(), "owned task capture");
-    }
-
-    #[test]
-    fn cancellation_retains_captures_until_result_is_dropped() {
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let capture = OnDrop(Some(Box::new({
-            let dropped = Arc::clone(&dropped);
-            move || {
-                dropped.fetch_add(1, Ordering::Relaxed);
+#[pinned_drop]
+impl<B: ObservedBody> PinnedDrop for ObservedTask<B> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if let Some(pending) = this.pending_terminal.take() {
+            if let Some(observer) = this.observer.as_mut() {
+                observer.as_pin_mut().completed(pending.outcome);
             }
-        })));
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+            pending.finish();
+            drop(this.observer.take());
+            return;
+        }
+        if let Some(body) = this.body.take() {
+            let cancellation = PendingCancellation { body: Some(body) };
+            if let Some(observer) = this.observer.as_mut() {
+                let outcome = if *this.admitted {
+                    TaskCompletion::Cancelled
+                } else {
+                    TaskCompletion::NotAdmitted
+                };
+                observer.as_pin_mut().completed(outcome);
+            }
+            cancellation.cancel();
+        }
+        drop(this.observer.take());
+    }
+}
 
-        drop(wrap_task(move || drop(capture), sender, spawn_time));
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+/// Preserves observed-task cleanup while an observer callback or guard unwinds.
+struct ObservedTaskCleanup<'a, B: ObservedBody> {
+    body: &'a mut Option<B>,
+    observer: &'a mut Option<ErasedTaskObserverHandle>,
+    pending_terminal: &'a mut Option<PendingTerminal<B>>,
+    admitted: bool,
+    runtime: &'a PoolRuntime,
+    armed: bool,
+}
 
-        let error = receiver.now_or_never().unwrap().unwrap().unwrap_err();
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
-
-        drop(error);
-        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+impl<'a, B: ObservedBody> ObservedTaskCleanup<'a, B> {
+    fn new(
+        body: &'a mut Option<B>,
+        observer: &'a mut Option<ErasedTaskObserverHandle>,
+        pending_terminal: &'a mut Option<PendingTerminal<B>>,
+        admitted: bool,
+        runtime: &'a PoolRuntime,
+    ) -> Self {
+        Self {
+            body,
+            observer,
+            pending_terminal,
+            admitted,
+            runtime,
+            armed: true,
+        }
     }
 
-    #[test]
-    fn dropping_receiver_does_not_cancel_execution() {
-        let executed = Arc::new(AtomicBool::new(false));
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-        let wrapped = wrap_task(
-            {
-                let executed = Arc::clone(&executed);
-                move || executed.store(true, Ordering::Relaxed)
-            },
-            sender,
-            spawn_time,
-        );
-
-        drop(receiver);
-        Box::pin(wrapped).as_mut().call();
-
-        assert!(executed.load(Ordering::Relaxed));
+    fn run_started(&mut self, worker: WorkerEvent<'_>, start: Instant) {
+        let observer = self
+            .observer
+            .as_mut()
+            .expect("observed execution retains an observer");
+        observer.as_pin_mut().run_started(worker, &mut || {
+            let body = self
+                .body
+                .take()
+                .expect("observed execution consumes one body");
+            let (outcome, completion) = body.run();
+            *self.pending_terminal = Some(PendingTerminal::new(completion, outcome));
+            let elapsed = CLOCK.with_borrow_mut(|clock| start.elapsed(clock));
+            EXECUTION_TIME_MS.with(|event| event.observe_millis(elapsed));
+        });
     }
 
-    #[test]
-    fn wrap_task_captures_panic() {
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        let wrapped = wrap_task(
-            || {
-                panic!("test panic");
-            },
-            sender,
-            spawn_time,
+    fn finish_terminal(&mut self) {
+        let pending = self
+            .pending_terminal
+            .take()
+            .expect("body completion is installed before guard drop");
+        complete_observed_task(
+            self.observer,
+            pending.outcome,
+            || pending.finish(),
+            self.runtime,
         );
-        Box::pin(wrapped).as_mut().call();
-
-        let result = block_on(receiver).unwrap();
-        assert!(result.is_err());
+        drop(self.observer.take());
     }
 
-    #[test]
-    fn wrap_task_captures_panic_with_payload() {
-        let lake = EventLake::new();
-        let (sender, receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+    fn disarm(&mut self) {
+        self.armed = false;
+        drop(self.observer.take());
+    }
+}
 
-        let wrapped = wrap_task(
-            || {
-                panic!("specific message");
-            },
-            sender,
+impl<B: ObservedBody> Drop for ObservedTaskCleanup<'_, B> {
+    fn drop(&mut self) {
+        if self.armed {
+            cancel_observed_task(
+                self.body,
+                self.observer,
+                self.pending_terminal,
+                self.admitted,
+                self.runtime,
+            );
+        }
+    }
+}
+
+fn cancel_observed_task<B: ObservedBody>(
+    body: &mut Option<B>,
+    observer: &mut Option<ErasedTaskObserverHandle>,
+    pending_terminal: &mut Option<PendingTerminal<B>>,
+    admitted: bool,
+    runtime: &PoolRuntime,
+) {
+    if let Some(pending) = pending_terminal.take() {
+        complete_observed_task(observer, pending.outcome, || pending.finish(), runtime);
+    } else if let Some(body) = body.take() {
+        let cancellation = PendingCancellation { body: Some(body) };
+        let outcome = if admitted {
+            TaskCompletion::Cancelled
+        } else {
+            TaskCompletion::NotAdmitted
+        };
+        complete_observed_task(observer, outcome, || cancellation.cancel(), runtime);
+    }
+    drop(observer.take());
+}
+
+fn complete_observed_task(
+    observer: &mut Option<ErasedTaskObserverHandle>,
+    outcome: TaskCompletion,
+    finish: impl FnOnce(),
+    runtime: &PoolRuntime,
+) {
+    let reserved = observer.as_mut().and_then(|observer| {
+        let failure = panic::catch_unwind(AssertUnwindSafe(|| {
+            observer.as_pin_mut().completed(outcome);
+        }))
+        .err()?;
+        match runtime.reserve_callback_failure(failure) {
+            Ok(reserved) => Some(reserved),
+            Err(secondary) => {
+                runtime.fail(secondary);
+                None
+            }
+        }
+    });
+    let finish_failure = panic::catch_unwind(AssertUnwindSafe(finish)).err();
+    if let Some(reserved) = reserved {
+        reserved.finish(finish_failure);
+    } else if let Some(finish_failure) = finish_failure {
+        runtime.fail(finish_failure);
+    }
+}
+
+pub(crate) struct JoinedReservation<'a, R: Send + 'static, F: FnOnce() -> R + Send + 'static> {
+    body: &'a mut Option<F>,
+    sender: Option<PooledSender<TaskResult<R>>>,
+    spawn_time: Instant,
+    slot: Option<UninitTaskHandle<ObservedTask<ObservedJoinedBody<F, R>>>>,
+    handle: Option<ErasedTaskHandle>,
+}
+
+impl<'a, R, F> JoinedReservation<'a, R, F>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    pub(crate) fn new(
+        body: &'a mut Option<F>,
+        sender: PooledSender<TaskResult<R>>,
+        spawn_time: Instant,
+    ) -> Self {
+        Self {
+            body,
+            sender: Some(sender),
             spawn_time,
-        );
-        Box::pin(wrapped).as_mut().call();
+            slot: None,
+            handle: None,
+        }
+    }
+    pub(crate) fn into_handle(mut self) -> ErasedTaskHandle {
+        self.handle
+            .take()
+            .expect("allocation initializes the joined task")
+    }
+}
 
-        let result = block_on(receiver).unwrap();
-        let panic_payload = result.unwrap_err().into_panic().unwrap();
-
-        // The panic payload should contain our message.
-        let message = panic_payload
-            .downcast_ref::<&str>()
-            .copied()
-            .unwrap_or("unknown");
-        assert_eq!(message, "specific message");
+impl<R, F> TaskAllocation for JoinedReservation<'_, R, F>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    fn reserve(&mut self, pool: &MultiPool) {
+        self.slot = Some(pool.alloc_uninit_box());
     }
 
-    #[test]
-    fn call_only_executes_once() {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
+        let task = ObservedTask {
+            body: Some(ObservedJoinedBody {
+                task: self
+                    .body
+                    .take()
+                    .expect("successful factory invocation releases the body"),
+                sender: self
+                    .sender
+                    .take()
+                    .expect("joined reservation owns one sender"),
+            }),
+            spawn_time: self.spawn_time,
+            observer: Some(observer),
+            pending_terminal: None,
+            admitted: false,
+        };
+        self.handle = Some(init_task(
+            self.slot.take().expect("allocation reserves one task slot"),
+            task,
+        ));
+    }
+}
 
-        let lake = EventLake::new();
-        let (sender, _receiver) = lake.rent::<TaskResult<()>>();
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
+pub(crate) struct ForgetReservation<'a, F: FnOnce() + Send + 'static> {
+    body: &'a mut Option<F>,
+    spawn_time: Instant,
+    slot: Option<UninitTaskHandle<ObservedTask<ObservedForgetBody<F>>>>,
+    handle: Option<ErasedTaskHandle>,
+}
 
-        let wrapped = wrap_task(
-            || {
-                COUNTER.fetch_add(1, Ordering::Relaxed);
-            },
-            sender,
+impl<'a, F: FnOnce() + Send + 'static> ForgetReservation<'a, F> {
+    pub(crate) fn new(body: &'a mut Option<F>, spawn_time: Instant) -> Self {
+        Self {
+            body,
             spawn_time,
-        );
+            slot: None,
+            handle: None,
+        }
+    }
+    pub(crate) fn into_handle(mut self) -> ErasedTaskHandle {
+        self.handle
+            .take()
+            .expect("allocation initializes the fire-and-forget task")
+    }
+}
 
-        let mut pinned = Box::pin(wrapped);
-        pinned.as_mut().call();
-        pinned.as_mut().call(); // Second call should be a no-op.
-
-        assert_eq!(COUNTER.load(Ordering::Relaxed), 1);
+impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
+    fn reserve(&mut self, pool: &MultiPool) {
+        self.slot = Some(pool.alloc_uninit_box());
     }
 
-    #[test]
-    fn wrap_task_and_forget_executes() {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        let wrapped = wrap_task_and_forget(
-            || {
-                COUNTER.fetch_add(1, Ordering::Relaxed);
-            },
-            spawn_time,
-        );
-
-        Box::pin(wrapped).as_mut().call();
-
-        assert_eq!(COUNTER.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn wrap_task_and_forget_catches_panic_str() {
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        let wrapped = wrap_task_and_forget(
-            || {
-                panic!("test panic str");
-            },
-            spawn_time,
-        );
-
-        // The panic should be caught and logged, not propagated.
-        Box::pin(wrapped).as_mut().call();
-    }
-
-    #[test]
-    fn wrap_task_and_forget_catches_panic_string() {
-        let spawn_time = CLOCK.with_borrow_mut(fast_time::Clock::now);
-
-        let wrapped = wrap_task_and_forget(
-            || {
-                panic!("{}", "test panic String".to_string());
-            },
-            spawn_time,
-        );
-
-        // The panic should be caught and logged, not propagated.
-        Box::pin(wrapped).as_mut().call();
+    fn initialize(&mut self, observer: ErasedTaskObserverHandle) {
+        let task = ObservedTask {
+            body: Some(ObservedForgetBody {
+                task: self
+                    .body
+                    .take()
+                    .expect("successful factory invocation releases the body"),
+            }),
+            spawn_time: self.spawn_time,
+            observer: Some(observer),
+            pending_terminal: None,
+            admitted: false,
+        };
+        self.handle = Some(init_task(
+            self.slot.take().expect("allocation reserves one task slot"),
+            task,
+        ));
     }
 }

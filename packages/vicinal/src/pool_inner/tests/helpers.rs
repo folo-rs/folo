@@ -11,10 +11,11 @@ use futures::FutureExt;
 use many_cpus::fake::{HardwareBuilder, ProcessorBuilder};
 use many_cpus::{Processor, SystemHardware};
 
+use crate::hooks::WorkerEvent;
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroup, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{ErasedTaskHandle, Scheduler, VicinalTask, WorkerGroupState, init_task};
+use crate::{ErasedTaskHandle, PoolRuntime, Scheduler, VicinalTask, init_task};
 
 /// Provides one stable group for tests unrelated to built-in topology routing.
 #[derive(Clone, Debug)]
@@ -109,7 +110,7 @@ pub(crate) fn affinity(hardware: &SystemHardware) -> BTreeSet<u32> {
 pub(crate) struct NoopTask;
 
 impl VicinalTask for NoopTask {
-    fn call(self: Pin<&mut Self>) {}
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {}
 }
 
 /// Detects abandoned captures and can re-enter the pool during destruction.
@@ -124,17 +125,14 @@ impl Drop for OnDrop {
 }
 
 impl VicinalTask for OnDrop {
-    fn call(self: Pin<&mut Self>) {
+    fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
         panic!("an abandoned task must not execute");
     }
 }
 
 /// Places a probe between allocation and admission without injecting production-only branches.
-pub(crate) fn probe(
-    state: &WorkerGroupState,
-    callback: impl FnOnce() + Send + 'static,
-) -> ErasedTaskHandle {
-    let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+pub(crate) fn probe(callback: impl FnOnce() + Send + 'static) -> ErasedTaskHandle {
+    let slot = crate::alloc_uninit_task_slot();
     init_task(slot, OnDrop(Some(Box::new(callback))))
 }
 

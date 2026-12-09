@@ -54,7 +54,8 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
             let scheduler = pool.scheduler();
             let group = inner.groups.add_synthetic("sibling startup fixture");
             let state = group.state();
-            let slot = state.task_pool.lock().unwrap().alloc_uninit_box();
+            let before = crate::current_thread_task_pool_len();
+            let slot = crate::alloc_uninit_task_slot();
             let mut spawned = 0_u32;
 
             // Admission may observe the concurrent failure or finish before poisoning is published.
@@ -97,7 +98,7 @@ fn initialization_failure_during_sibling_startup_joins_every_worker() {
             let initialized = initialized.load(Ordering::Relaxed);
             assert!((1..=WORKERS as usize).contains(&initialized));
             assert_eq!(inner.runtime.active_workers(), 0);
-            assert!(state.task_pool.lock().unwrap().is_empty());
+            assert_eq!(crate::current_thread_task_pool_len(), before);
             assert!(inner.runtime.is_poisoned());
             assert_panics(|| scheduler.spawn(|| {}));
         }

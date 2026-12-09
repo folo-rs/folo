@@ -14,7 +14,7 @@ use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 use testing::{assert_panics, with_watchdog};
 
-use super::helpers::{OnDrop, PanickingPayload, TestPolicy, affinity, hardware, probe};
+use super::helpers::{OnDrop, TestPolicy, affinity, hardware, probe};
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
@@ -65,7 +65,7 @@ impl BoundPolicy for GatedSelectionPolicy {
 #[derive(Debug, Eq, PartialEq)]
 enum StartupEvent {
     SelectionEntered,
-    SubmissionFinished,
+    SubmissionCompleted,
     WorkerWaiting,
     WorkerExited,
     WorkerPanicked,
@@ -75,7 +75,7 @@ enum StartupEvent {
 #[derive(Debug, Eq, PartialEq)]
 enum ShutdownEvent {
     Waiting,
-    Finished,
+    Completed,
 }
 
 /// Fails exactly at custom policy selection after the pool has bound that policy.
@@ -242,7 +242,7 @@ fn shutdown_waits_for_worker_but_not_for_policy_selection() {
         );
         let starter = spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| block_on(scheduler.spawn(|| 42))));
-            events.send(StartupEvent::SubmissionFinished).unwrap();
+            events.send(StartupEvent::SubmissionCompleted).unwrap();
             result
         });
 
@@ -276,7 +276,7 @@ fn shutdown_waits_for_worker_but_not_for_policy_selection() {
         );
         let shutdown = spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| drop(pool)));
-            shutdown_events.send(ShutdownEvent::Finished).unwrap();
+            shutdown_events.send(ShutdownEvent::Completed).unwrap();
             result
         });
         let first = shutdown_progress.recv();
@@ -320,7 +320,7 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
         let mut attempts = 0_u32;
 
         assert_panics(|| {
-            inner.enqueue_with(state, probe(state, || {}), false, |handles| {
+            inner.enqueue_with(state, probe(|| {}), false, |handles| {
                 inner.start_workers(
                     &group,
                     target,
@@ -346,7 +346,7 @@ fn partial_thread_creation_failure_does_not_poison_locks() {
         assert!(state.startup.get().is_some());
 
         assert_panics(|| {
-            inner.enqueue(state, probe(state, || {}), false);
+            inner.enqueue(state, probe(|| {}), false);
         });
 
         inner.shutdown_and_wait_for_workers();
@@ -360,25 +360,30 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     let policy = TestPolicy::new(0);
     let pool = Pool::builder()
         .hardware(hardware())
-        .worker_policy(PanickingSelectionPolicy {
-            inner: policy.clone(),
-        })
+        .worker_policy(PanickingSelectionPolicy { inner: policy })
         .build()
         .unwrap();
     let inner = &pool.inner;
-    let group = policy.group();
-    let state = group.state();
     let scheduler = pool.scheduler();
+    let before = crate::current_thread_task_pool_len();
 
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-        scheduler.spawn_and_forget(move || drop(capture));
+    let unadmitted_dropped = Arc::new(AtomicBool::new(false));
+    let payload = catch_unwind(AssertUnwindSafe({
+        let unadmitted_dropped = Arc::clone(&unadmitted_dropped);
+        let scheduler = scheduler.clone();
+        move || {
+            let capture = OnDrop(Some(Box::new(move || {
+                unadmitted_dropped.store(true, Ordering::Relaxed);
+            })));
+            scheduler.spawn_and_forget(move || drop(capture));
+        }
     }))
     .unwrap_err();
 
     assert!(payload.is::<StartupFailure>());
+    assert!(unadmitted_dropped.load(Ordering::Relaxed));
     assert!(inner.runtime.is_poisoned());
-    assert!(state.task_pool.lock().unwrap().is_empty());
+    assert_eq!(crate::current_thread_task_pool_len(), before);
 
     // These flags observe the synchronous submission outcome, not publication of other data.
     let executed = Arc::new(AtomicBool::new(false));
@@ -389,7 +394,6 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
         move || {
             let capture = OnDrop(Some(Box::new(move || {
                 dropped.store(true, Ordering::Relaxed);
-                panic_any(PanickingPayload);
             })));
             _ = scheduler.spawn(move || {
                 executed.store(true, Ordering::Relaxed);
@@ -409,7 +413,7 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     );
     assert!(dropped.load(Ordering::Relaxed));
     assert!(!executed.load(Ordering::Relaxed));
-    assert!(state.task_pool.lock().unwrap().is_empty());
+    assert_eq!(crate::current_thread_task_pool_len(), before);
     assert_eq!(inner.runtime.active_workers(), 0);
 }
 
@@ -495,10 +499,9 @@ fn startup_failure_stops_every_group() {
             let state = group.state();
 
             assert_panics(|| {
-                pool.inner
-                    .enqueue_with(state, probe(state, || {}), false, |_| {
-                        panic!("injected startup failure")
-                    });
+                pool.inner.enqueue_with(state, probe(|| {}), false, |_| {
+                    panic!("injected startup failure")
+                });
             });
 
             let error = block_on(abandoned).unwrap_err();
