@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::mem::replace;
 use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use tracing::error;
 use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
-use crate::{NEVER_POISONED, PanicFailures, ThreadInit, WorkerGroupState, extract_panic_message};
+use crate::{NEVER_POISONED, ThreadInit, WorkerGroupState, extract_panic_message};
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
@@ -121,13 +121,13 @@ impl PoolRuntime {
     pub(crate) fn release_thread_init(&self) {
         let callback = self.thread_init.lock().expect(NEVER_POISONED).take();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(callback))) {
-            self.fail(PanicFailures::new(payload));
+            self.fail(payload);
         }
     }
 
     /// Keeps the group notification callback alive until its failure is published.
-    pub(crate) fn retain_group_added_hook(&self) -> Option<RetainedLifecycleHook<'_>> {
-        self.hooks.retain_lifecycle_hook(&self.pool_name)
+    pub(crate) fn retain_group_added_hook(&self) -> Option<RetainedLifecycleHook> {
+        self.hooks.retain_lifecycle_hook()
     }
 
     pub(crate) fn notify_worker_joined(&self, group_id: WorkerGroupId) {
@@ -144,7 +144,11 @@ impl PoolRuntime {
 
     /// Detaches pool and group hook ownership after terminal task cleanup.
     pub(crate) fn release_hooks(&self) {
-        self.hooks.release(&self.pool_name);
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.hooks.release(&self.pool_name);
+        })) {
+            self.fail(payload);
+        }
     }
 
     pub(crate) fn has_lifecycle_hook(&self) -> bool {
@@ -386,31 +390,29 @@ impl PoolRuntime {
     /// Returns whether this boundary published the first failure.
     ///
     /// Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
-    pub(crate) fn fail(&self, failures: PanicFailures) -> bool {
-        let (message, mut lifecycle_hook) = {
+    pub(crate) fn fail(&self, payload: Box<dyn Any + Send>) -> bool {
+        let (message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             if !matches!(*failure, FailureState::Vacant) {
                 drop(failure);
-                self.report_secondary_failure(failures);
+                self.report_secondary_failure(payload);
                 return false;
             }
-            let message = extract_panic_message(failures.primary());
+            let message = extract_panic_message(&payload);
             // Reserve the hook before publishing poison so shutdown cannot detach it before
             // reporting. Release the lock before any diagnostic or callback can reenter.
-            let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
-            *failure = FailureState::Publishing(Some(failures));
+            let lifecycle_hook = self.hooks.retain_lifecycle_hook();
+            *failure = FailureState::Publishing(Some(payload));
             self.poisoned.store(true, Ordering::Release);
             (message, lifecycle_hook)
         };
 
-        match catch_unwind(AssertUnwindSafe(|| {
-            self.complete_failure(&message, lifecycle_hook.as_mut())
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.complete_failure(&message, lifecycle_hook.as_ref());
         })) {
-            Ok(cleanup) => self.finish_failure_publication(cleanup),
-            Err(payload) => {
-                self.finish_failure_publication(Some(PanicFailures::new(payload)));
-            }
+            self.report_secondary_failure(payload);
         }
+        self.finish_failure_publication();
         drop(lifecycle_hook);
         true
     }
@@ -421,17 +423,17 @@ impl PoolRuntime {
     /// admission is already closed. Submissions can claim the panic before reporting finishes.
     pub(crate) fn reserve_callback_failure(
         &self,
-        failures: PanicFailures,
-    ) -> Result<ReservedCallbackFailure<'_>, PanicFailures> {
+        payload: Box<dyn Any + Send>,
+    ) -> Result<ReservedCallbackFailure<'_>, Box<dyn Any + Send>> {
         let (lifecycle_hook, message) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             if !matches!(*failure, FailureState::Vacant) {
-                return Err(failures);
+                return Err(payload);
             }
 
-            let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
-            let message = extract_panic_message(failures.primary());
-            *failure = FailureState::Publishing(Some(failures));
+            let lifecycle_hook = self.hooks.retain_lifecycle_hook();
+            let message = extract_panic_message(&payload);
+            *failure = FailureState::Publishing(Some(payload));
             self.poisoned.store(true, Ordering::Release);
             (lifecycle_hook, message)
         };
@@ -448,19 +450,13 @@ impl PoolRuntime {
     }
 
     /// Reports a later hook failure without replacing the first cause.
-    pub(crate) fn fail_cleanup_hook(&self, failures: PanicFailures) -> bool {
-        self.fail(failures)
+    pub(crate) fn fail_cleanup_hook(&self, payload: Box<dyn Any + Send>) -> bool {
+        self.fail(payload)
     }
 
     /// Reports task cleanup failures without replacing an earlier failure.
-    pub(crate) fn fail_task_cleanup(&self, failures: PanicFailures) -> bool {
-        self.fail(failures)
-    }
-
-    /// Claims a policy panic before unwinding the selection guard wakes the group's workers.
-    pub(crate) fn propagate_selection_failure(&self, payload: Box<dyn Any + Send>) -> ! {
-        let claim = self.fail_for_submission(payload);
-        resume_unwind(Box::new(ClaimedSelectionFailure(claim)));
+    pub(crate) fn fail_task_cleanup(&self, payload: Box<dyn Any + Send>) -> bool {
+        self.fail(payload)
     }
 
     /// Publishes a failure whose submitting thread owns the payload through diagnostic reentry.
@@ -470,114 +466,53 @@ impl PoolRuntime {
     pub(crate) fn fail_for_submission(
         &self,
         payload: Box<dyn Any + Send>,
-    ) -> Option<PanicFailures> {
-        let payload = match payload.downcast::<ClaimedSelectionFailure>() {
-            Ok(claimed) => return claimed.0,
-            Err(payload) => payload,
-        };
-        let (failures, message, mut lifecycle_hook) = {
+    ) -> Option<Box<dyn Any + Send>> {
+        let (claimed, message, lifecycle_hook) = {
             let mut failure = self.failure.lock().expect(NEVER_POISONED);
             let previous = replace(&mut *failure, FailureState::Unavailable);
             match previous {
                 FailureState::Vacant => {
-                    let failures = PanicFailures::new(payload);
-                    let message = extract_panic_message(failures.primary());
+                    let message = extract_panic_message(&payload);
                     // Reserve the lifecycle hook before publishing poison so concurrent shutdown
                     // cannot detach the hook before `complete_failure` delivers `PoolPoisoned`.
-                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
+                    let lifecycle_hook = self.hooks.retain_lifecycle_hook();
                     self.poisoned.store(true, Ordering::Release);
-                    (failures, Some(message), lifecycle_hook)
+                    (payload, Some(message), lifecycle_hook)
                 }
                 FailureState::Retained(retained) => {
                     drop(failure);
-                    self.report_secondary_failure(PanicFailures::new(payload));
+                    self.report_secondary_failure(payload);
                     (retained, None, None)
                 }
                 FailureState::Publishing(mut publishing) => {
                     let retained = publishing.take();
                     *failure = FailureState::Publishing(publishing);
                     drop(failure);
-                    self.report_secondary_failure(PanicFailures::new(payload));
+                    self.report_secondary_failure(payload);
                     return retained;
                 }
                 FailureState::Unavailable => {
                     drop(failure);
-                    self.report_secondary_failure(PanicFailures::new(payload));
+                    self.report_secondary_failure(payload);
                     return None;
                 }
             }
         };
 
         if let Some(message) = message {
-            match catch_unwind(AssertUnwindSafe(|| {
-                self.complete_failure(&message, lifecycle_hook.as_mut())
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| {
+                self.complete_failure(&message, lifecycle_hook.as_ref());
             })) {
-                Ok(Some(cleanup)) => self.report_secondary_failure(cleanup),
-                Ok(None) => {}
-                Err(payload) => {
-                    self.report_secondary_failure(PanicFailures::new(payload));
-                }
+                self.report_secondary_failure(secondary);
             }
-            if let Some(payload) = lifecycle_hook.and_then(RetainedLifecycleHook::release) {
-                self.report_secondary_failure(PanicFailures::new(payload));
-            }
+            drop(lifecycle_hook);
         }
 
-        Some(failures)
-    }
-
-    /// Claims a cleanup panic so reentrant submission cannot steal its payload.
-    pub(crate) fn fail_for_direct_propagation(
-        &self,
-        payload: Box<dyn Any + Send>,
-    ) -> PanicFailures {
-        self.fail_for_direct_propagation_inner(payload)
-    }
-
-    /// Distinguishes callback failures from incidental cleanup panics at the direct boundary.
-    fn fail_for_direct_propagation_inner(&self, payload: Box<dyn Any + Send>) -> PanicFailures {
-        let (mut failures, message, mut lifecycle_hook) = {
-            let mut failure = self.failure.lock().expect(NEVER_POISONED);
-            let previous = replace(&mut *failure, FailureState::Unavailable);
-            match previous {
-                FailureState::Vacant => {
-                    let failures = PanicFailures::new(payload);
-                    let message = extract_panic_message(failures.primary());
-                    let lifecycle_hook = self.hooks.retain_lifecycle_hook(&self.pool_name);
-                    self.poisoned.store(true, Ordering::Release);
-                    (failures, message, lifecycle_hook)
-                }
-
-                previous => {
-                    *failure = previous;
-                    drop(failure);
-                    let failures = PanicFailures::new(payload);
-                    return failures;
-                }
-            }
-        };
-
-        match catch_unwind(AssertUnwindSafe(|| {
-            self.complete_failure(&message, lifecycle_hook.as_mut())
-        })) {
-            Ok(Some(cleanup)) => failures.append(cleanup),
-            Ok(None) => {}
-            Err(payload) => {
-                failures.append(PanicFailures::new(payload));
-            }
-        }
-        if let Some(payload) = lifecycle_hook.and_then(RetainedLifecycleHook::release) {
-            failures.append(PanicFailures::new(payload));
-        }
-
-        failures
+        Some(claimed)
     }
 
     /// Completes reporting without changing ownership of the first failure.
-    fn finish_failure_publication(&self, cleanup: Option<PanicFailures>) {
-        if let Some(cleanup) = cleanup {
-            self.report_secondary_failure(cleanup);
-        }
+    fn finish_failure_publication(&self) {
         #[cfg(test)]
         if let Some(before_finish) = self.before_failure_publication_finish.get() {
             before_finish();
@@ -596,58 +531,40 @@ impl PoolRuntime {
         self.failure_published.notify_all();
     }
 
-    /// Reports first publication and drains queues without disposing of caught payloads.
-    fn complete_failure(
-        &self,
-        message: &str,
-        lifecycle_hook: Option<&mut RetainedLifecycleHook<'_>>,
-    ) -> Option<PanicFailures> {
+    /// Reports first publication and drains queues.
+    fn complete_failure(&self, message: &str, lifecycle_hook: Option<&RetainedLifecycleHook>) {
         // Terminal state must be visible before diagnostics can re-enter the pool.
         // The failure-state mutex is no longer held while tracing invokes subscribers.
         self.signal_stop(StopReason::Failure);
-        let mut failures = catch_unwind(AssertUnwindSafe(|| {
-            error!(
-                target: POOL_LOG_TARGET,
-                pool_id = self.pool_id,
-                message,
-                "worker pool infrastructure failed"
-            );
-        }))
-        .err()
-        .map(PanicFailures::new);
+        error!(
+            target: POOL_LOG_TARGET,
+            pool_id = self.pool_id,
+            message,
+            "worker pool infrastructure failed"
+        );
         self.drain_groups(|result| {
             if let Err(payload) = result {
                 let message = extract_panic_message(&payload);
-                let mut cleanup = PanicFailures::new(payload);
-                cleanup.record_diagnostic(|| {
-                    error!(message, "failure during worker pool cleanup");
-                });
-                failures = Some(match failures.take() {
-                    Some(mut earlier) => {
-                        earlier.append(cleanup);
-                        earlier
-                    }
-                    None => cleanup,
-                });
+                error!(message, "failure during worker pool cleanup");
             }
         });
         // Emit `PoolPoisoned` after terminal state is published and queues are drained,
         // outside all locks.
         if let Some(hook) = lifecycle_hook {
-            hook.notify_pool_poisoned();
+            hook.notify_pool_poisoned(&self.pool_name);
         }
-        failures
     }
 
     /// Reports a secondary failure without replacing or re-panicking the retained cause.
-    // A no-op still safely disposes of `failures`. Only its diagnostic disappears; the
+    // A no-op still drops `payload`. Only its diagnostic disappears; the
     // process-isolated tracing integration target, not library mutation tests, observes it.
     #[cfg_attr(test, mutants::skip)]
-    fn report_secondary_failure(&self, mut failures: PanicFailures) {
-        let message = extract_panic_message(failures.primary());
-        failures.record_diagnostic(|| {
+    fn report_secondary_failure(&self, payload: Box<dyn Any + Send>) {
+        let message = extract_panic_message(&payload);
+        _ = catch_unwind(AssertUnwindSafe(|| {
             trace_secondary_failure(self.pool_id, &message);
-        });
+        }));
+        drop(payload);
     }
 
     /// Drains every registered queue outside the registry lock after terminal publication.
@@ -669,14 +586,14 @@ impl PoolRuntime {
     ///
     /// An unavailable submission-owned payload remains unavailable so reentrant shutdown
     /// cannot consume it.
-    pub(crate) fn take_failure(&self) -> Option<PanicFailures> {
+    pub(crate) fn take_failure(&self) -> Option<Box<dyn Any + Send>> {
         let mut failure = self.failure.lock().expect(NEVER_POISONED);
         failure.take_retained()
     }
 
     /// Claims a build failure after its publisher finishes reporting, even when a policy
     /// registers groups on a thread that never participates as a worker.
-    pub(crate) fn take_build_failure(&self) -> Option<PanicFailures> {
+    pub(crate) fn take_build_failure(&self) -> Option<Box<dyn Any + Send>> {
         let failure = self.failure.lock().expect(NEVER_POISONED);
         self.failure_published
             .wait_while(failure, |state| {
@@ -702,60 +619,54 @@ struct RegisteredGroup {
 
 /// Tracks which boundary owns propagation of infrastructure and incidental failures.
 ///
-/// The retained owner keeps the first payload primary and later failures secondary. Ownership
+/// Once a payload is recorded in the poison slot, later failures never overwrite it. Ownership
 /// stays explicit so a worker, submission and later cleanup cannot consume the same payload
 /// concurrently.
 enum FailureState {
     Vacant,
-    Retained(PanicFailures),
-    Publishing(Option<PanicFailures>),
+    Retained(Box<dyn Any + Send>),
+    Publishing(Option<Box<dyn Any + Send>>),
     Unavailable,
 }
 
 /// Owns lifecycle-hook delivery between callback-failure reservation and publication.
 pub(crate) struct ReservedCallbackFailure<'a> {
     runtime: &'a PoolRuntime,
-    lifecycle_hook: Option<RetainedLifecycleHook<'a>>,
+    lifecycle_hook: Option<RetainedLifecycleHook>,
     message: String,
 }
 
 impl ReservedCallbackFailure<'_> {
     /// Reports a later terminal callback panic and completes failure publication.
-    pub(crate) fn finish(mut self, later_failure: Option<PanicFailures>) {
-        if let Some(failures) = later_failure {
-            _ = self.runtime.fail_cleanup_hook(failures);
+    pub(crate) fn finish(mut self, later_failure: Option<Box<dyn Any + Send>>) {
+        if let Some(payload) = later_failure {
+            _ = self.runtime.fail_cleanup_hook(payload);
         }
 
-        match catch_unwind(AssertUnwindSafe(|| {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             self.runtime
-                .complete_failure(&self.message, self.lifecycle_hook.as_mut())
+                .complete_failure(&self.message, self.lifecycle_hook.as_ref());
         })) {
-            Ok(cleanup) => self.runtime.finish_failure_publication(cleanup),
-            Err(payload) => self
-                .runtime
-                .finish_failure_publication(Some(PanicFailures::new(payload))),
+            self.runtime.report_secondary_failure(payload);
         }
+        self.runtime.finish_failure_publication();
         drop(self.lifecycle_hook.take());
     }
 }
 
 impl FailureState {
     /// Transfers the first cause even while its publisher is still running callbacks.
-    fn take_retained(&mut self) -> Option<PanicFailures> {
+    fn take_retained(&mut self) -> Option<Box<dyn Any + Send>> {
         match self {
-            Self::Publishing(failures) => failures.take(),
+            Self::Publishing(payload) => payload.take(),
             Self::Retained(_) => match replace(self, Self::Unavailable) {
-                Self::Retained(failures) => Some(failures),
+                Self::Retained(payload) => Some(payload),
                 _ => unreachable!("the retained state was just observed"),
             },
             Self::Vacant | Self::Unavailable => None,
         }
     }
 }
-
-/// Carries the selecting submission's claim to its surrounding task cleanup boundary without
-/// asking the runtime to publish or claim that panic a second time.
-struct ClaimedSelectionFailure(Option<PanicFailures>);
 
 /// Identifies the request that actually stopped workers, independently of subsequent failures.
 enum StopReason {
@@ -890,14 +801,13 @@ mod tests {
 
         with_default(subscriber, || {
             let failure: Box<dyn Any + Send> = Box::new(OriginalFailure);
-            runtime.fail(PanicFailures::new(failure));
+            runtime.fail(failure);
         });
 
         assert!(state_was_ready.load(Ordering::Relaxed));
         let failure = runtime
             .take_failure()
-            .expect("the infrastructure failure remains claimable")
-            .into_primary();
+            .expect("the infrastructure failure remains claimable");
         assert!(failure.is::<OriginalFailure>());
     }
 
@@ -912,15 +822,13 @@ mod tests {
         }
 
         let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
-        runtime.fail(PanicFailures::new(Box::new("primary")));
+        runtime.fail(Box::new("primary"));
         let drops = Arc::new(AtomicUsize::new(0));
 
-        runtime.fail(PanicFailures::new(Box::new(SecondaryPayload(Arc::clone(
-            &drops,
-        )))));
+        runtime.fail(Box::new(SecondaryPayload(Arc::clone(&drops))));
 
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        let failure = runtime.take_failure().unwrap().into_primary();
+        let failure = runtime.take_failure().unwrap();
         assert_eq!(failure.downcast_ref::<&str>(), Some(&"primary"));
     }
 
@@ -942,20 +850,17 @@ mod tests {
         }
 
         let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
-        runtime.fail(PanicFailures::new(Box::new("primary")));
+        runtime.fail(Box::new("primary"));
         let unlocked = Arc::new(AtomicBool::new(false));
         let later = ReentrantPayload {
             runtime: Arc::clone(&runtime),
             unlocked: Arc::clone(&unlocked),
         };
-        let failures = runtime.fail_for_submission(Box::new(later));
+        let failure = runtime.fail_for_submission(Box::new(later));
 
         // An independent submission hook failure neither replaces the worker cause nor
         // holds its lock while disposing of the secondary payload.
-        assert_eq!(
-            failures.unwrap().primary().downcast_ref::<&str>(),
-            Some(&"primary")
-        );
+        assert_eq!(failure.unwrap().downcast_ref::<&str>(), Some(&"primary"));
         assert!(unlocked.load(Ordering::Relaxed));
     }
 
@@ -984,16 +889,16 @@ mod tests {
         let publisher = spawn({
             let runtime = Arc::clone(&runtime);
             move || {
-                runtime.fail(PanicFailures::new(Box::new("primary")));
+                runtime.fail(Box::new("primary"));
                 drop(entered);
             }
         });
         arrival.recv().unwrap();
-        runtime.fail(PanicFailures::new(Box::new("unrelated observer")));
+        runtime.fail(Box::new("unrelated observer"));
         let failure = runtime
             .take_failure()
             .expect("the original cause is claimable during publication");
-        assert_eq!(failure.primary().downcast_ref::<&str>(), Some(&"primary"));
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"primary"));
         assert!(runtime.take_failure().is_none());
         release.send(()).unwrap();
         publisher.join().unwrap();
@@ -1012,26 +917,9 @@ mod tests {
 
         let drops = Arc::new(AtomicUsize::new(0));
         let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
-        runtime.fail(PanicFailures::new(Box::new(Payload(Arc::clone(&drops)))));
+        runtime.fail(Box::new(Payload(Arc::clone(&drops))));
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(runtime);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn shutdown_hook_panic_does_not_consume_retained_worker_failure() {
-        struct WorkerFailure;
-
-        let runtime = PoolRuntime::new(1, "test".to_string(), None, PoolHooksConfig::default());
-        runtime.fail(PanicFailures::new(Box::new(WorkerFailure)));
-
-        let shutdown = runtime.fail_for_direct_propagation(Box::new("shutdown hook failure"));
-        assert_eq!(
-            shutdown.primary().downcast_ref::<&str>(),
-            Some(&"shutdown hook failure")
-        );
-
-        let worker = runtime.take_failure().unwrap();
-        assert!(worker.primary().is::<WorkerFailure>());
     }
 }

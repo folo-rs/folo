@@ -13,8 +13,7 @@ use crate::worker_policy::WorkerGroupId;
 use crate::{
     ErasedTaskHandle, ForgetReservation, JoinHandle, JoinedReservation, PoolInner,
     TaskAdmissionTracking, TaskDispatch, TaskResult, VicinalTask, WorkerGroupState,
-    cancel_joined_task, discard_task_after_failure, init_task, rent_result_channel, wrap_task,
-    wrap_task_and_forget,
+    cancel_joined_task, init_task, rent_result_channel, wrap_task, wrap_task_and_forget,
 };
 
 /// A clonable handle for spawning tasks on a pool.
@@ -228,9 +227,9 @@ impl Scheduler {
         if let Err(payload) = allocation {
             // Claim the factory failure before disposing retained dispatch state. Dropping the
             // factory capture can reenter the scheduler and must observe this poison first.
-            let failures = self.inner.runtime.fail_for_submission(payload);
-            let cleanup = discard_task_after_failure(reservation);
-            return Err(SubmissionFailure::new(failures, cleanup));
+            let payload = self.inner.runtime.fail_for_submission(payload);
+            drop(reservation);
+            return Err(SubmissionFailure::new(payload));
         }
         let observer = allocation.expect("successful factory invocation retains its observer");
         reservation.initialize(observer);

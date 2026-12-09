@@ -15,7 +15,7 @@ use tracing::{Event, Metadata, Subscriber};
 
 use super::helpers::{NoopTask, OnDrop, PanickingPayload, TestPolicy, hardware, probe};
 use crate::hooks::{LifecycleEvent, TaskCompletion, TaskObserver, WorkerEvent};
-use crate::{PanicFailures, Pool, init_task};
+use crate::{Pool, init_task};
 
 #[test]
 fn finished_hook_of_running_task_does_not_replace_independent_failure() {
@@ -44,7 +44,7 @@ fn finished_hook_of_running_task_does_not_replace_independent_failure() {
         scheduler.spawn_and_forget(move || {
             // The task is already running when a separate boundary closes admission. Its
             // normal Completed event is not part of cleanup of that failure.
-            runtime.fail(PanicFailures::new(Box::new("independent failure")));
+            runtime.fail(Box::new("independent failure"));
         });
         policy.group().add_worker().run();
         let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
@@ -140,7 +140,7 @@ fn worker_left_follows_the_reason_the_worker_was_stopped() {
                 if clean_stop_first {
                     runtime.stop_workers();
                 }
-                runtime.fail(PanicFailures::new(Box::new("original failure")));
+                runtime.fail(Box::new("original failure"));
             });
             policy.group().add_worker().run();
             let panic = panic::catch_unwind(|| scheduler.spawn_and_forget(|| ())).unwrap_err();
@@ -249,9 +249,7 @@ fn poisoned_enqueue_preserves_existing_runtime_failure() {
         .unwrap();
     let group = policy.group();
     let state = group.state();
-    pool.inner
-        .runtime
-        .fail(PanicFailures::new(Box::new(OriginalFailure)));
+    pool.inner.runtime.fail(Box::new(OriginalFailure));
     let slot = crate::alloc_uninit_task_slot();
 
     let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
@@ -305,7 +303,9 @@ fn shutdown_description_failure_poisons_before_task_cleanup() {
         .unwrap_err()
     });
 
-    assert!(payload.is::<DescriptionFailure>());
+    // The panic during rejected-task cleanup overrides the description formatting panic, while
+    // the pool is already poisoned before rejected-task cleanup runs.
+    assert!(payload.is::<TaskCleanupFailure>());
     assert!(cleanup_state.recv().unwrap());
     assert!(pool.inner.runtime.is_poisoned());
 }

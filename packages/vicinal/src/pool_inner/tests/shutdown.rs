@@ -15,13 +15,13 @@ use new_zealand::nz;
 use testing::{assert_panics, with_watchdog};
 
 use super::helpers::{
-    NoopTask, OnDrop, PanickingPayload, TestPolicy, assert_retained_scheduler, hardware, pin,
-    probe, regional_hardware,
+    NoopTask, OnDrop, TestPolicy, assert_retained_scheduler, hardware, pin, probe,
+    regional_hardware,
 };
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{BuiltInWorkerPolicy, JoinHandle, PanicFailures, Pool, Scheduler};
+use crate::{BuiltInWorkerPolicy, JoinHandle, Pool, Scheduler};
 
 /// Records whether submissions after shutdown reach custom policy selection.
 #[derive(Debug)]
@@ -245,6 +245,9 @@ fn shutdown_retains_the_first_cleanup_failure() {
     /// Marks the first retained cleanup payload.
     struct FirstFailure;
 
+    /// Marks a later cleanup payload that must not overwrite the first.
+    struct SecondFailure;
+
     let policy = TestPolicy::new(0);
     let pool = Pool::builder()
         .hardware(hardware())
@@ -259,7 +262,7 @@ fn shutdown_retains_the_first_cleanup_failure() {
     {
         let mut queues = state.queues.lock().unwrap();
         queues.push(probe(|| panic::panic_any(FirstFailure)), true);
-        queues.push(probe(|| panic::panic_any(PanickingPayload)), true);
+        queues.push(probe(|| panic::panic_any(SecondFailure)), true);
     }
 
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -330,20 +333,14 @@ fn shutdown_waits_for_workers_and_retains_the_original_failure() {
             }))
             .unwrap_or_else(|_| panic!("the shutdown wait observer has not been installed"));
         let runtime = Arc::downgrade(&inner.runtime);
-        inner
-            .runtime
-            .fail(PanicFailures::new(Box::new(OnDrop(Some(Box::new(
-                move || {
-                    let active_workers = runtime.upgrade().unwrap().active_workers();
-                    event
-                        .send(ShutdownEvent::DisposingPayload { active_workers })
-                        .unwrap();
-                    panic::panic_any(PayloadDropFailure);
-                },
-            ))))));
-        inner
-            .runtime
-            .fail(PanicFailures::new(Box::new("retained primary panic")));
+        inner.runtime.fail(Box::new(OnDrop(Some(Box::new(move || {
+            let active_workers = runtime.upgrade().unwrap().active_workers();
+            event
+                .send(ShutdownEvent::DisposingPayload { active_workers })
+                .unwrap();
+            panic::panic_any(PayloadDropFailure);
+        })))));
+        inner.runtime.fail(Box::new("retained primary panic"));
 
         let shutdown = spawn(move || drop(pool));
         let first = events.recv().unwrap();

@@ -351,9 +351,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(!pool.is_poisoned());
-        pool.inner
-            .runtime
-            .fail(crate::PanicFailures::new(Box::new(OriginalFailure)));
+        pool.inner.runtime.fail(Box::new(OriginalFailure));
 
         assert!(pool.is_poisoned());
         assert!(
@@ -361,7 +359,6 @@ mod tests {
                 .runtime
                 .take_failure()
                 .unwrap()
-                .into_primary()
                 .is::<OriginalFailure>()
         );
     }

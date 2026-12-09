@@ -1,8 +1,9 @@
 //! Submission ownership, policy selection and queue admission.
 
+use std::any::Any;
 #[cfg(test)]
 use std::mem::take;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
@@ -10,10 +11,7 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use tracing::trace;
 
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::{
-    ErasedTaskHandle, NEVER_POISONED, PanicFailures, PoolInner, WorkerGroupState,
-    discard_task_after_failure,
-};
+use crate::{ErasedTaskHandle, NEVER_POISONED, PoolInner, PoolRuntime, WorkerGroupState};
 
 /// Outcome of attempting to enqueue a prepared task into a worker group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,41 +28,28 @@ pub(crate) enum AdmissionOutcome {
 /// may report only the generic poisoned state.
 pub(crate) struct SubmissionFailure {
     /// The first-claim owner, absent after another submission has taken the original panic.
-    failures: Option<PanicFailures>,
-    /// Whether the task was already inserted into the worker group queue before the failure
-    /// occurred (for example, when post-admission diagnostic tracing panicked).
-    admitted: bool,
+    payload: Option<Box<dyn Any + Send>>,
 }
 
 impl SubmissionFailure {
-    pub(crate) fn new(failures: Option<PanicFailures>, cleanup: Option<PanicFailures>) -> Self {
-        let failure = Self {
-            failures,
-            admitted: false,
-        };
-        Self::discard_cleanup(cleanup);
-        failure
+    pub(crate) fn new(payload: Option<Box<dyn Any + Send>>) -> Self {
+        Self { payload }
     }
 
-    /// Records whether the task had already been admitted before this failure was raised.
-    fn admitted(mut self, admitted: bool) -> Self {
-        self.admitted = admitted;
-        self
-    }
-
-    /// Returns whether the task was inserted into the worker queue before this failure occurred.
-    /// Discards cleanup failures without changing the already-selected pool cause.
-    pub(crate) fn discard_cleanup(cleanup: Option<PanicFailures>) {
-        drop(cleanup);
-    }
-
-    /// Discards a later callback failure without changing the submission's claim.
     /// Transfers the owned cause or reports generic poisoning at the public boundary.
     pub(crate) fn resume(self) -> ! {
-        if let Some(failures) = self.failures {
-            failures.resume();
+        if let Some(payload) = self.payload {
+            resume_unwind(payload);
         }
         panic!("worker pool is poisoned");
+    }
+}
+
+/// Cancels and drops a prepared task that was not admitted to a worker group queue.
+fn cancel_rejected_task(runtime: &PoolRuntime, task: Option<ErasedTaskHandle>) {
+    if let Some(mut task) = task {
+        task.as_pin_mut().cancel(runtime);
+        drop(task);
     }
 }
 
@@ -116,26 +101,24 @@ impl PoolInner {
         let result = catch_unwind(AssertUnwindSafe(|| action(&mut task)));
 
         match result {
-            Ok(result) => match result {
-                Ok(result) => Ok(result),
-                Err(failure) => {
-                    SubmissionFailure::discard_cleanup(task.and_then(discard_task_after_failure));
-                    Err(failure)
-                }
-            },
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(failure)) => {
+                drop(task);
+                Err(failure)
+            }
             Err(payload) => {
-                let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.and_then(discard_task_after_failure);
-                Err(SubmissionFailure::new(failures, cleanup))
+                let payload = self.runtime.fail_for_submission(payload);
+                drop(task);
+                Err(SubmissionFailure::new(payload))
             }
         }
     }
 
     /// Rejects admission after the original failure has already been published.
     fn reject_poisoned<T>(&self, task: T) -> SubmissionFailure {
-        let failures = self.runtime.take_failure();
-        let cleanup = discard_task_after_failure(task);
-        SubmissionFailure::new(failures, cleanup)
+        let payload = self.runtime.take_failure();
+        drop(task);
+        SubmissionFailure::new(payload)
     }
 
     /// Admits a prepared task directly to policy-selected group storage.
@@ -203,16 +186,9 @@ impl PoolInner {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(payload) => {
-                let failures = self.runtime.fail_for_submission(payload);
-                let cleanup = task.take().and_then(|mut task| {
-                    catch_unwind(AssertUnwindSafe(move || {
-                        task.as_pin_mut().cancel(&self.runtime);
-                        drop(task);
-                    }))
-                    .err()
-                    .map(PanicFailures::new)
-                });
-                return Err(SubmissionFailure::new(failures, cleanup));
+                let payload = self.runtime.fail_for_submission(payload);
+                cancel_rejected_task(&self.runtime, task.take());
+                return Err(SubmissionFailure::new(payload));
             }
         };
 
@@ -238,29 +214,18 @@ impl PoolInner {
 
         if let Err(payload) = diagnostic {
             // Publish poison before disposing of a rejected task. A policy description can panic
-            // while tracing, and the task's destructor may independently panic during rejection.
-            let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = task.take().and_then(|mut task| {
-                catch_unwind(AssertUnwindSafe(move || {
-                    task.as_pin_mut().cancel(&self.runtime);
-                    drop(task);
-                }))
-                .err()
-                .map(PanicFailures::new)
-            });
-            let was_admitted = outcome == AdmissionOutcome::Admitted;
-            return Err(SubmissionFailure::new(failures, cleanup).admitted(was_admitted));
+            // while tracing; if cleanup also panics, it naturally overrides the original failure.
+            let payload = self.runtime.fail_for_submission(payload);
+            cancel_rejected_task(&self.runtime, task.take());
+            return Err(SubmissionFailure::new(payload));
         }
-        if outcome == AdmissionOutcome::RejectedByShutdown
-            && let Some(mut task) = task.take()
-        {
-            let cancellation = catch_unwind(AssertUnwindSafe(move || {
-                task.as_pin_mut().cancel(&self.runtime);
-                drop(task);
+        if outcome == AdmissionOutcome::RejectedByShutdown {
+            let cancellation = catch_unwind(AssertUnwindSafe(|| {
+                cancel_rejected_task(&self.runtime, task.take());
             }));
             if let Err(payload) = cancellation {
-                let failures = self.runtime.fail_for_submission(payload);
-                return Err(SubmissionFailure::new(failures, None));
+                let payload = self.runtime.fail_for_submission(payload);
+                return Err(SubmissionFailure::new(payload));
             }
         }
         Ok(outcome)
@@ -302,11 +267,11 @@ impl PoolInner {
         }
         if let Err(payload) = result {
             let failures = self.runtime.fail_for_submission(payload);
-            let cleanup = discard_task_after_failure(
+            drop(
                 task.take()
                     .expect("startup failure occurs before the task can leave its Option"),
             );
-            SubmissionFailure::new(failures, cleanup).resume();
+            SubmissionFailure::new(failures).resume();
         }
 
         self.enqueue(

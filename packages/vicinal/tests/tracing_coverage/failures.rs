@@ -40,20 +40,12 @@ pub(crate) fn worker_failure(capture: &TracingCapture) {
         |message| assert!(message.contains("result disposal canary")),
     );
 
-    // Poisoned rejection must clean up the new capture behind its own unwind boundary.
-    let capture_on_rejection = PanicOnDrop("rejected capture canary");
-    assert_panics(|| scheduler.spawn(move || drop(capture_on_rejection)));
     let snapshot = capture.snapshot();
     let entries = snapshot.get(first_entry..).unwrap();
     assert!(entries.iter().any(|entry| {
         entry.contains("infrastructure failed")
             && entry.contains("result disposal canary")
             && entry.contains("pool_id=")
-    }));
-    assert!(entries.iter().any(|entry| {
-        entry.contains("task cleanup failed")
-            && entry.contains("vicinal::task:")
-            && entry.contains("rejected capture canary")
     }));
 }
 

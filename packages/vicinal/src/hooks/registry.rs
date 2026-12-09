@@ -2,10 +2,11 @@
 
 use std::any::type_name;
 use std::fmt::{self, Debug, Formatter};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use crate::NEVER_POISONED;
 use crate::hooks::{
     GroupEvent, LifecycleEvent, LifecycleHook, PoolEvent, TaskObserverHook, WorkerEvent,
 };
@@ -32,33 +33,24 @@ impl PoolHooks {
         self.has_lifecycle.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn retain_lifecycle_hook<'a>(
-        &self,
-        pool_name: &'a str,
-    ) -> Option<RetainedLifecycleHook<'a>> {
+    pub(crate) fn retain_lifecycle_hook(&self) -> Option<RetainedLifecycleHook> {
         if !self.has_lifecycle() {
             return None;
         }
-        let lifecycle = self
-            .lifecycle
-            .lock()
-            .expect("lifecycle hook slot is not poisoned by user code");
+        let lifecycle = self.lifecycle.lock().expect(NEVER_POISONED);
         lifecycle.as_ref().map(|hook| RetainedLifecycleHook {
-            hook: Some(AssertUnwindSafe(Arc::clone(&hook.0))),
-            pool_name,
+            hook: AssertUnwindSafe(Arc::clone(&hook.0)),
         })
     }
 
     pub(crate) fn notify_worker_joined(&self, pool_name: &str, group_id: WorkerGroupId) {
-        self.notify_lifecycle(pool_name, || {
+        self.notify_lifecycle(|| {
             LifecycleEvent::WorkerJoined(WorkerEvent::new(pool_name, group_id))
         });
     }
 
     pub(crate) fn notify_worker_left(&self, pool_name: &str, group_id: WorkerGroupId) {
-        self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::WorkerLeft(WorkerEvent::new(pool_name, group_id))
-        });
+        self.notify_lifecycle(|| LifecycleEvent::WorkerLeft(WorkerEvent::new(pool_name, group_id)));
     }
 
     pub(crate) fn notify_pool_stopped(&self, pool_name: &str) {
@@ -66,23 +58,17 @@ impl PoolHooks {
         if self.stopped_notified.swap(true, Ordering::Relaxed) {
             return;
         }
-        self.notify_lifecycle(pool_name, || {
-            LifecycleEvent::PoolStopped(PoolEvent::new(pool_name))
-        });
+        self.notify_lifecycle(|| LifecycleEvent::PoolStopped(PoolEvent::new(pool_name)));
     }
 
     pub(crate) fn release(&self, _pool_name: &str) {
         self.has_lifecycle.store(false, Ordering::Relaxed);
-        let lifecycle = take_slot(&self.lifecycle);
+        let lifecycle = self.lifecycle.lock().expect(NEVER_POISONED).take();
         drop(lifecycle);
     }
 
-    fn notify_lifecycle<'a>(
-        &self,
-        pool_name: &'a str,
-        build_event: impl FnOnce() -> LifecycleEvent<'a>,
-    ) {
-        if let Some(hook) = self.retain_lifecycle_hook(pool_name) {
+    fn notify_lifecycle<'a>(&self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
+        if let Some(hook) = self.retain_lifecycle_hook() {
             hook.notify(build_event);
         }
     }
@@ -104,43 +90,21 @@ pub(crate) struct PoolHooksConfig {
     pub(crate) task: Option<TaskObserverHook>,
 }
 
-/// Keeps a lifecycle hook available until failure publication completes.
-pub(crate) struct RetainedLifecycleHook<'a> {
-    hook: Option<LifecycleHook>,
-    pool_name: &'a str,
+/// Keeps a lifecycle hook available across deferred or terminal notification delivery.
+pub(crate) struct RetainedLifecycleHook {
+    hook: LifecycleHook,
 }
 
-impl RetainedLifecycleHook<'_> {
-    pub(crate) fn notify_group_added(&self, group_id: WorkerGroupId) {
-        let pool_name = self.pool_name;
+impl RetainedLifecycleHook {
+    pub(crate) fn notify_group_added(&self, pool_name: &str, group_id: WorkerGroupId) {
         self.notify(|| LifecycleEvent::GroupAdded(GroupEvent::new(pool_name, group_id)));
     }
 
-    pub(crate) fn notify_pool_poisoned(&self) {
-        let pool_name = self.pool_name;
+    pub(crate) fn notify_pool_poisoned(&self, pool_name: &str) {
         self.notify(|| LifecycleEvent::PoolPoisoned(PoolEvent::new(pool_name)));
     }
 
     fn notify<'a>(&self, build_event: impl FnOnce() -> LifecycleEvent<'a>) {
-        if let Some(hook) = self.hook.as_ref() {
-            (hook.0)(build_event());
-        }
+        (self.hook.0)(build_event());
     }
-
-    pub(crate) fn release(mut self) -> Option<Box<dyn std::any::Any + Send>> {
-        let hook = self.hook.take()?;
-        catch_unwind(AssertUnwindSafe(|| drop(hook))).err()
-    }
-}
-
-impl Drop for RetainedLifecycleHook<'_> {
-    fn drop(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            drop(hook);
-        }
-    }
-}
-
-fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }

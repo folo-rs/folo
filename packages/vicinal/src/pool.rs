@@ -4,7 +4,7 @@ use std::any::type_name;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::num::NonZero;
-use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::panic::{AssertUnwindSafe, panic_any};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -378,12 +378,16 @@ impl PoolBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if default hardware discovery panics, the eager selection belongs to
-    /// different hardware, [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind]
-    /// reports a failure or worker infrastructure panics during binding or initialization.
-    /// On binding or worker startup failure, the builder initiates pool shutdown and waits for
-    /// participating workers to leave [`Worker::run`][crate::worker_policy::Worker::run]
-    /// before returning the error; it does not join policy-owned threads.
+    /// Returns an error if the eager selection belongs to different hardware or
+    /// [`WorkerPolicy::bind`][crate::worker_policy::WorkerPolicy::bind] reports a failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if default hardware discovery panics or if worker infrastructure panics during
+    /// binding or initialization. On binding or worker startup failure, the builder initiates pool
+    /// shutdown and waits for participating workers to leave
+    /// [`Worker::run`][crate::worker_policy::Worker::run] before returning the error or resuming
+    /// the panic; it does not join policy-owned threads.
     pub fn build(self) -> Result<Pool, BuildError> {
         let Self {
             name,
@@ -398,22 +402,7 @@ impl PoolBuilder {
             Some(policy) => policy.0,
             None => Box::new(WorkersPerProcessor::new(DEFAULT_WORKERS_PER_PROCESSOR)),
         };
-        let hardware = match hardware {
-            Some(hardware) => hardware,
-            None => match contain_build_setup(|| SystemHardware::current().clone()) {
-                Ok(hardware) => hardware,
-                Err(error) => {
-                    // Release non-hook build state before dropping hooks so a panicking hook
-                    // destructor cannot skip cleanup of the remaining build state.
-                    drop(name);
-                    drop(policy);
-                    drop(thread_init);
-                    drop(eager);
-                    drop(hooks);
-                    return Err(error);
-                }
-            },
-        };
+        let hardware = hardware.unwrap_or_else(|| SystemHardware::current().clone());
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let pool_name = name.unwrap_or_else(|| format!("vicinal-{pool_id}"));
 
@@ -449,11 +438,6 @@ impl fmt::Debug for PoolBuilder {
     }
 }
 
-/// Converts hardware-discovery panics before worker participation into a fallible build result.
-fn contain_build_setup<T>(setup: impl FnOnce() -> T) -> Result<T, BuildError> {
-    catch_unwind(AssertUnwindSafe(setup)).map_err(BuildError::from_panic)
-}
-
 /// Shared configuration invoked only on workers, behind their pool-poisoning unwind boundary.
 ///
 /// The callback is never exposed through a builder or scheduler's unwind boundary, so its
@@ -463,17 +447,14 @@ pub(crate) type ThreadInit = AssertUnwindSafe<Box<dyn Fn() + Send + Sync>>;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::io::Error as IoError;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Sender, channel};
 
     use many_cpus::fake::HardwareBuilder;
-    use ohno::ErrorExt;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
 
     use super::*;
-    use crate::BuildPanicked;
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups};
 
     assert_impl_all!(Pool: Send, Sync, UnwindSafe, RefUnwindSafe);
@@ -542,13 +523,6 @@ mod tests {
         fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
             unreachable!("formatting does not submit tasks");
         }
-    }
-
-    #[test]
-    fn setup_panics_become_build_errors() {
-        let error = contain_build_setup(|| panic_any(IoError::other("setup failed"))).unwrap_err();
-
-        assert!(error.find_source::<BuildPanicked>().is_some());
     }
 
     #[test]

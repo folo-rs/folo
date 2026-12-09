@@ -107,17 +107,8 @@ impl BoundPolicy for BoundFixedGroupPolicy {
     }
 }
 
-/// Distinguishes the original worker failure from rejection and secondary cleanup panics.
+/// Distinguishes the original worker failure from secondary cleanup panics.
 struct OriginalInfrastructureFailure;
-
-/// Makes its rejected task capture fail while a scheduler claims a retained pool failure.
-struct RejectedCapture;
-
-impl Drop for RejectedCapture {
-    fn drop(&mut self) {
-        panic!("secondary rejection cleanup failed");
-    }
-}
 
 /// Distinguishes a late uninvoked worker update's destructor panic.
 struct LateUpdateFailure;
@@ -433,20 +424,16 @@ fn every_spawn_variant_claims_original_failure_once_after_pool_drop() {
 
             let payload = catch_unwind(AssertUnwindSafe(|| match variant {
                 0 => {
-                    let capture = RejectedCapture;
-                    _ = scheduler.spawn(move || drop(capture));
+                    _ = scheduler.spawn(|| ());
                 }
                 1 => {
-                    let capture = RejectedCapture;
-                    _ = scheduler.spawn_urgent(move || drop(capture));
+                    _ = scheduler.spawn_urgent(|| ());
                 }
                 2 => {
-                    let capture = RejectedCapture;
-                    scheduler.spawn_and_forget(move || drop(capture));
+                    scheduler.spawn_and_forget(|| ());
                 }
                 3 => {
-                    let capture = RejectedCapture;
-                    scheduler.spawn_urgent_and_forget(move || drop(capture));
+                    scheduler.spawn_urgent_and_forget(|| ());
                 }
                 _ => unreachable!(),
             }))

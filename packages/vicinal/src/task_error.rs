@@ -7,8 +7,6 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use ohno::OhnoCore;
 
-use crate::TaskPanic;
-
 /// A task that was cancelled before execution or panicked while executing.
 ///
 /// Use [`is_cancel()`][Self::is_cancel] to decide whether to recover and execute the original
@@ -93,7 +91,7 @@ impl<R> TaskError<R> {
             Self {
                 failure: TaskFailure::Panicked(payload),
                 ..
-            } => Ok(payload.into_payload()),
+            } => Ok(payload),
             error => Err(error),
         }
     }
@@ -140,7 +138,7 @@ impl<R> TaskError<R> {
 
     pub(crate) fn panicked(payload: Box<dyn Any + Send>) -> Self {
         Self {
-            failure: TaskFailure::Panicked(TaskPanic::new(payload)),
+            failure: TaskFailure::Panicked(payload),
             core: OhnoCore::from(TaskPanicked::new()),
         }
     }
@@ -151,7 +149,7 @@ impl<R> TaskError<R> {
 /// Captures and panic payloads need only be `Send`, and extraction must preserve ownership.
 enum TaskFailure<R> {
     Cancelled(Box<dyn FnOnce() -> R + Send>),
-    Panicked(TaskPanic),
+    Panicked(Box<dyn Any + Send>),
 }
 
 // Identify the outcome without inspecting recovery values or requiring R: Debug.

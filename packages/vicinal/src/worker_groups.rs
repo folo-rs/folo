@@ -5,12 +5,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::vec::IntoIter as VecIntoIter;
 
+use crate::hooks::RetainedLifecycleHook;
 use crate::worker_policy::WorkerGroup;
 use crate::{NEVER_POISONED, PoolRuntime, WorkerGroupState};
 
@@ -71,12 +73,8 @@ impl WorkerGroups {
     /// Panics if the pool is poisoned. Clean shutdown alone does not prevent group creation.
     #[must_use]
     pub fn add(&self, description: impl Display + Send + Sync + 'static) -> WorkerGroup {
-        let needs_notification = self.inner.runtime.has_lifecycle_hook();
-        let state = Arc::new(WorkerGroupState::new_with_runtime(
-            description,
-            needs_notification,
-            &self.inner.runtime,
-        ));
+        let hook = self.inner.runtime.retain_group_added_hook();
+        let state = Arc::new(WorkerGroupState::new(description));
         // Relaxed ordering suffices: uniqueness within this registry is the only requirement.
         let sequence = self
             .inner
@@ -99,12 +97,17 @@ impl WorkerGroups {
             groups.push(group.clone());
         }
 
-        if needs_notification {
+        if let Some(hook) = hook {
             // If `add` was called inside this registry's `BoundPolicy::select_group`, defer
             // `GroupAdded` until `select_group` returns so the policy's route publication
             // completes first. Matching on `self.inner.owner` ensures an unrelated pool built
-            // inside `select_group` notifies immediately instead of deadlocking eager startup.
+            // inside `select_group` notifies immediately instead of deferring into the outer pool.
             // Consult registry-owned frames when this thread-local key is being destroyed.
+            let mut entry = Some(DeferredGroupAdded {
+                runtime: Arc::clone(&self.inner.runtime),
+                hook,
+                id,
+            });
             let deferred = DEFERRED_GROUP_ADDED
                 .try_with(|slot| {
                     if let Some(frame) = slot
@@ -113,28 +116,20 @@ impl WorkerGroups {
                         .iter_mut()
                         .rfind(|frame| frame.owner == self.inner.owner)
                     {
-                        frame.pending.push(DeferredGroupAdded {
-                            runtime: Arc::clone(&self.inner.runtime),
-                            state: Arc::clone(&state),
-                            id,
-                        });
+                        frame
+                            .pending
+                            .push(entry.take().expect("deferred entry is moved at most once"));
                         true
                     } else {
                         false
                     }
                 })
                 .unwrap_or_else(|_| {
-                    self.inner.defer_group_added_in_registry(
-                        thread::current().id(),
-                        DeferredGroupAdded {
-                            runtime: Arc::clone(&self.inner.runtime),
-                            state: Arc::clone(&state),
-                            id,
-                        },
-                    )
+                    self.inner
+                        .defer_group_added_in_registry(thread::current().id(), &mut entry)
                 });
-            if !deferred {
-                state.notify_group_added(&self.inner.runtime, id);
+            if !deferred && let Some(entry) = entry {
+                notify_group_added(&entry.runtime, entry.hook, entry.id);
             }
         }
 
@@ -330,9 +325,9 @@ impl WorkerGroupsInner {
     fn defer_group_added_in_registry(
         &self,
         thread_id: ThreadId,
-        entry: DeferredGroupAdded,
+        entry: &mut Option<DeferredGroupAdded>,
     ) -> bool {
-        let owner = entry.id.owner;
+        let owner = self.owner;
         let mut deferred = self.deferred_group_added.lock().expect(NEVER_POISONED);
         let Some(frames) = deferred.get_mut(&thread_id) else {
             return false;
@@ -340,7 +335,9 @@ impl WorkerGroupsInner {
         let Some(frame) = frames.iter_mut().rfind(|frame| frame.owner == owner) else {
             return false;
         };
-        frame.pending.push(entry);
+        frame
+            .pending
+            .push(entry.take().expect("deferred entry is moved at most once"));
         true
     }
 }
@@ -349,8 +346,20 @@ impl WorkerGroupsInner {
 /// `select_group` call is in progress on the current thread.
 struct DeferredGroupAdded {
     runtime: Arc<PoolRuntime>,
-    state: Arc<WorkerGroupState>,
+    hook: RetainedLifecycleHook,
     id: WorkerGroupId,
+}
+
+/// Delivers one `LifecycleEvent::GroupAdded` notification and poisons the pool if the callback
+/// panics.
+fn notify_group_added(runtime: &PoolRuntime, hook: RetainedLifecycleHook, id: WorkerGroupId) {
+    let callback = catch_unwind(AssertUnwindSafe(|| {
+        hook.notify_group_added(runtime.pool_name(), id);
+    }));
+    if let Err(payload) = callback {
+        runtime.fail(payload);
+    }
+    drop(hook);
 }
 
 /// Active thread-local deferral frame scoped to one pool's `WorkerGroups` registry owner.
@@ -471,22 +480,14 @@ impl<'a> DeferredGroupAddedGuard<'a> {
     /// Removes this deferral frame and delivers its notifications once routes are published.
     pub(crate) fn finish(mut self) {
         self.finished = true;
-        let pending = self.remove_frame(false);
-        let mut pending = pending.into_iter();
-        for entry in pending.by_ref() {
-            entry.state.notify_group_added(&entry.runtime, entry.id);
-            if entry.runtime.is_poisoned() {
-                for remaining in pending {
-                    remaining.state.abort_deferred_group_added();
-                }
-                break;
-            }
+        for entry in self.remove_frame(true) {
+            notify_group_added(&entry.runtime, entry.hook, entry.id);
         }
     }
 
-    /// Removes this scope while either merging with an older same-owner scope or aborting it.
-    fn remove_frame(&self, abort: bool) -> Vec<DeferredGroupAdded> {
-        let pending = match self.storage {
+    /// Removes this scope, merging into an enclosing same-owner frame when requested.
+    fn remove_frame(&self, merge_into_outer: bool) -> Vec<DeferredGroupAdded> {
+        match self.storage {
             DeferredGroupAddedStorage::ThreadLocal => DEFERRED_GROUP_ADDED
                 .try_with(|slot| {
                     let mut frames = slot.frames.borrow_mut();
@@ -494,7 +495,7 @@ impl<'a> DeferredGroupAddedGuard<'a> {
                         .pop()
                         .expect("every live deferral guard owns one thread-local frame");
                     debug_assert_eq!(frame.owner, self.owner);
-                    if !abort
+                    if merge_into_outer
                         && let Some(outer) =
                             frames.iter_mut().rfind(|outer| outer.owner == self.owner)
                     {
@@ -518,7 +519,7 @@ impl<'a> DeferredGroupAddedGuard<'a> {
                     .pop()
                     .expect("every live fallback deferral guard owns one registry frame");
                 debug_assert_eq!(frame.owner, self.owner);
-                let pending = if !abort
+                let pending = if merge_into_outer
                     && let Some(outer) = frames.iter_mut().rfind(|outer| outer.owner == self.owner)
                 {
                     outer.pending.append(&mut frame.pending);
@@ -531,16 +532,7 @@ impl<'a> DeferredGroupAddedGuard<'a> {
                 }
                 pending
             }
-        };
-
-        if abort {
-            for entry in &pending {
-                entry.state.abort_deferred_group_added();
-            }
-            return Vec::new();
         }
-
-        pending
     }
 }
 
@@ -549,9 +541,9 @@ impl Drop for DeferredGroupAddedGuard<'_> {
         if self.finished {
             return;
         }
-        // `select_group` unwound before returning. Workers spawned before the panic must wake
-        // and exit without delivering `GroupAdded` or emitting `WorkerJoined`.
-        _ = self.remove_frame(true);
+        // When `select_group` unwinds without completing, drop the aborted frame's pending
+        // notifications without invoking user callbacks during unwind.
+        drop(self.remove_frame(false));
     }
 }
 
@@ -585,12 +577,10 @@ mod tests {
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
-    use ohno::ErrorExt;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
     use testing::{assert_panics, with_watchdog};
 
     use super::*;
-    use crate::build_error::BuildPanicked;
     use crate::hooks::{
         LifecycleEvent, PoolHooksConfig, TaskCompletion, TaskObserver, TypedTaskObserverFactory,
         WorkerEvent,
@@ -685,82 +675,6 @@ mod tests {
     assert_not_impl_any!(WorkerGroups: Copy);
     assert_not_impl_any!(WorkerGroup: Copy);
 
-    /// Observes admission exactly when an aborted gate first permits waiting workers to leave.
-    #[derive(Debug)]
-    struct AbortProbe {
-        policy_panics: bool,
-        observed: Sender<bool>,
-    }
-
-    impl WorkerPolicy for AbortProbe {
-        fn bind(self, _: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
-            Ok(self)
-        }
-    }
-
-    impl BoundPolicy for AbortProbe {
-        fn select_group(&self, groups: &WorkerGroups) -> WorkerGroupId {
-            let group = groups.add("deferred");
-            let runtime = Arc::downgrade(&groups.inner.runtime);
-            let observed = self.observed.clone();
-            let policy_panics = self.policy_panics;
-            assert!(
-                group
-                    .state()
-                    .after_group_added_abort
-                    .set(Box::new(move || {
-                        let runtime = runtime.upgrade().unwrap();
-                        // A worker reentering after a policy panic must see rejection without
-                        // being able to claim the selecting submission's cause.
-                        observed
-                            .send(
-                                runtime.is_poisoned()
-                                    && (!policy_panics || runtime.take_failure().is_none()),
-                            )
-                            .unwrap();
-                    }))
-                    .is_ok()
-            );
-            assert!(!self.policy_panics, "policy failure");
-            group.id()
-        }
-    }
-
-    #[test]
-    fn group_abort_releases_workers_only_after_poisoning() {
-        for policy_panics in [true, false] {
-            let (observed, state) = channel();
-            let pool = Pool::builder()
-                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                    nz!(1),
-                    nz!(1),
-                )))
-                .worker_policy(AbortProbe {
-                    policy_panics,
-                    observed,
-                })
-                .on_lifecycle(|event| {
-                    assert!(
-                        !matches!(event, LifecycleEvent::GroupAdded(_)),
-                        "group failure"
-                    );
-                })
-                .build()
-                .unwrap();
-            let panic = catch_unwind(|| pool.scheduler().spawn_and_forget(|| ())).unwrap_err();
-            let cause = if policy_panics {
-                "policy failure"
-            } else {
-                "group failure"
-            };
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&cause));
-            assert!(
-                state.try_recv().unwrap(),
-                "a newly released worker must see poison"
-            );
-        }
-    }
-
     /// Returns from binding as soon as a non-worker registration thread starts reporting poison.
     #[derive(Debug)]
     struct PublishingDuringBinding {
@@ -831,13 +745,10 @@ mod tests {
             // finish in that case too, then check the actual construction outcome.
             _ = waiting.send(());
             handle.try_recv().unwrap().join().unwrap();
-            let error = result.unwrap().unwrap_err();
-            assert!(
-                error
-                    .find_source::<BuildPanicked>()
-                    .unwrap()
-                    .to_string()
-                    .contains("background registration failure")
+            let payload = result.unwrap_err();
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"background registration failure")
             );
         });
     }

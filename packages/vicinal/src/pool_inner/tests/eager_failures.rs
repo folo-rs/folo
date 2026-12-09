@@ -11,7 +11,6 @@ use new_zealand::nz;
 use ohno::ErrorExt;
 use testing::with_watchdog;
 
-use crate::build_error::BuildPanicked;
 use crate::hooks::LifecycleEvent;
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, Worker, WorkerGroup, WorkerGroupId, WorkerGroups,
@@ -291,24 +290,26 @@ fn policy_binding_failure_stops_started_workers() {
     with_watchdog(|| {
         let observer = Arc::new(Mutex::new(None));
         let initialized = Arc::new(AtomicUsize::new(0));
-        let error = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(StartupFailurePolicy {
-                worker_observer: Arc::clone(&observer),
-            })
-            .thread_init({
-                let initialized = Arc::clone(&initialized);
-                move || {
-                    initialized.fetch_add(1, Ordering::Relaxed);
-                }
-            })
-            .build()
-            .unwrap_err();
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(StartupFailurePolicy {
+                    worker_observer: Arc::clone(&observer),
+                })
+                .thread_init({
+                    let initialized = Arc::clone(&initialized);
+                    move || {
+                        initialized.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .build()
+        }))
+        .unwrap_err();
 
-        assert!(error.find_source::<BuildPanicked>().is_some());
+        assert!(payload.is::<BindingFailure>());
         let group = observer
             .lock()
             .unwrap()
@@ -369,15 +370,15 @@ fn assert_failed_binding_waits_for_workers(panic_on_drop: bool) {
 
         assert_eq!(first, Ok(BuildEvent::Waiting));
         released.unwrap();
-        let error = construction.unwrap().unwrap().unwrap_err();
+        let outcome = construction.unwrap();
         worker.unwrap();
         assert_eq!(group.worker_count(), 0);
         assert_eq!(updates.load(Ordering::Relaxed), 0);
         if panic_on_drop {
             policy_dropped.recv().unwrap();
-            assert!(error.find_source::<BuildPanicked>().is_some());
+            assert!(outcome.unwrap_err().is::<PolicyDropFailure>());
         } else {
-            assert!(error.find_source::<BuildPanicked>().is_none());
+            let error = outcome.unwrap().unwrap_err();
             assert!(error.find_source::<BindError>().is_some());
             assert!(error.find_source::<IoError>().is_some());
         }
@@ -437,24 +438,28 @@ fn binding_error_reports_initializer_cleanup_panic() {
 
     let (dropped, initializer_dropped) = channel();
     let marker = BindingInitializerDrop { dropped };
-    let error = Pool::builder()
-        .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-            nz!(1),
-            nz!(1),
-        )))
-        .worker_policy(FailingBindingPolicy {
-            worker: None,
-            dropped: None,
-        })
-        .thread_init(move || {
-            _ = &marker;
-        })
-        .build()
-        .unwrap_err();
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(FailingBindingPolicy {
+                worker: None,
+                dropped: None,
+            })
+            .thread_init(move || {
+                _ = &marker;
+            })
+            .build()
+    }))
+    .unwrap_err();
 
     initializer_dropped.recv().unwrap();
-    let panic = error.find_source::<BuildPanicked>().unwrap();
-    assert!(panic.to_string().contains("initializer cleanup canary"));
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"initializer cleanup canary")
+    );
 }
 
 #[test]
@@ -515,10 +520,12 @@ fn worker_failure_survives_bound_policy_drop_panic() {
         .worker_policy(PanickingBoundDropPolicy { dropped })
         .thread_init(|| panic_any("worker initializer canary"));
 
-    let error = builder.build().unwrap_err();
+    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
     policy_dropped.recv().unwrap();
-    let panic = error.find_source::<BuildPanicked>().unwrap();
-    assert!(panic.to_string().contains("worker initializer canary"));
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"worker initializer canary")
+    );
 }
 
 #[test]
@@ -541,11 +548,13 @@ fn worker_failure_survives_initializer_drop_panic() {
             panic_any("worker initializer canary");
         });
 
-    let error = builder.build().unwrap_err();
+    let payload = catch_unwind(AssertUnwindSafe(|| builder.build())).unwrap_err();
     initializer_dropped.recv().unwrap();
     drop(observer);
-    let panic = error.find_source::<BuildPanicked>().unwrap();
-    assert!(panic.to_string().contains("worker initializer canary"));
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"worker initializer canary")
+    );
 }
 
 #[test]
@@ -554,17 +563,19 @@ fn construction_rejects_initializer_failure_after_binding() {
     struct InitializationFailure;
 
     with_watchdog(|| {
-        let error = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(ReturningFailurePolicy)
-            .thread_init(|| panic_any(InitializationFailure))
-            .build()
-            .unwrap_err();
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(ReturningFailurePolicy)
+                .thread_init(|| panic_any(InitializationFailure))
+                .build()
+        }))
+        .unwrap_err();
 
-        assert!(error.find_source::<BuildPanicked>().is_some());
+        assert!(payload.is::<InitializationFailure>());
     });
 }
 
@@ -583,34 +594,36 @@ fn eager_partial_initializer_failure_leaves_no_participating_workers() {
         let (first_completed, first_completion) = channel();
         let first_entry = Mutex::new(first_entry);
         let wait_for_release = Mutex::new(wait_for_release);
-        let error = Pool::builder()
-            .hardware(hardware)
-            .eager(processors)
-            .worker_policy(ObservedEagerPolicy {
-                inner: BuiltInWorkerPolicy::per_system(nz!(2)),
-                observer: Arc::clone(&observer),
-            })
-            .thread_init({
-                let initialized = Arc::clone(&initialized);
-                // This counter only assigns roles; channels and cleanup coordinate the workers.
-                move || match initialized.fetch_add(1, Ordering::Relaxed) {
-                    0 => {
-                        first_entered.send(()).unwrap();
-                        wait_for_release.lock().unwrap().recv().unwrap();
-                        first_completed.send(()).unwrap();
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            Pool::builder()
+                .hardware(hardware)
+                .eager(processors)
+                .worker_policy(ObservedEagerPolicy {
+                    inner: BuiltInWorkerPolicy::per_system(nz!(2)),
+                    observer: Arc::clone(&observer),
+                })
+                .thread_init({
+                    let initialized = Arc::clone(&initialized);
+                    // This counter only assigns roles; channels and cleanup coordinate the workers.
+                    move || match initialized.fetch_add(1, Ordering::Relaxed) {
+                        0 => {
+                            first_entered.send(()).unwrap();
+                            wait_for_release.lock().unwrap().recv().unwrap();
+                            first_completed.send(()).unwrap();
+                        }
+                        1 => {
+                            first_entry.lock().unwrap().recv().unwrap();
+                            release_first.send(()).unwrap();
+                            panic_any(InitializationFailure);
+                        }
+                        _ => unreachable!("the eager fixture starts exactly two workers"),
                     }
-                    1 => {
-                        first_entry.lock().unwrap().recv().unwrap();
-                        release_first.send(()).unwrap();
-                        panic_any(InitializationFailure);
-                    }
-                    _ => unreachable!("the eager fixture starts exactly two workers"),
-                }
-            })
-            .build()
-            .unwrap_err();
+                })
+                .build()
+        }))
+        .unwrap_err();
 
-        assert!(error.find_source::<BuildPanicked>().is_some());
+        assert!(payload.is::<InitializationFailure>());
         first_completion.recv().unwrap();
         assert_eq!(initialized.load(Ordering::Relaxed), 2);
         let group = observer.lock().unwrap().take().unwrap();
@@ -819,39 +832,40 @@ fn group_added_failure_during_binding_stops_waiting_workers() {
         let initialized = Arc::new(AtomicUsize::new(0));
         let updates = Arc::new(AtomicUsize::new(0));
         let (worker, handle) = channel();
-        let result = Pool::builder()
-            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
-                nz!(1),
-                nz!(1),
-            )))
-            .worker_policy(GroupAddedFailurePolicy {
-                worker,
-                updates: Arc::clone(&updates),
-            })
-            .on_lifecycle({
-                let groups = Arc::clone(&groups);
-                move |event| {
-                    if matches!(event, LifecycleEvent::GroupAdded(_))
-                        && groups.fetch_add(1, Ordering::Relaxed) == 1
-                    {
-                        panic!("group added canary");
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(GroupAddedFailurePolicy {
+                    worker,
+                    updates: Arc::clone(&updates),
+                })
+                .on_lifecycle({
+                    let groups = Arc::clone(&groups);
+                    move |event| {
+                        if matches!(event, LifecycleEvent::GroupAdded(_))
+                            && groups.fetch_add(1, Ordering::Relaxed) == 1
+                        {
+                            panic!("group added canary");
+                        }
                     }
-                }
-            })
-            .thread_init({
-                let initialized = Arc::clone(&initialized);
-                move || {
-                    initialized.fetch_add(1, Ordering::Relaxed);
-                }
-            })
-            .build();
+                })
+                .thread_init({
+                    let initialized = Arc::clone(&initialized);
+                    move || {
+                        initialized.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .build()
+        }));
         // An unexpected successful build must shut down its worker before the join.
-        let result = result.map(drop);
+        let result = result.map(|built| built.map(drop));
         let worker = handle.recv().map(JoinHandle::join);
-        let error = result.unwrap_err();
+        let payload = result.unwrap_err();
         worker.unwrap().unwrap();
-        let panic = error.find_source::<BuildPanicked>().unwrap();
-        assert!(panic.to_string().contains("group added canary"));
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"group added canary"));
         assert_eq!(initialized.load(Ordering::Relaxed), 0);
         assert_eq!(updates.load(Ordering::Relaxed), 0);
     });

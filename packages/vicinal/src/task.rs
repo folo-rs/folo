@@ -17,7 +17,7 @@ use crate::hooks::{
     TaskObserverHook, WorkerEvent,
 };
 use crate::metrics::{CLOCK, EXECUTION_TIME_MS, SCHEDULING_DELAY_MS};
-use crate::{PanicFailures, PoolRuntime, TaskError, discard_panic, extract_panic_message};
+use crate::{PoolRuntime, TaskError, extract_panic_message};
 
 thread_local! {
     /// Per-submitting-thread heterogeneous pool for task and observer allocations.
@@ -33,8 +33,6 @@ thread_local! {
     /// endpoints retain their plurality storage after this thread exits and the lake is destroyed.
     static RESULT_EVENT_LAKE: EventLake = EventLake::new();
 }
-
-pub(crate) const TASK_LOG_TARGET: &str = module_path!();
 
 /// Rents one joined-task result channel from the current thread's reusable event storage.
 pub(crate) fn rent_result_channel<T: Send + 'static>() -> (PooledSender<T>, PooledReceiver<T>) {
@@ -236,7 +234,7 @@ where
             if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(task)) {
                 let message = extract_panic_message(&payload);
                 error!(message, "fire-and-forget task panicked");
-                discard_panic(payload);
+                drop(payload);
             }
         },
         spawn_time,
@@ -297,7 +295,7 @@ where
         if let Some(payload) = completion {
             let message = extract_panic_message(&payload);
             error!(message, "fire-and-forget task panicked");
-            discard_panic(payload);
+            drop(payload);
         }
     }
     fn cancel(self) {
@@ -541,8 +539,7 @@ fn complete_observed_task(
         let failure = panic::catch_unwind(AssertUnwindSafe(|| {
             observer.as_pin_mut().completed(outcome);
         }))
-        .err()
-        .map(PanicFailures::new)?;
+        .err()?;
         match runtime.reserve_callback_failure(failure) {
             Ok(reserved) => Some(reserved),
             Err(secondary) => {
@@ -551,9 +548,7 @@ fn complete_observed_task(
             }
         }
     });
-    let finish_failure = panic::catch_unwind(AssertUnwindSafe(finish))
-        .err()
-        .map(PanicFailures::new);
+    let finish_failure = panic::catch_unwind(AssertUnwindSafe(finish)).err();
     if let Some(reserved) = reserved {
         reserved.finish(finish_failure);
     } else if let Some(finish_failure) = finish_failure {

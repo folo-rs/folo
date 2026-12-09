@@ -215,6 +215,9 @@ fn factory_failure_precedes_submission_body_cleanup() {
                 .unwrap();
             *scheduler.lock().unwrap() = Some(built.scheduler());
 
+            // `BodyCapture::drop` submits reentrantly; the pool is already poisoned before
+            // body cleanup runs, so that reentrant submission panics with `"worker pool is
+            // poisoned"` and overrides the factory panic per the panic-override rule.
             assert_panics_with(
                 || {
                     let scheduler = {
@@ -234,7 +237,7 @@ fn factory_failure_precedes_submission_body_cleanup() {
                         });
                     }
                 },
-                |message| assert!(message.contains("original factory panic")),
+                |message| assert!(message.contains("worker pool is poisoned")),
             );
 
             let scheduler = {
@@ -634,16 +637,20 @@ fn lifecycle_callback_released_after_stop_with_live_scheduler() {
 fn lifecycle_poison_precedes_shutdown_after_thread_init_panic() {
     with_watchdog(|| {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let result = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
-            .eager(SystemHardware::current().processors())
-            .thread_init(|| panic!("thread init panic"))
-            .on_lifecycle({
-                let events = Arc::clone(&events);
-                move |event| record_lifecycle(&events, event)
-            })
-            .build();
-        _ = result.unwrap_err();
+        assert_panics_with(
+            || {
+                _ = Pool::builder()
+                    .worker_policy(WorkersPerSystem::new(nz!(1_u32)))
+                    .eager(SystemHardware::current().processors())
+                    .thread_init(|| panic!("thread init panic"))
+                    .on_lifecycle({
+                        let events = Arc::clone(&events);
+                        move |event| record_lifecycle(&events, event)
+                    })
+                    .build();
+            },
+            |message| assert!(message.contains("thread init panic")),
+        );
 
         let events = events.lock().unwrap();
         assert_eq!(

@@ -14,7 +14,7 @@ use many_cpus::{ProcessorSet, SystemHardware};
 use new_zealand::nz;
 use testing::{assert_panics, with_watchdog};
 
-use super::helpers::{OnDrop, PanickingPayload, TestPolicy, affinity, hardware, probe};
+use super::helpers::{OnDrop, TestPolicy, affinity, hardware, probe};
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
@@ -367,13 +367,21 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
     let scheduler = pool.scheduler();
     let before = crate::current_thread_task_pool_len();
 
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        let capture = OnDrop(Some(Box::new(|| panic_any(PanickingPayload))));
-        scheduler.spawn_and_forget(move || drop(capture));
+    let unadmitted_dropped = Arc::new(AtomicBool::new(false));
+    let payload = catch_unwind(AssertUnwindSafe({
+        let unadmitted_dropped = Arc::clone(&unadmitted_dropped);
+        let scheduler = scheduler.clone();
+        move || {
+            let capture = OnDrop(Some(Box::new(move || {
+                unadmitted_dropped.store(true, Ordering::Relaxed);
+            })));
+            scheduler.spawn_and_forget(move || drop(capture));
+        }
     }))
     .unwrap_err();
 
     assert!(payload.is::<StartupFailure>());
+    assert!(unadmitted_dropped.load(Ordering::Relaxed));
     assert!(inner.runtime.is_poisoned());
     assert_eq!(crate::current_thread_task_pool_len(), before);
 
@@ -386,7 +394,6 @@ fn startup_failure_contains_unadmitted_capture_destruction() {
         move || {
             let capture = OnDrop(Some(Box::new(move || {
                 dropped.store(true, Ordering::Relaxed);
-                panic_any(PanickingPayload);
             })));
             _ = scheduler.spawn(move || {
                 executed.store(true, Ordering::Relaxed);

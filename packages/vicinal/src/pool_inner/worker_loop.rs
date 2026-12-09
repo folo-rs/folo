@@ -1,5 +1,6 @@
 //! Worker-side policy updates and wake coordination around individual task execution.
 
+use std::any::Any;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 
@@ -9,15 +10,12 @@ use crate::hooks::WorkerEvent;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
-use crate::{
-    IterationResult, NEVER_POISONED, PanicFailures, PoolRuntime, WorkerCore, WorkerGroupState,
-    metrics,
-};
+use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState, metrics};
 
 /// Keeps worker failure publication pending until the task's remaining cleanup has completed.
 enum ExecutionPublication<'a> {
     Reserved(ReservedCallbackFailure<'a>),
-    Secondary(PanicFailures),
+    Secondary(Box<dyn Any + Send>),
 }
 
 /// Maximum number of consecutive executed tasks before a busy worker pushes accumulated
@@ -244,7 +242,7 @@ mod tests {
 
     #[test]
     fn update_published_during_post_dequeue_callback_precedes_task() {
-        let state = Arc::new(WorkerGroupState::new("updates", false));
+        let state = Arc::new(WorkerGroupState::new("updates"));
         let applied = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(AtomicUsize::new(0));
         let slot = crate::alloc_uninit_task_slot();
@@ -298,7 +296,7 @@ mod tests {
 
     #[test]
     fn shutdown_while_new_update_is_pending_abandons_dequeued_task() {
-        let state = Arc::new(WorkerGroupState::new("shutdown-update", false));
+        let state = Arc::new(WorkerGroupState::new("shutdown-update"));
         let runtime = PoolRuntime::new(
             0,
             "shutdown-update".to_string(),
