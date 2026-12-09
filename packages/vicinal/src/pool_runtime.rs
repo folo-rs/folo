@@ -407,12 +407,14 @@ impl PoolRuntime {
             (message, lifecycle_hook)
         };
 
+        // Ensure publication transitions out of `Publishing` even if cleanup reporting unwinds,
+        // so `take_build_failure` cannot block indefinitely waiting for a departed publisher.
+        let _finish_publication = FinishFailurePublicationGuard(self);
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             self.complete_failure(&message, lifecycle_hook.as_ref());
         })) {
             self.report_secondary_failure(payload);
         }
-        self.finish_failure_publication();
         drop(lifecycle_hook);
         true
     }
@@ -446,6 +448,7 @@ impl PoolRuntime {
             runtime: self,
             lifecycle_hook,
             message,
+            finished: false,
         })
     }
 
@@ -629,11 +632,21 @@ enum FailureState {
     Unavailable,
 }
 
+/// Finalizes failure publication on drop so waiters never block on a departed publisher.
+struct FinishFailurePublicationGuard<'a>(&'a PoolRuntime);
+
+impl Drop for FinishFailurePublicationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_failure_publication();
+    }
+}
+
 /// Owns lifecycle-hook delivery between callback-failure reservation and publication.
 pub(crate) struct ReservedCallbackFailure<'a> {
     runtime: &'a PoolRuntime,
     lifecycle_hook: Option<RetainedLifecycleHook>,
     message: String,
+    finished: bool,
 }
 
 impl ReservedCallbackFailure<'_> {
@@ -649,8 +662,17 @@ impl ReservedCallbackFailure<'_> {
         })) {
             self.runtime.report_secondary_failure(payload);
         }
+        self.finished = true;
         self.runtime.finish_failure_publication();
         drop(self.lifecycle_hook.take());
+    }
+}
+
+impl Drop for ReservedCallbackFailure<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.runtime.finish_failure_publication();
+        }
     }
 }
 
@@ -690,8 +712,12 @@ fn drain_registered_group(
     group: &WorkerGroupState,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
-    let (urgent, regular) = group.queues.lock().expect(NEVER_POISONED).drain_all();
-    for mut task in urgent.into_iter().chain(regular) {
+    // Pop one task at a time so remaining queued tasks stay visible if a task's cancellation or
+    // destructor reentrantly triggers shutdown.
+    loop {
+        let Some((mut task, _urgent)) = group.queues.lock().expect(NEVER_POISONED).pop() else {
+            break;
+        };
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when
         // invoked while another destructor is unwinding.
         let result = catch_unwind(AssertUnwindSafe(|| task.as_pin_mut().cancel(runtime)));

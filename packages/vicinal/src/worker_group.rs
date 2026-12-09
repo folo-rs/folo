@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
-use std::mem::take;
 #[cfg(test)]
 use std::num::NonZero;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -732,10 +731,6 @@ impl TaskQueues {
 
     pub(crate) fn admitted_tasks(&self) -> u64 {
         self.admitted_tasks
-    }
-
-    pub(crate) fn drain_all(&mut self) -> (VecDeque<ErasedTaskHandle>, VecDeque<ErasedTaskHandle>) {
-        (take(&mut self.urgent), take(&mut self.regular))
     }
 }
 

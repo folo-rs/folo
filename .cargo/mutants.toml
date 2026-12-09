@@ -45,13 +45,15 @@ exclude_re = [
 
     # Without failure publication, accepted tasks in another region never resolve.
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail -> bool with (true|false)$',
-    # Missing stop signaling strands parked workers. Omitting the end of publication leaves
-    # construction asleep with no publisher left to complete its wait.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(signal_stop|finish_failure_publication) with \(\)$',
+    # Missing stop signaling or failure completion strands parked workers and blocked handles.
+    # Omitting the end of publication leaves construction asleep with no publisher left to
+    # complete its wait.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(signal_stop|finish_failure_publication|complete_failure) with \(\)$',
 
     # Shutdown must drop a queued capture before waiting for the worker it releases.
     # Skipping any drain helper strands that initializer; keep non-no-op mutations enabled.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace (PoolRuntime::drain_groups|collect_groups_for_drain|drain_registered_groups|drain_registered_group) with \(\)$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace (PoolRuntime::drain_groups|drain_registered_groups|drain_registered_group) with \(\)$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::collect_groups_for_drain -> Vec<Arc<WorkerGroupState>> with vec!\[\]$',
 
     # Reporting shutdown before startup prevents eager workers from reaching their
     # parked-worker hooks, stranding fixtures such as eager spawn refusal.
@@ -93,9 +95,9 @@ exclude_re = [
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::thread_init -> Option<Arc<ThreadInit>> with None$',
 
     # Failure publication and draining release queued captures that unblock participating
-    # workers. Omitting these boundaries strands those workers before cleanup can complete.
+    # workers. Omitting this boundary strands those workers before cleanup can complete.
     # As with the drain exclusions above, keep all non-no-op mutations enabled.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::(fail_for_submission|complete_failure) -> Option<Box<dyn Any \+ Send>> with None$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail_for_submission -> Option<Box<dyn Any \+ Send>> with None$',
 
     # Skipping lazy worker startup leaves published routes without workers, stranding
     # lazy-initialization tests with mutation watchdogs disabled.

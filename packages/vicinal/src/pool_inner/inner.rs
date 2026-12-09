@@ -220,7 +220,8 @@ impl Drop for ShutdownHookRelease<'_> {
             self.runtime.fail(payload);
         }
 
-        // Let any hook-capture destructor panic unwind naturally.
+        // Detach hook registrations and contain destructor panics as pool failures so shutdown
+        // completes cleanly even if a hook capture panics on drop.
         self.runtime.release_hooks();
     }
 }
