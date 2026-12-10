@@ -13,9 +13,11 @@ the publisher identity. Registry jobs use OIDC, GitHub reconciliation/binary job
 use the workflow's `GITHUB_TOKEN` with `contents: write`; failure reporting needs
 `issues: write`.
 
-Folo pins its root action, check, publication and identity-probe entry points to the
-immutable commit of
-[`cargo-release-plan-action v0.1.0`](https://github.com/folo-rs/cargo-release-plan-action/releases/tag/v0.1.0).
+Folo selects the exact verified
+[`cargo-release-plan-action`](https://github.com/folo-rs/cargo-release-plan-action/releases)
+release tag for its root action, check, publication and identity-probe entry points.
+Initial runs and full reruns resolve that caller-selected tag to a commit, while
+failed-job or single-job reruns reuse the commit resolved on the first attempt.
 It invokes the shared `release.yml` with `install-method: path` and
 `source-path: .`; registry, GitHub, native execution and reporting stay in that graph.
 The workflow implementation and shared entry points are described in

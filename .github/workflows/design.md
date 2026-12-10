@@ -723,7 +723,8 @@ test-verification query reads the core tool's structured run listing across all 
 targets. Each target must have both current endpoint commits stored cleanly in one comparable
 partition; older data and aggregate run counts cannot substitute for that range. This query
 and its retained failure-time evidence belong to the canary,
-not the reusable backfill flow, which remains collection-only with no reports or publication.
+not the reusable backfill flow. That flow remains collection-only: it retains collection
+evidence and an Actions result card without benchmark analysis reports or publication.
 Same-runner installed-tool tests separately cover skip-existing resumption.
 
 A rolling-window call uses zero minimum age and a sub-second horizon to exercise automatic
@@ -741,7 +742,8 @@ sparse. At 02:00 UTC — clear of the cache warmup's midnight slot — it invoke
 `backfill.yml` workflow over a window of recent `main` commits, in fixed skip-existing mode on
 the same platforms, prioritizing the newest missing commit for whichever machine key its runner
 draws that night. It is purely a producer: it performs no analysis, emits no receipts or
-reports, and has no publication sink or alert.
+benchmark analysis reports, and has no publication sink or alert. It retains collection
+completion evidence and presents that collection-only outcome in its Actions result card.
 Analysis stays with the push workflow, which surveys a densified series the next time one of its
 runners draws that same machine key.
 
@@ -927,8 +929,10 @@ Success validates that identity path, not every package-specific publisher grant
 
 ### Publication and recovery
 
-Folo's registered `release.yml` selects the shared release workflow at an immutable
-tested revision. It builds the controller from the invocation checkout and supplies
+Folo's registered `release.yml` selects the exact verified release tag of the shared
+release workflow. Initial runs and full reruns resolve that caller-selected tag to a
+commit, while failed-job or single-job reruns reuse the commit resolved on the first attempt.
+The caller builds the controller from the invocation checkout and supplies
 `.cargo/release_plan.toml`; the shared graph owns registry, GitHub, native batches
 and operator reporting. No repository-local publisher or reconciliation policy exists.
 

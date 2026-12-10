@@ -134,10 +134,11 @@ the gate on an untested manifest.
 
 ## Adopt maintained action releases in Folo
 
-After a new maintained action version merges, refresh Folo's applicable immutable
-action references to the verified merged revision. Inspect the merge result and
-the action's release manifest to confirm the selected version and commit; do not
-adopt an unmerged PR head or replace immutable references with floating tags.
+After a new maintained action version merges, refresh Folo's applicable action
+references to the verified release. Exact verified release tags (for example,
+`@v3.0.16` or `@v0.4.2`) and immutable commit SHAs are both permitted. Inspect the
+merge result and the action's release manifest to confirm the selected version and
+source; do not adopt an unmerged PR head or a floating major tag.
 Update references that must share the action's contracts together, including
 reusable workflows and composite actions, and keep version annotations consistent.
 

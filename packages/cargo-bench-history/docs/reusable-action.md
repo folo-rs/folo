@@ -40,8 +40,8 @@ Folo's benchmark automation follows these flows, using the committed
 * [`bench-history-backfill.yml`](../../../.github/workflows/bench-history-backfill.yml) runs
   **nightly** and replays collection across a window of recent history, densifying each
   machine key's series so comparisons have enough neighbouring points to judge against. It
-  has **no analysis phase and no sink** — the next push-triggered run analyzes whatever it
-  managed to fill in.
+  has **no analysis phase and no sink**; it retains collection evidence and writes an Actions
+  result card, while the next push-triggered run analyzes whatever it managed to fill in.
 
 The tool is generic, so the same flows should be consumable by **any** repository
 without checking out our workspace or copying our `just` recipes. **The goal is a published,
@@ -119,10 +119,10 @@ root**, and a Marketplace listing is tied to a whole repository's release/tag
 stream. The monorepo uses its tag namespace for automated package
 releases and per-binary-package GitHub Releases (`cargo-bench-history-vX.Y.Z`, etc.; see
 [`../../../docs/release-automation.md`](../../../docs/release-automation.md)), so it cannot
-also carry the clean, independently-moving `v2` / `vX.Y.Z` action tags the Marketplace and
+also carry the clean, independently-moving `v3` / `vX.Y.Z` action tags the Marketplace and
 the floating-major convention expect. A dedicated repo gives the action its own semver
 stream, its own README/Marketplace page, and a `uses:
-folo-rs/cargo-bench-history-action@v2` reference that does not drag in the monorepo.
+folo-rs/cargo-bench-history-action@v3` reference that does not drag in the monorepo.
 
 *Rejected — an in-monorepo sub-path action* (`folo-rs/folo/.github/actions/
 bench-history@<ref>`). Sub-path actions work for `uses:` but **cannot be published
@@ -815,7 +815,7 @@ The action repo publishes these consumption layers:
         actions: read       # cross-attempt artifact download (§4.6)
         id-token: write     # Entra OIDC, if using cloud storage
         issues: write       # rolling issue + failure alert
-      uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v2
+      uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.16
       with:
         platforms: ubuntu-latest, windows-latest
         azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -866,9 +866,10 @@ setup hook remain from the invocation checkout. The core tool owns first-parent 
 and newest-first traversal, including the selected project directory within each worktree.
 
 The shared matrix disables fail-fast, uses the hosted-job ceiling of 360 minutes, and fixes
-`on-existing: skip` for resumability. It has no analysis, receipts, report artifacts,
-publication sink or public outputs. Different write modes or a different job graph remain
-available through the lower composite layer.
+`on-existing: skip` for resumability. It has no analysis or report artifacts, but retains
+collection completion evidence and writes an Actions result card. It has no publication sink
+or public outputs. Different write modes or a different job graph remain available through the
+lower composite layer.
 
 **`pr.yml` owns the scope preflight end to end.** Deciding *which packages a PR should
 benchmark* is a prerequisite for the PR flow, and leaving it to the consumer would leave the
@@ -904,13 +905,13 @@ control, which is the trade the two-layer split exists to offer.
 These platform constraints shape the split, and none is worked around:
 
 * **The Marketplace lists actions, not workflows.** Reusable workflows are referenced by
-  repository path and ref (`owner/repo/.github/workflows/x.yml@v2`) and cannot be published
+  repository path and ref (`owner/repo/.github/workflows/x.yml@v3`) and cannot be published
   to the Marketplace. The composite action therefore stays the Marketplace-listed artifact
   and the discovery surface (§8); the reusable workflows ride the same repo and the same
-  `v2` floating tag, so both layers version in lockstep with one release. Inside the
+  `v3` floating tag, so both layers version in lockstep with one release. Inside the
   reusable workflows the root action is referenced through the **self-repository syntax**
   (`$/`), which resolves at the exact commit the workflow is running from — a hardcoded
-  `@v2` there would let a workflow pinned to `v2.0.0` silently invoke a newer action.
+  `@v3` there would let a workflow pinned to `v3.0.16` silently invoke a newer action.
 * **`workflow_call` inputs are scalars.** Only `string`, `number`, and `boolean` exist, so
   list-shaped inputs (the platform matrix, package scopes) are passed as
   **comma-separated strings** and split inside the reusable workflow. JSON-in-a-string is the
@@ -1041,9 +1042,10 @@ that gap.
   the range and freezes it to full SHAs. `ignore-errors` maps to `--ignore-errors` when it
   should continue past a commit that cannot build or benchmark. It does not suppress
   infrastructure failures or unsuccessful job conclusions.
-* **It has no analysis phase and no sink.** Densification only *writes*; the next
-  push-triggered `analyze-history` picks up whatever landed. This keeps the flow free of
-  report-sink concerns entirely — no issue, no comment, no staleness, receipts or reports.
+* **It has no analysis phase and no sink.** Densification writes measurements, retains
+  collection completion evidence and writes an Actions result card; the next push-triggered
+  `analyze-history` picks up whatever landed. The flow remains free of report-sink concerns:
+  no issue, comment, staleness handling or benchmark analysis reports.
 * **Its natural trigger is `schedule`**, which is precisely the trigger-agnostic case §1
   calls out: a nightly densification pass and a per-push collector can target the same
   commit. The predefined backfill flow always skips existing data; custom composite callers
@@ -1680,12 +1682,13 @@ so both the install branching and the actual installs are exercised, not just mo
    machines and targets. Its structured run listing must contain both current range endpoints
    as clean stored commits in one comparable partition per expected target; aggregate counts
    or older history cannot satisfy that check. It does not fabricate a verdict or require
-   enough baseline to judge the history clean. This query and its failure-time listing are test evidence,
-   not part of the public backfill workflow, which has no analysis, receipts or reports.
+   enough baseline to judge the history clean. This query and its failure-time listing are test
+   evidence, distinct from the public backfill workflow's collection completion evidence and
+   Actions result card. The public flow has no benchmark analysis or reports.
    Installed-tool smoke tests on the same runner separately prove skip-existing resumption;
    the hosted caller does not assume later invocations receive the same machine fingerprint.
    A Linux rolling call verifies automatic selection and single-commit fallback in a separate
-   test project. A no-eligible call must show successful preparation with no executed
+   test project. A no-eligible call must show successful preparation and `result` completion with no executed
    benchmark jobs in current-attempt GitHub evidence. Exact cutoff, calendar and override
    behavior belongs to frozen-clock Rust tests rather than hosted-runner timing.
 
@@ -1785,9 +1788,8 @@ The monorepo's Azure-backend test jobs cover the backend's authentication branch
 
 ## 10. Dogfooding — Folo's own workflows
 
-Folo's deployed history and PR workflows consume a selected v1 revision of the shared action;
-the nightly backfill caller pins a released v2 revision to its immutable commit. This section
-describes those deployments; the general input contract above is v2.
+Folo's deployed history, PR and backfill workflows consume the verified `v3.0.16` release.
+This section describes those deployments; the general input contract above is v3.
 **`install-method: path`** and **`source-path: .`** build the required tools from the invocation
 checkout, so unreleased monorepo changes are exercised without waiting for tool publication.
 The selected action revision supplies orchestration independently of those tool sources.
@@ -1816,7 +1818,7 @@ features, `best-of: 3` and matching compiler stability flags directly in `with`,
 `install-method: path` and `source-path: .`. The invocation-owned setup hook supplies genuine
 build prerequisites only. There are no caller configuration jobs, shell calculations or
 calculated outputs. The backfill caller leaves `ignore-errors` at its strict false default,
-and the v2 workflow has no whole-job failure-suppression input. Build, benchmark and
+and the v3 workflow has no whole-job failure-suppression input. Build, benchmark and
 infrastructure failures, including watchdog termination, remain visible as unsuccessful jobs.
 The shared workflow owns the matrix with fail-fast disabled and skip-existing execution,
 and leaves first-parent traversal to the core.

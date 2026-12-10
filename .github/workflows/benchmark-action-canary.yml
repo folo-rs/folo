@@ -98,7 +98,7 @@ jobs:
 
   exercise:
     needs: [configuration, storage]
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@1b51997230696917f6cfd1ba305bc6766dbf779e # Collection snapshot contract
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.16
     permissions:
       contents: read
       actions: read
@@ -123,9 +123,10 @@ jobs:
     # Exercise the same released backfill revision as production with source-built tools.
     # Ref: implementation.md#reusable-workflow-canary.
     needs: [configuration, storage]
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@57aae6fb6d079115c338dc9119a9c78f9254292e # v2.0.0
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
     permissions:
       contents: read
+      actions: read
       id-token: write
     with:
       azure-client-id: ${{ needs.configuration.outputs.client-id }}
@@ -144,9 +145,10 @@ jobs:
   rolling-backfill:
     needs: [configuration, storage]
     if: '!inputs.macos-only'
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@57aae6fb6d079115c338dc9119a9c78f9254292e # v2.0.0
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
     permissions:
       contents: read
+      actions: read
       id-token: write
     with:
       azure-client-id: ${{ needs.configuration.outputs.client-id }}
@@ -168,14 +170,16 @@ jobs:
   no-eligible-backfill:
     needs: configuration
     if: '!inputs.macos-only'
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@57aae6fb6d079115c338dc9119a9c78f9254292e # v2.0.0
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
     permissions:
       contents: read
+      actions: read
       id-token: write
     with:
       azure-client-id: ${{ needs.configuration.outputs.client-id }}
       azure-tenant-id: ${{ needs.configuration.outputs.tenant-id }}
-      # The repository has no history this old, so only preparation may execute.
+      # The repository has no history this old, so only preparation and the always-run
+      # collection-only result card may execute.
       # Ref: implementation.md#reusable-workflow-canary.
       lookback: 14 days
       minimum-age: 100 years
@@ -274,8 +278,9 @@ jobs:
         # The verifier builds cargo-bench-history from this checkout before querying storage.
         with:
           save-build-cache: "true"
-      # Backfill itself has no analysis or report. Query exact stored endpoints rather
-      # than letting older data in the persistent test project satisfy an aggregate count.
+      # Backfill itself has no benchmark analysis report or publication, though v3 retains
+      # collection evidence and writes an Actions result card. Query exact stored endpoints
+      # rather than letting older data in the persistent test project satisfy an aggregate count.
       - name: Verify stored historical measurements
         shell: pwsh
         env:

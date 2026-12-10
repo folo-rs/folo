@@ -221,7 +221,7 @@ jobs:
         # Setup failures may occur before the analyzer creates any diagnostic files.
         # Ref: docs/build-and-tooling.md#powershell-linting.
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: script-analysis-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/script-analysis
@@ -229,7 +229,7 @@ jobs:
 
       - name: Retain Bicep diagnostics
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: bicep-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/bicep-validation
@@ -264,7 +264,7 @@ jobs:
   # skip_all. The shared read-only graph owns version, publication-input and API checks.
   # Ref: .github/workflows/implementation.md#release-validation.
   validate-versions:
-    uses: folo-rs/cargo-release-plan-action/.github/workflows/check.yml@a4c60ef9e45507939c5a0dfe1e2cd6c4ff0f035a # v0.2.4
+    uses: folo-rs/cargo-release-plan-action/.github/workflows/check.yml@v0.4.2
     with:
       install-method: path
       source-path: .
