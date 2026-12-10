@@ -26,37 +26,33 @@ copying every ID once while holding the append-only registry lock, returning an 
 that vector and borrows the registry. It never snapshots `WorkerGroup` records or handles.
 Iterating streams the captured IDs, resolves one state at a time and returns a `GroupSample` after
 copying its numeric observations. Queue depths and the cumulative admission count come from one
-lock-free observation pass over active shards. The values are approximate during concurrent
+lock-free observation pass over all shards. The values are approximate during concurrent
 admission or execution because the pass is not an atomic snapshot across shards. Inspection does
 not acquire queue locks, so the sample can expose the policy-provided description to caller
 formatting code without queue-state synchronization.
 
-Each group starts with one inline `CachePadded<QueueShard>`, named shard 0. When participation
-changes the worker count from one to two, the group allocates the remaining fixed shard slots
-together in one `OnceLock<Box<[CachePadded<QueueShard>]>>` and publishes an active shard count of
-32 with `SeqCst` ordering. The count never grows beyond that fixed value and never shrinks.
-Expansion is skipped if it observes shutdown before allocating. An expansion that already started
-may still publish the 32-shard count, but it never reopens admission because admission checks both
-the group shutdown flag and shard closure. Each shard stores urgent and regular queues, its closed
-flag and its cumulative admission count behind one mutex. It separately publishes lock-free lengths
-and admission counters for observational inspection. Atomic non-empty bitmasks identify work-bearing
-shards without scanning all queues. Successful insertion updates the shard counters in the same
-locked scope, then wakes parking workers through a separate parking gate; an unsuccessful shutdown
-rejection does not. Poison-state inspection calls only the runtime's observational predicate and
-cannot transfer or report the retained failure payload.
+Every group eagerly owns 64 shards in one `Box<[CachePadded<QueueShard>]>`. Each shard stores urgent
+and regular queues, its closed flag and its cumulative admission count behind one mutex. It
+separately publishes lock-free lengths and admission counters for observational inspection.
+Atomic 64-bit non-empty masks identify work-bearing shards without scanning all queues. Successful
+insertion updates the shard counters in the same locked scope, then wakes a parking worker through
+the lock-free parking structure; an unsuccessful shutdown rejection does not. Poison-state
+inspection calls only the runtime's observational predicate and cannot transfer or report the
+retained failure payload.
 
-Producers use shard 0 while a group remains single-shard. After expansion, each submitting thread
-receives one stable index from `NEXT_PRODUCER_SHARD & 31`. A worker derives its home shard from its
-monotonic worker index with the same mask, so indices wrap across shard 0 through shard 31 when
-more than 32 workers participate. Urgent and regular work have independent rotating scan cursors.
+Each submitting thread receives one stable index from `NEXT_PRODUCER_SHARD & 63`. A worker derives
+its home shard from its monotonic worker index with the same mask, so indices wrap uniformly when
+a group has more workers than shards. Urgent and regular work have independent rotating scan
+cursors.
 
-Each worker registers a stable parking identity. Slot 0 is stored inline; slots 1 through 63 come
-from one lazily allocated inline `OnceLock<Thread>` array. A 64-bit sleeping mask backs these slots.
-Producers claim one bit and call `Thread::unpark` without taking a queue or parking lock; broadcasts
-clear the whole mask and unpark every claimed worker. Workers beyond slot 63 share one lazily
-initialized `OverflowPark` condvar. Its waiter count remains on the cold path, with a mutex closing
-the predicate-to-wait notification gap. Before entering either parking primitive, a worker may
-consume a bounded spin window when the group's advisory `idle_spinning` hint is enabled.
+Parking workers register stable identities in expanding 64-slot `ParkBlock` values. The first
+eight blocks provide O(1)-indexed access and cover 512 workers. Higher block indexes continue
+through a linked `next` chain. Each block has one atomic sleeping mask and stores each `Thread`
+handle before publishing its sleeping bit. Producers claim one bit and call `Thread::unpark`
+without taking a queue or parking lock; broadcasts clear every published block's mask and unpark
+every claimed worker. Notifiers skip indexed blocks that an out-of-order worker registration has
+not initialized yet. Before parking, a worker may consume a bounded spin window when the group's
+advisory `idle_spinning` hint is enabled.
 
 For binding-time startup, a policy borrows the group to synchronously reserve a
 `vicinal::worker_policy::Worker`, then moves only that reserved value into the policy-owned

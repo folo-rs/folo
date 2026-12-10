@@ -1,36 +1,27 @@
 # Queue and worker lifecycle
 
-Each group stores normal and urgent queues in independently locked shards. It starts with one
-inline shard 0 and, when participation changes from one worker to two, allocates the remaining 31
-shards together. One `SeqCst` publication then fixes the active count at 32; the count does not grow
-or shrink later. Expansion is skipped if it observes shutdown before allocating. An expansion that
-already started may still publish the 32-shard count, but it never reopens admission because
-admission checks both the group shutdown flag and shard closure. Producers use shard 0 before
-expansion and one stable per-thread `NEXT_PRODUCER_SHARD & 31` value afterward. A worker's home shard
-is its worker index masked to the same range, so indices wrap when a group has more than 32 workers.
+Each group eagerly stores normal and urgent queues in 64 independently locked shards. Producers use
+one stable per-thread `NEXT_PRODUCER_SHARD & 63` value. A worker's home shard is its worker index
+masked to the same range, so indices wrap uniformly when a group has more workers than shards.
 Urgent and regular scans rotate independently from those home shards. Urgent work from any shard
 takes priority over regular work. User task code runs after the selected shard lock is released.
 
 Queue insertion publishes shard lengths and the cumulative admission count while holding the shard
-lock. Atomic non-empty bitmasks let workers find work without locking empty shards and let
+lock. Atomic 64-bit non-empty bitmasks let workers find work without locking empty shards and let
 inspection observe all shard counters without queue locks. Those observations are approximate
 during concurrent activity rather than one atomic snapshot.
 
 Parking conditionally begins with a bounded spin while a worker rechecks shutdown, policy revision
 and both work bitmasks. The group's advisory `idle_spinning` hint gates that spin. The worker then
-registers in a lock-free sleeping bitmask that reserves one stable inline slot for its `Thread`
-handle. Slot 0 is inline. Slots 1 through 63 allocate together in one lazy inline array, and the
-64-bit mask tracks sleepers across all of them. Admission atomically claims one sleeping bit and
-calls `Thread::unpark`, without taking a queue or parking lock. A worker rechecks every exit
-condition after registration and after waking, while the OS park token closes the
-registration-to-wait race. Policy updates and shutdown clear the full sleeping mask and unpark all
-claimed workers.
-
-Workers beyond slot 63 share one lazily initialized `OverflowPark` condvar fallback. They count
-themselves as overflow sleepers while holding its mutex, recheck the same exit predicates, and wait
-on the condvar. Admission and broadcast first use an atomic waiter-count hint, then lock and recheck
-the count before notifying. This keeps the overflow synchronization off normal workers while
-preserving the same lost-wakeup guarantees.
+registers in a lock-free 64-bit mask inside its stable parking block. Blocks lazily expand without
+changing existing worker identities. Eight directly indexed blocks cover the target 2–500 worker
+domain with room for 512 workers; a linked continuation serves higher indexes. Admission
+atomically claims one sleeping bit and calls `Thread::unpark`, without taking a queue or parking
+lock. A worker rechecks every exit condition after registration and after waking, while the
+`SeqCst` block-bound publication, sleeping-bit registration and exit poll close the
+registration-to-wait race. Policy updates and shutdown clear every published block's sleeping mask
+and unpark all claimed workers. Notifiers tolerate out-of-order block initialization by skipping
+unpublished indexed blocks.
 
 Policy selection happens before queue admission. On a new route the built-in policy serializes
 group creation, publishes its initial policy state and requests the configured threads. It can
@@ -178,8 +169,8 @@ Construction waits for failure reporting to finish even if the publisher is a po
 that never ran a worker. Submissions never wait for reporting: a callback can itself submit.
 
 Shutdown closes admission, signals every registered group, drains queues and waits for
-participating workers. Each group publishes its shutdown flag, closes every active shard under its
-own queue lock, then broadcasts to parked workers. Enqueue checks the runtime and group shutdown
+participating workers. Each group publishes its shutdown flag, closes every shard under its own
+queue lock, then broadcasts to parked workers. Enqueue checks the runtime and group shutdown
 state while holding its selected queue lock. A group created by a retained scheduler after clean
 shutdown is terminal and
 cannot start workers or retain work. Poisoned pools reject group creation entirely.

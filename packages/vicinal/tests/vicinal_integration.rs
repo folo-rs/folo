@@ -283,17 +283,17 @@ fn concurrent_spawns_with_fake_hardware() {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "spawns more than 32 OS threads to cross the production shard threshold end-to-end"
+    ignore = "uses more than 64 OS threads to verify operation beyond the queue shard count"
 )]
 fn multi_shard_pool_exceeding_shard_count() {
     with_watchdog(|| {
-        const WORKER_COUNT: usize = 36;
+        const WORKER_COUNT: usize = 70;
         const PRODUCERS: usize = 4;
         const TASKS_PER_PRODUCER: usize = 18;
         const TASK_COUNT: usize = PRODUCERS * TASKS_PER_PRODUCER;
 
         let pool = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(36_u32)))
+            .worker_policy(WorkersPerSystem::new(nz!(70_u32)))
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
@@ -353,7 +353,7 @@ fn multi_shard_pool_exceeding_shard_count() {
             .inspect_groups()
             .next()
             .expect("the system policy creates one group");
-        assert_eq!(group.worker_count(), 36);
+        assert_eq!(group.worker_count(), WORKER_COUNT);
         assert_eq!(
             group.admitted_tasks(),
             u64::try_from(TASK_COUNT + WORKER_COUNT)
@@ -363,16 +363,13 @@ fn multi_shard_pool_exceeding_shard_count() {
 }
 
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "spawns >64 OS threads to exercise inline and overflow parking end-to-end"
-)]
-fn overflow_park_pool_exceeding_inline_slots() {
+#[cfg(not(miri))]
+fn large_worker_group_500_workers_wakes_and_completes() {
     with_watchdog(|| {
-        const WORKERS: usize = 68;
+        const WORKERS: usize = 500;
 
         let pool = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(68_u32)))
+            .worker_policy(WorkersPerSystem::new(nz!(500_u32)))
             .build()
             .unwrap();
         let scheduler = pool.scheduler();

@@ -50,16 +50,16 @@ measure burst wake-up and completion across the shared group.
 The `vicinal/spawn/serial_handoff` group keeps the producer on one processor and compares one
 worker with two workers in per-processor groups. Each pool starts eagerly and completes one
 unmeasured task before the serial joined-task handoffs. This isolates the cost of alternating
-submission and completion between the submitting thread and either a single worker shard or
-multiple worker shards.
+submission and completion between the submitting thread and either one worker or two workers.
 
-The `vicinal/spawn/parking_scale` group isolates the transition from the inline parking capacity
-to overflow parking. The `inline` case uses 64 workers and 64 tasks that rendezvous at one barrier,
-so every inline parking slot participates and no overflow slot participates. The `overflow` case
-uses 68 workers and 68 tasks at one barrier, so every inline slot and all overflow condvar slots
-participate in the same wake. Both pools start eagerly on the available processors and complete
-an unmeasured rendezvous before measurement. Each sample reuses one preallocated handle vector,
-covering wake-up, task dispatch and joined completion across the two parking representations.
+The `vicinal/spawn/parking_scale` group measures parking behavior at the low and high edges of
+the target two-to-500-worker domain. The `2_workers` case uses two workers and two tasks that
+rendezvous at one barrier. The `500_workers` case uses 500 workers and 500 tasks at one barrier,
+so the barrier ensures that all 500 workers execute in every iteration. It does not require every
+worker to have parked first. Both pools start eagerly on the available processors and complete an
+unmeasured rendezvous before measurement. Each sample reuses one preallocated handle vector,
+covering wake-up, task dispatch and joined completion. Flat sampling keeps the full-domain case
+bounded despite the larger worker rendezvous.
 
 ## Built-in policy comparison benchmarks
 

@@ -98,7 +98,7 @@ pub(crate) fn worker_loop_with(
                 before_wait(worker_index, revision);
             }
 
-            match state.park_until_work_or_event(park_slot, revision) {
+            match state.park_until_work_or_event(&park_slot, revision) {
                 ParkOutcome::Shutdown => Ok(IterationResult::Shutdown),
                 ParkOutcome::CheckWork => Ok(IterationResult::WaitingForWork),
             }

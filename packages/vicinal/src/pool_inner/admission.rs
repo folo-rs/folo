@@ -204,7 +204,7 @@ impl PoolInner {
                 .admitted_tasks
                 .store(admitted_tasks, Ordering::Release);
             if was_empty {
-                let bit = 1_u32 << shard_index;
+                let bit = 1_u64 << shard_index;
                 // SeqCst participates in the empty-queue transition's parking handshake.
                 if urgent {
                     state.urgent_non_empty().fetch_or(bit, Ordering::SeqCst);
@@ -214,7 +214,7 @@ impl PoolInner {
             }
             drop(queues);
 
-            state.notify_after_enqueue();
+            state.notify_after_enqueue(shard_index);
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();

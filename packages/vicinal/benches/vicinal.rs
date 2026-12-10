@@ -419,7 +419,7 @@ fn joined_dispatch(
     group.finish();
 }
 
-/// Measures serial producer-to-worker handoffs with single-shard and multi-shard policies.
+/// Measures serial producer-to-worker handoffs with single-worker and multi-worker groups.
 fn serial_handoff(c: &mut Criterion, one_processor: &ProcessorSet) {
     let mut group = c.benchmark_group("vicinal/spawn/serial_handoff");
     group.throughput(Throughput::Elements(SERIAL_HANDOFF_STEPS as u64));
@@ -447,14 +447,18 @@ fn serial_handoff(c: &mut Criterion, one_processor: &ProcessorSet) {
     group.finish();
 }
 
-/// Measures parking wake-up costs below and above the inline sleeping-slot capacity.
+/// Measures parking wake-up costs at the low and high edges of the target worker domain.
 fn parking_scale(c: &mut Criterion) {
     let hardware = SystemHardware::current();
     let every_processor = hardware.processors();
     let mut group = c.benchmark_group("vicinal/spawn/parking_scale");
+    group.sampling_mode(SamplingMode::Flat);
+    group.sample_size(20);
 
-    for (name, workers, task_count) in [("inline", nz!(64_u32), 64), ("overflow", nz!(68_u32), 68)]
-    {
+    for (name, workers, task_count) in [
+        ("2_workers", nz!(2_u32), 2),
+        ("500_workers", nz!(500_u32), 500),
+    ] {
         group.throughput(Throughput::Elements(task_count as u64));
         group.bench_function(name, |b| {
             let pool = Pool::builder()
