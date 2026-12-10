@@ -35,10 +35,13 @@ Every group eagerly owns 64 shards in one `Box<[CachePadded<QueueShard>]>`. Each
 and regular queues, its closed flag and its cumulative admission count behind one mutex. It
 separately publishes lock-free lengths and admission counters for observational inspection.
 Atomic 64-bit non-empty masks identify work-bearing shards without scanning all queues. Successful
-insertion updates the shard counters in the same locked scope, then wakes a parking worker through
-the lock-free parking structure; an unsuccessful shutdown rejection does not. Poison-state
-inspection calls only the runtime's observational predicate and cannot transfer or report the
-retained failure payload.
+insertion updates the shard counters and sets a shard bit only while changing an empty deque to
+non-empty under that shard's mutex. Dequeue scans use `try_lock` to skip contended shards while
+other advertised shards remain, then wait only for the final candidate. A successful last dequeue
+clears its shard bit under the same mutex; an already-empty deque has no redundant bit clear.
+Successful insertion then wakes a parking worker through the lock-free parking structure; an
+unsuccessful shutdown rejection does not. Poison-state inspection calls only the runtime's
+observational predicate and cannot transfer or report the retained failure payload.
 
 Each submitting thread receives one stable index from `NEXT_PRODUCER_SHARD & 63`. A worker derives
 its home shard from its monotonic worker index with the same mask, so indices wrap uniformly when

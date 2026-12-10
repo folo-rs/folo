@@ -237,7 +237,7 @@ mod tests {
                 applied.store(calls.into(), Ordering::Release);
             }
         }));
-        let core = WorkerCore::new(state.test_shard_queues(0), state.shutdown_flag());
+        let core = WorkerCore::new(&state);
         let runtime = PoolRuntime::new(
             0,
             "updates".to_string(),
@@ -298,7 +298,7 @@ mod tests {
                 runtime.stop_workers();
             }
         }));
-        let core = WorkerCore::new(state.test_shard_queues(0), state.shutdown_flag());
+        let core = WorkerCore::new(&state);
 
         let outcome = core
             .run_one_iteration_with(

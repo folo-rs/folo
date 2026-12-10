@@ -17,7 +17,7 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
@@ -756,24 +756,6 @@ impl ShardQueues {
     }
 
     #[cfg(test)]
-    pub(crate) fn push(&mut self, task: ErasedTaskHandle, urgent: bool) {
-        if urgent {
-            self.urgent.push_back(task);
-        } else {
-            self.regular.push_back(task);
-        }
-        self.admitted_tasks = self.admitted_tasks.wrapping_add(1);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pop(&mut self) -> Option<(ErasedTaskHandle, bool)> {
-        self.urgent
-            .pop_front()
-            .map(|task| (task, true))
-            .or_else(|| self.regular.pop_front().map(|task| (task, false)))
-    }
-
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.urgent.is_empty() && self.regular.is_empty()
     }
@@ -998,6 +980,19 @@ fn pick_shard(mask: u64, start: usize) -> usize {
         & SHARD_MASK
 }
 
+/// Describes the result of dequeuing from one shard after acquiring its mutex.
+enum ShardPopOutcome {
+    Popped(ErasedTaskHandle, bool),
+    Empty,
+    UrgentPreempted,
+}
+
+/// Describes whether a shard dequeuer acquired the shard mutex without waiting.
+enum TryPopShardOutcome {
+    Locked(ShardPopOutcome),
+    Contended,
+}
+
 /// Owns the queues and shared state of one worker group.
 ///
 /// `WorkerGroup` handles retain this allocation so every clone observes the same queues,
@@ -1050,6 +1045,9 @@ pub(crate) struct WorkerGroupState {
     /// Pauses a regular dequeue before checking for urgent work on another shard.
     before_regular_dequeue: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
+    /// Reports immediately before a final shard candidate starts waiting for its mutex.
+    before_blocking_shard_lock: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     /// Reports each parking registration after its waiter count becomes visible.
     after_sleeping_worker_registered:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
@@ -1092,6 +1090,8 @@ impl WorkerGroupState {
             after_admission: OnceLock::new(),
             #[cfg(test)]
             before_regular_dequeue: OnceLock::new(),
+            #[cfg(test)]
+            before_blocking_shard_lock: OnceLock::new(),
             #[cfg(test)]
             after_sleeping_worker_registered: OnceLock::new(),
             #[cfg(test)]
@@ -1160,20 +1160,22 @@ impl WorkerGroupState {
         loop {
             let urgent = self.urgent_non_empty.load(Ordering::Acquire);
             if urgent != 0 {
-                let shard = pick_shard(urgent, cursor.urgent);
-                if let Some((task, urgent)) = self.pop_from_shard(shard, true) {
-                    cursor.advance_from_dequeue(shard, urgent);
-                    return Some((task, urgent));
+                if let Some((shard, task, is_urgent)) =
+                    self.pop_from_mask(urgent, cursor.urgent, true)
+                {
+                    cursor.advance_from_dequeue(shard, is_urgent);
+                    return Some((task, is_urgent));
                 }
                 continue;
             }
 
             let regular = self.regular_non_empty.load(Ordering::Acquire);
             if regular != 0 {
-                let shard = pick_shard(regular, cursor.regular);
-                if let Some((task, urgent)) = self.pop_from_shard(shard, false) {
-                    cursor.advance_from_dequeue(shard, urgent);
-                    return Some((task, urgent));
+                if let Some((shard, task, is_urgent)) =
+                    self.pop_from_mask(regular, cursor.regular, false)
+                {
+                    cursor.advance_from_dequeue(shard, is_urgent);
+                    return Some((task, is_urgent));
                 }
                 continue;
             }
@@ -1182,31 +1184,96 @@ impl WorkerGroupState {
         }
     }
 
-    fn pop_from_shard(&self, index: usize, urgent_only: bool) -> Option<(ErasedTaskHandle, bool)> {
-        let shard = self.shard(index);
-        let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+    fn pop_from_mask(
+        &self,
+        mut candidates: u64,
+        start: usize,
+        urgent_only: bool,
+    ) -> Option<(usize, ErasedTaskHandle, bool)> {
+        while candidates != 0 {
+            let shard = pick_shard(candidates, start);
+            let has_other_candidates = (candidates & candidates.wrapping_sub(1)) != 0;
+            let outcome = if has_other_candidates {
+                match self.try_pop_from_shard(shard, urgent_only) {
+                    TryPopShardOutcome::Locked(outcome) => outcome,
+                    TryPopShardOutcome::Contended => {
+                        candidates &= !(1_u64 << shard);
+                        continue;
+                    }
+                }
+            } else {
+                self.pop_from_shard_blocking(shard, urgent_only)
+            };
 
+            match outcome {
+                ShardPopOutcome::Popped(task, is_urgent) => {
+                    return Some((shard, task, is_urgent));
+                }
+                ShardPopOutcome::UrgentPreempted => return None,
+                ShardPopOutcome::Empty => candidates &= !(1_u64 << shard),
+            }
+        }
+
+        None
+    }
+
+    fn pop_from_shard_blocking(&self, index: usize, urgent_only: bool) -> ShardPopOutcome {
+        let shard = self.shard(index);
+
+        #[cfg(test)]
+        if let Some(before_blocking) = self.before_blocking_shard_lock.get() {
+            before_blocking();
+        }
+
+        let queues = shard.queues.lock().expect(NEVER_POISONED);
+        self.pop_from_locked_shard(index, shard, queues, urgent_only)
+    }
+
+    fn try_pop_from_shard(&self, index: usize, urgent_only: bool) -> TryPopShardOutcome {
+        let shard = self.shard(index);
+        match shard.queues.try_lock() {
+            Ok(queues) => TryPopShardOutcome::Locked(self.pop_from_locked_shard(
+                index,
+                shard,
+                queues,
+                urgent_only,
+            )),
+            Err(TryLockError::WouldBlock) => TryPopShardOutcome::Contended,
+            Err(TryLockError::Poisoned(_)) => panic!("{NEVER_POISONED}"),
+        }
+    }
+
+    fn pop_from_locked_shard(
+        &self,
+        index: usize,
+        shard: &QueueShard,
+        mut queues: MutexGuard<'_, ShardQueues>,
+        urgent_only: bool,
+    ) -> ShardPopOutcome {
         if let Some(task) = queues.urgent.pop_front() {
             // Release publishes the counter update together with the queue transition.
             shard
                 .urgent_len
                 .store(queues.urgent.len(), Ordering::Release);
             if queues.urgent.is_empty() {
-                // Release publishes that consumers emptied the shard before parking decisions.
+                // Every mask transition runs under this shard mutex, so the Release clear
+                // corresponds exactly to this consumer making the deque non-empty to empty.
                 self.urgent_non_empty
                     .fetch_and(!(1_u64 << index), Ordering::Release);
             }
-            return Some((task, true));
+            return ShardPopOutcome::Popped(task, true);
         }
 
-        if queues.urgent.is_empty() {
-            // Release clears a stale observation after the shard mutex confirms no urgent work.
-            self.urgent_non_empty
-                .fetch_and(!(1_u64 << index), Ordering::Release);
-        }
+        // Every mask clear runs under the shard mutex. The bit starts clear or the last dequeue
+        // cleared it, so an additional atomic RMW would duplicate work for an empty deque.
+        debug_assert_eq!(
+            self.urgent_non_empty.load(Ordering::Relaxed) & (1_u64 << index),
+            0,
+            "empty urgent shard must already have its non-empty bit cleared"
+        );
 
         if urgent_only {
-            return None;
+            return ShardPopOutcome::Empty;
         }
 
         #[cfg(test)]
@@ -1218,29 +1285,31 @@ impl WorkerGroupState {
         // regular shard. Retry urgent selection so a later regular admission cannot overtake it.
         // Acquire pairs with the producer's Release publication of the non-empty mask.
         if self.urgent_non_empty.load(Ordering::Acquire) != 0 {
-            return None;
+            return ShardPopOutcome::UrgentPreempted;
         }
 
-        let task = queues.regular.pop_front();
-        if let Some(task) = task {
+        if let Some(task) = queues.regular.pop_front() {
             // Release publishes the counter update together with the queue transition.
             shard
                 .regular_len
                 .store(queues.regular.len(), Ordering::Release);
             if queues.regular.is_empty() {
-                // Release publishes that consumers emptied the shard before parking decisions.
+                // Every mask transition runs under this shard mutex, so the Release clear
+                // corresponds exactly to this consumer making the deque non-empty to empty.
                 self.regular_non_empty
                     .fetch_and(!(1_u64 << index), Ordering::Release);
             }
-            return Some((task, false));
+            return ShardPopOutcome::Popped(task, false);
         }
 
-        if queues.regular.is_empty() {
-            // Release clears a stale observation after the shard mutex confirms no regular work.
-            self.regular_non_empty
-                .fetch_and(!(1_u64 << index), Ordering::Release);
-        }
-        None
+        // Every mask clear runs under the shard mutex. The bit starts clear or the last dequeue
+        // cleared it, so an additional atomic RMW would duplicate work for an empty deque.
+        debug_assert_eq!(
+            self.regular_non_empty.load(Ordering::Relaxed) & (1_u64 << index),
+            0,
+            "empty regular shard must already have its non-empty bit cleared"
+        );
+        ShardPopOutcome::Empty
     }
 
     pub(crate) fn urgent_non_empty(&self) -> &AtomicU64 {
@@ -1581,7 +1650,7 @@ mod tests {
     use std::iter::repeat_with;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -1601,7 +1670,7 @@ mod tests {
         BindContext, BindError, BoundPolicy, Worker, WorkerGroup, WorkerGroupId, WorkerGroups,
         WorkerPolicy,
     };
-    use crate::{ErasedTaskHandle, Pool, PoolRuntime, VicinalTask, init_task};
+    use crate::{ErasedTaskHandle, NEVER_POISONED, Pool, PoolRuntime, VicinalTask, init_task};
 
     assert_impl_all!(Worker: Send, Sync, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(
@@ -1748,6 +1817,170 @@ mod tests {
         assert!(state.try_pop(&mut cursor).is_some());
         assert!(state.try_pop(&mut cursor).is_some());
         assert!(state.test_queue_is_empty());
+    }
+
+    #[test]
+    fn try_pop_skips_contended_regular_and_urgent_shards() {
+        let regular = WorkerGroupState::new("regular-contention");
+        regular.test_push(0, test_task(), false);
+        regular.test_push(1, test_task(), false);
+        let regular_guard = regular.test_shard_queues(0).lock().expect(NEVER_POISONED);
+
+        let mut cursor = ShardScanCursor::new(0);
+        let (task, is_urgent) = regular.try_pop(&mut cursor).unwrap();
+        drop(task);
+        assert!(!is_urgent);
+        assert!(
+            regular
+                .test_shard_queues(1)
+                .lock()
+                .expect(NEVER_POISONED)
+                .is_empty()
+        );
+        drop(regular_guard);
+
+        let urgent = WorkerGroupState::new("urgent-contention");
+        urgent.test_push(0, test_task(), true);
+        urgent.test_push(1, test_task(), true);
+        let urgent_guard = urgent.test_shard_queues(0).lock().expect(NEVER_POISONED);
+
+        let mut cursor = ShardScanCursor::new(0);
+        let (task, is_urgent) = urgent.try_pop(&mut cursor).unwrap();
+        drop(task);
+        assert!(is_urgent);
+        assert!(
+            urgent
+                .test_shard_queues(1)
+                .lock()
+                .expect(NEVER_POISONED)
+                .is_empty()
+        );
+        drop(urgent_guard);
+    }
+
+    #[test]
+    fn urgent_cross_shard_preempts_multi_shard_regular_scan() {
+        with_watchdog(|| {
+            let state = Arc::new(WorkerGroupState::new("multi-shard-priority"));
+            state.test_push(0, test_task(), false);
+            state.test_push(1, test_task(), false);
+
+            let (at_recheck_sender, at_recheck) = channel();
+            let (release_sender, release) = channel();
+            let release = Mutex::new(release);
+            let paused = AtomicBool::new(false);
+            let regular_dequeues = Arc::new(AtomicUsize::new(0));
+            assert!(
+                state
+                    .before_regular_dequeue
+                    .set(Box::new({
+                        let regular_dequeues = Arc::clone(&regular_dequeues);
+                        move || {
+                            // Relaxed counting is sufficient because the scoped worker joins
+                            // before the assertion observes the final count.
+                            _ = regular_dequeues.fetch_add(1, Ordering::Relaxed);
+                            if !paused.swap(true, Ordering::AcqRel) {
+                                at_recheck_sender.send(()).unwrap();
+                                release.lock().unwrap().recv().unwrap();
+                            }
+                        }
+                    }))
+                    .is_ok()
+            );
+
+            thread::scope(|scope| {
+                let worker = scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let mut cursor = ShardScanCursor::new(0);
+                        state.try_pop(&mut cursor).unwrap()
+                    }
+                });
+
+                at_recheck.recv().unwrap();
+                state.test_push(2, test_task(), true);
+                release_sender.send(()).unwrap();
+
+                let (task, is_urgent) = worker.join().unwrap();
+                drop(task);
+                assert!(is_urgent);
+            });
+
+            assert_eq!(regular_dequeues.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn try_pop_blocks_when_all_advertised_shards_are_contended() {
+        with_watchdog(|| {
+            let state = Arc::new(WorkerGroupState::new("all-shards-contended"));
+            state.test_push(0, test_task(), false);
+            state.test_push(1, test_task(), false);
+            let shard_zero = state.test_shard_queues(0).lock().expect(NEVER_POISONED);
+            let (contender_ready_sender, contender_ready) = channel();
+            let (release_sender, release) = channel();
+            let (blocking_sender, blocking) = channel();
+            assert!(
+                state
+                    .before_blocking_shard_lock
+                    .set(Box::new(move || {
+                        blocking_sender.send(()).unwrap();
+                    }))
+                    .is_ok()
+            );
+
+            thread::scope(|scope| {
+                let contender = scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let shard_one = state.test_shard_queues(1).lock().expect(NEVER_POISONED);
+                        contender_ready_sender.send(()).unwrap();
+                        release.recv().unwrap();
+                        drop(shard_one);
+                    }
+                });
+                contender_ready.recv().unwrap();
+
+                let popper = scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let mut cursor = ShardScanCursor::new(0);
+                        state.try_pop(&mut cursor).unwrap()
+                    }
+                });
+
+                blocking.recv().unwrap();
+                release_sender.send(()).unwrap();
+                let (task, is_urgent) = popper.join().unwrap();
+                drop(task);
+                assert!(!is_urgent);
+                contender.join().unwrap();
+            });
+            drop(shard_zero);
+        });
+    }
+
+    #[test]
+    fn non_empty_bitmasks_clear_only_on_last_pop() {
+        let state = WorkerGroupState::new("mask-transitions");
+        let bit = 1_u64 << 3;
+
+        state.test_push(3, test_task(), true);
+        state.test_push(3, test_task(), true);
+        let mut cursor = ShardScanCursor::new(3);
+
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_ne!(state.urgent_non_empty.load(Ordering::Relaxed) & bit, 0);
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_eq!(state.urgent_non_empty.load(Ordering::Relaxed) & bit, 0);
+
+        state.test_push(3, test_task(), false);
+        state.test_push(3, test_task(), false);
+
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_ne!(state.regular_non_empty.load(Ordering::Relaxed) & bit, 0);
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_eq!(state.regular_non_empty.load(Ordering::Relaxed) & bit, 0);
     }
 
     #[test]
