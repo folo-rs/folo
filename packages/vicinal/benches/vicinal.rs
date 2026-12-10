@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
+use std::iter::repeat_with;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -314,6 +315,8 @@ fn entrypoint(criterion: &mut Criterion) {
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
     policy_comparison(criterion, hardware);
+    system_scaling(criterion, hardware, &one_processor);
+    system_burst(criterion, hardware);
     balanced_scaling(
         criterion,
         hardware,
@@ -1119,6 +1122,97 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
         );
 
         b.iter_custom(|iterations| team.run_iterations(iterations));
+    });
+
+    group.finish();
+}
+
+/// Measures shared-group scaling from one selected processor to every selected processor.
+///
+/// Each selected processor owns one producer and one `WorkersPerSystem` worker. Pool and
+/// producer startup remain outside measurement, isolating multi-producer dispatch to one
+/// shared worker group.
+fn system_scaling(
+    criterion: &mut Criterion,
+    hardware: &SystemHardware,
+    one_processor: &ProcessorSet,
+) {
+    let mut group = criterion.benchmark_group("vicinal/spawn/system_scaling");
+    group.throughput(Throughput::Elements(BALANCED_TASKS_PER_PROCESSOR as u64));
+
+    for (name, selected_processors) in [
+        ("one_processor", one_processor.clone()),
+        ("every_processor", hardware.processors()),
+    ] {
+        group.bench_function(name, |b| {
+            let worker_count =
+                NonZero::new(u32::try_from(selected_processors.len()).unwrap()).unwrap();
+            let pool = Pool::builder()
+                .worker_policy(WorkersPerSystem::new(worker_count))
+                .hardware(hardware.clone())
+                .eager(selected_processors.clone())
+                .build()
+                .unwrap();
+            let task_counts = vec![BALANCED_TASKS_PER_PROCESSOR; selected_processors.len()];
+            let team =
+                ProducerTeam::new(pool.scheduler(), &selected_processors, task_counts, || {
+                    black_box(WORK_SEED);
+                });
+
+            b.iter_custom(|iterations| team.run_iterations(iterations));
+        });
+    }
+
+    group.finish();
+}
+
+/// Measures wake-from-idle and burst submission into a multi-worker shared group.
+///
+/// The benchmark caller stays pinned to one processor while all selected processors host the
+/// eagerly started workers. An unmeasured task batch warms the shared group and submitting
+/// thread's storage before Criterion measures either workload.
+fn system_burst(criterion: &mut Criterion, hardware: &SystemHardware) {
+    let every_processor = hardware.processors();
+    let worker_count = NonZero::new(u32::try_from(every_processor.len()).unwrap()).unwrap();
+    let pool = Pool::builder()
+        .worker_policy(WorkersPerSystem::new(worker_count))
+        .hardware(hardware.clone())
+        .eager(every_processor)
+        .build()
+        .unwrap();
+    let scheduler = pool.scheduler();
+    let mut handles = Vec::with_capacity(TASK_BATCH_SIZE);
+    let warmup_handles = repeat_with(|| scheduler.spawn(|| black_box(simulate_work())))
+        .take(TASK_BATCH_SIZE)
+        .collect::<Vec<_>>();
+
+    for handle in warmup_handles {
+        black_box(block_on(handle).unwrap());
+    }
+
+    let mut group = criterion.benchmark_group("vicinal/spawn/system_burst");
+
+    group.bench_function("single", |b| {
+        b.iter(|| {
+            let handle = scheduler.spawn(|| black_box(simulate_work()));
+            black_box(block_on(handle).unwrap());
+        });
+    });
+
+    group.bench_function("batch_100", |b| {
+        b.iter(|| {
+            for _ in 0..TASK_BATCH_SIZE {
+                handles.push(scheduler.spawn(|| black_box(simulate_work())));
+            }
+
+            #[expect(
+                clippy::iter_with_drain,
+                reason = "we reuse the batch vector in the next iteration"
+            )]
+            for handle in handles.drain(..) {
+                black_box(block_on(handle).unwrap());
+            }
+        });
     });
 
     group.finish();

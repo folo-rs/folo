@@ -17,7 +17,7 @@ use tracing::error;
 use crate::hooks::{PoolHooks, PoolHooksConfig, RetainedLifecycleHook};
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::worker_policy::WorkerGroupId;
-use crate::{NEVER_POISONED, ThreadInit, WorkerGroupState, extract_panic_message};
+use crate::{NEVER_POISONED, ShardScanCursor, ThreadInit, WorkerGroupState, extract_panic_message};
 
 /// Coordinates terminal state, group registration, failure ownership and worker participation.
 ///
@@ -712,10 +712,11 @@ fn drain_registered_group(
     group: &WorkerGroupState,
     record_failure: &mut impl FnMut(ThreadResult<()>),
 ) {
+    let mut cursor = ShardScanCursor::new(0);
     // Pop one task at a time so remaining queued tasks stay visible if a task's cancellation or
     // destructor reentrantly triggers shutdown.
     loop {
-        let Some((mut task, _urgent)) = group.queues.lock().expect(NEVER_POISONED).pop() else {
+        let Some((mut task, _urgent)) = group.try_pop(&mut cursor) else {
             break;
         };
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when

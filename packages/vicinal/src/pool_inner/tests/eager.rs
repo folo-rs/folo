@@ -350,7 +350,7 @@ fn eager_unused_pool_without_initializer_joins_workers() {
         drop(pool);
 
         assert_eq!(inner.runtime.active_workers(), 0);
-        assert!(state.shutdown_flag.load(Ordering::Acquire));
+        assert!(state.shutdown_flag().load(Ordering::Acquire));
         assert!(!inner.runtime.is_poisoned());
         assert_retained_scheduler(&scheduler);
     });

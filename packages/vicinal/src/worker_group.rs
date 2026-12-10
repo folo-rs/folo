@@ -1,25 +1,26 @@
 //! Shared state and participation handles for a worker group.
 
 use std::any::type_name;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 #[cfg(test)]
 use std::io;
+use std::iter::repeat_with;
 #[cfg(test)]
 use std::num::NonZero;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
-#[cfg(test)]
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(test)]
 use std::thread::Builder;
 #[cfg(test)]
 use std::thread::JoinHandle;
+use std::thread::{self, Thread};
 
 #[cfg(test)]
 use many_cpus::ProcessorSet;
@@ -33,6 +34,50 @@ use crate::worker_policy::{Worker, WorkerGroupId};
 use crate::{
     BindingReservation, ErasedTaskHandle, NEVER_POISONED, PoolRuntime, extract_panic_message,
 };
+
+/// Separates contended synchronization objects from adjacent cache lines.
+///
+/// The wrapper preserves the inner type's auto traits and unwind-safety contracts.
+#[cfg_attr(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm64ec",
+        target_arch = "powerpc64"
+    ),
+    repr(align(128))
+)]
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm64ec",
+        target_arch = "powerpc64"
+    )),
+    repr(align(64))
+)]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    /// Stores a value on its own cache-line-aligned address.
+    fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Owns a policy-provided formatter and contains failures from destroying it.
 pub(crate) struct WorkerGroupDescription {
@@ -146,15 +191,9 @@ impl WorkerGroup {
     /// The request coalesces with other pending updates and does not wait for a worker. An
     /// update that arrives during a callback remains pending for the next task boundary.
     pub fn enqueue_update(&self) {
-        // Release publishes policy state written before this method. Each worker acquires the
-        // revision before invoking its callback on its own thread.
-        self.state.update_revision.fetch_add(1, Ordering::Release);
-        let queues = self.state.queues.lock().expect(NEVER_POISONED);
-        let should_notify = queues.waiting_workers > 0;
-        drop(queues);
-        if should_notify {
-            self.state.wake_condvar.notify_all();
-        }
+        // SeqCst orders policy publication with the decoupled parking recheck and broadcast.
+        self.state.update_revision.fetch_add(1, Ordering::SeqCst);
+        self.state.notify_all_waiters();
     }
 
     /// Lets the cancellation fixture wait for a live builder readiness wait.
@@ -191,15 +230,19 @@ impl WorkerGroup {
         );
     }
 
-    /// Observes the existing urgent and regular backlog in this group.
+    /// Approximately observes the existing urgent and regular backlog in this group.
     ///
     /// This is an instantaneous observation for policy decisions, not a reservation. Tasks
     /// and policy callbacks may change the queues immediately before or after this method
     /// returns. The task currently being submitted is not included because policy selection
-    /// happens before its admission to a queue.
+    /// happens before its admission to a queue. This is not an atomic snapshot across shards
+    /// during concurrent admission or execution.
     #[must_use]
     pub fn queue_len(&self) -> usize {
-        self.state.queues.lock().expect(NEVER_POISONED).len()
+        let (regular, urgent, _admitted) = self.state.queue_observations();
+        regular
+            .checked_add(urgent)
+            .expect("both queue allocations coexist in one addressable process space")
     }
 
     pub(crate) fn execute_worker(
@@ -224,7 +267,8 @@ impl WorkerGroup {
     /// Runs one already-registered worker through initialization, work and cleanup.
     ///
     /// The runtime participation count remains held until failure containment and group
-    /// accounting finish. Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure coordination".
+    /// accounting finish. Ref: docs/implementation/worker-lifecycle.md, "Affinity and failure
+    /// coordination".
     fn run_worker(
         &self,
         mut reservation: BindingReservation,
@@ -241,7 +285,7 @@ impl WorkerGroup {
             // This counter identifies workers in diagnostics; runtime participation publishes the
             // worker-count handshake separately. Participation is published before startup
             // tracing, which can re-enter submission or drop the pool.
-            let worker_index = self.state.next_worker_index.fetch_add(1, Ordering::Relaxed);
+            let worker_index = self.state.next_worker_index();
             #[cfg(test)]
             if let Some(before_startup_trace) = self.state.before_startup_trace.get() {
                 before_startup_trace();
@@ -421,7 +465,7 @@ impl WorkerGroup {
     // Omitting the participation publication can leave lazy startup waiting forever.
     #[cfg_attr(test, mutants::skip)]
     fn mark_worker_participating(&self) {
-        self.state.worker_count.fetch_add(1, Ordering::Release);
+        self.state.mark_worker_participating();
         #[cfg(test)]
         {
             // The fixture readiness condition and notification share this mutex with the waiter.
@@ -674,29 +718,29 @@ fn worker_entry(
     move || worker.on_update(move || pin(&affinity)).run()
 }
 
-/// Owns a worker group's pending tasks and cumulative admission count.
+/// Stores queue state for one shard and its lock-protected cumulative admission count.
 ///
-/// All values change together under the group's queue mutex. Task handles leave this scope before
-/// execution or destruction so user-provided destructors cannot re-enter queue operations.
-pub(crate) struct TaskQueues {
-    urgent: VecDeque<ErasedTaskHandle>,
-    regular: VecDeque<ErasedTaskHandle>,
-    admitted_tasks: u64,
-    /// Counts workers blocked in or re-acquiring from `wake_condvar` so notifications can be
-    /// omitted when no worker can be waiting for them.
-    pub(crate) waiting_workers: usize,
+/// Task handles leave this scope before execution or destruction so user-provided destructors
+/// cannot re-enter queue operations.
+pub(crate) struct ShardQueues {
+    pub(crate) urgent: VecDeque<ErasedTaskHandle>,
+    pub(crate) regular: VecDeque<ErasedTaskHandle>,
+    pub(crate) admitted_tasks: u64,
+    pub(crate) closed: bool,
 }
 
-impl TaskQueues {
+impl ShardQueues {
+    /// Creates an open, empty shard.
     pub(crate) fn new() -> Self {
         Self {
             urgent: VecDeque::new(),
             regular: VecDeque::new(),
             admitted_tasks: 0,
-            waiting_workers: 0,
+            closed: false,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, task: ErasedTaskHandle, urgent: bool) {
         if urgent {
             self.urgent.push_back(task);
@@ -706,6 +750,7 @@ impl TaskQueues {
         self.admitted_tasks = self.admitted_tasks.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<(ErasedTaskHandle, bool)> {
         self.urgent
             .pop_front()
@@ -717,21 +762,136 @@ impl TaskQueues {
     pub(crate) fn is_empty(&self) -> bool {
         self.urgent.is_empty() && self.regular.is_empty()
     }
+}
 
-    pub(crate) fn len(&self) -> usize {
-        self.urgent
-            .len()
-            .checked_add(self.regular.len())
-            .expect("both queue allocations coexist in one addressable process space")
+/// Owns one queue shard and its lock-free observational counters.
+///
+/// Counter stores occur only while holding `queues`. Acquire loads therefore observe the
+/// corresponding queue transition even though observation is not an atomic snapshot across shards.
+pub(crate) struct QueueShard {
+    pub(crate) queues: Mutex<ShardQueues>,
+    pub(crate) regular_len: AtomicUsize,
+    pub(crate) urgent_len: AtomicUsize,
+    pub(crate) admitted_tasks: AtomicU64,
+}
+
+impl QueueShard {
+    /// Creates one independently synchronized queue shard.
+    fn new() -> Self {
+        Self {
+            queues: Mutex::new(ShardQueues::new()),
+            regular_len: AtomicUsize::new(0),
+            urgent_len: AtomicUsize::new(0),
+            admitted_tasks: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Contains the infrequently used parking path for workers beyond the inline slot capacity.
+struct OverflowPark {
+    /// Serializes condvar predicate checks with notification and wakeup.
+    mutex: Mutex<()>,
+    /// Wakes overflow waiters without involving any queue-shard lock.
+    condvar: Condvar,
+    /// Counts overflow workers eligible for a condvar notification.
+    sleeping: AtomicUsize,
+}
+
+impl OverflowPark {
+    /// Creates an overflow gate with no sleeping workers.
+    fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            condvar: Condvar::new(),
+            sleeping: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Identifies the parking primitive owned by one worker.
+#[derive(Clone, Copy)]
+pub(crate) enum ParkSlot {
+    /// Uses the lock-free sleeping mask and the worker's `Thread` handle.
+    Inline(u8),
+    /// Uses the shared condvar fallback.
+    Overflow,
+}
+
+/// Reports why a worker left its parking path.
+pub(crate) enum ParkOutcome {
+    Shutdown,
+    CheckWork,
+}
+
+/// Matches the fixed width used by the group bitmasks and common processor-count range.
+const MULTI_SHARD_COUNT: usize = 32;
+/// Keeps shard zero inline while allocating the remaining fixed set lazily.
+const EXTRA_SHARD_COUNT: usize = 31;
+/// Masks a producer or worker index to the fixed power-of-two shard range.
+pub(crate) const SHARD_MASK: usize = 31;
+/// Preserves the allocation and contention profile of a single-worker group.
+const SINGLE_SHARD: usize = 1;
+/// Matches the sleeping-mask width while keeping worker parking fully lock-free.
+const INLINE_PARK_SLOTS: usize = 64;
+/// Keeps slot zero inline while allocating the remaining thread handles lazily.
+const EXTRA_PARK_SLOT_COUNT: usize = INLINE_PARK_SLOTS - 1;
+/// Bounds the fast-path parking latency on native workers before they consume an OS wait.
+#[cfg(not(miri))]
+const PARK_SPIN_ITERATIONS: u32 = 64;
+/// Avoids speculative spinning during interpreter execution.
+#[cfg(miri)]
+const PARK_SPIN_ITERATIONS: u32 = 0;
+/// Supplies unique producer-shard starting points before wrapping.
+static NEXT_PRODUCER_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps urgent and regular shard scans progressing independently.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShardScanCursor {
+    urgent: usize,
+    regular: usize,
+}
+
+impl ShardScanCursor {
+    /// Starts both priority scans at the worker's home shard.
+    pub(crate) fn new(home_shard: usize) -> Self {
+        let home_shard = home_shard & SHARD_MASK;
+        Self {
+            urgent: home_shard,
+            regular: home_shard,
+        }
     }
 
-    pub(crate) fn queue_depths(&self) -> (usize, usize) {
-        (self.regular.len(), self.urgent.len())
+    /// Advances only the scan that selected the dequeued task.
+    fn advance_from_dequeue(&mut self, shard_index: usize, urgent: bool) {
+        let next = shard_index.wrapping_add(1) & SHARD_MASK;
+        if urgent {
+            self.urgent = next;
+        } else {
+            self.regular = next;
+        }
     }
+}
 
-    pub(crate) fn admitted_tasks(&self) -> u64 {
-        self.admitted_tasks
-    }
+thread_local! {
+    /// Gives each submitting thread one stable shard after lazy expansion.
+    static PRODUCER_SHARD: Cell<usize> = {
+        // Relaxed assignment is unique only by the global counter; queue visibility uses
+        // shard-local synchronization and the non-empty masks.
+        let sequence = NEXT_PRODUCER_SHARD.fetch_add(1, Ordering::Relaxed);
+        Cell::new(sequence & SHARD_MASK)
+    };
+}
+
+/// Selects the set bit nearest to `home_shard`, wrapping through lower shard indexes.
+fn pick_shard(mask: u32, home_shard: usize) -> usize {
+    let home_shard = home_shard & SHARD_MASK;
+    let home_shift = u32::try_from(home_shard).expect("the shard mask bounds the rotation");
+    let rotated = mask.rotate_right(home_shift);
+    let offset = usize::try_from(rotated.trailing_zeros()).expect("a u32 bit count fits in usize");
+    home_shard
+        .checked_add(offset)
+        .expect("both terms are bounded by the shard count")
+        & SHARD_MASK
 }
 
 /// Owns the queues and shared state of one worker group.
@@ -740,18 +900,30 @@ impl TaskQueues {
 /// update requests and participating workers.
 pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
-
-    pub(crate) queues: Mutex<TaskQueues>,
-    // `queues` is also the condition predicate mutex. Workers check queues and shutdown while
-    // holding it, then enter `wait` without a gap in which a notifier can miss them.
-    pub(crate) wake_condvar: Condvar,
-    pub(crate) shutdown_flag: AtomicBool,
-    pub(crate) update_revision: AtomicUsize,
-
+    shutdown_flag: AtomicBool,
+    update_revision: AtomicUsize,
+    active_shards: AtomicUsize,
+    extra_shards: OnceLock<Box<[CachePadded<QueueShard>]>>,
     next_worker_index: AtomicU32,
-    // Acquire observations in worker_count() pair with Release updates from worker threads.
-    // Test fixtures additionally lock and notify `initialization` around those transitions.
     worker_count: AtomicUsize,
+
+    /// Assigns one parking identity per worker for its entire worker-loop lifetime.
+    next_park_slot: AtomicUsize,
+    /// Stores the first worker's handle without allocating storage.
+    slot0: OnceLock<Thread>,
+    /// Publishes remaining inline handles on demand without contending during worker execution.
+    extra_slots: OnceLock<Box<[OnceLock<Thread>]>>,
+    /// Avoids touching cold overflow synchronization for the ordinary inline worker path.
+    has_overflow: AtomicBool,
+    /// Shares the condvar fallback only after worker identities exceed inline capacity.
+    overflow: OnceLock<OverflowPark>,
+
+    urgent_non_empty: CachePadded<AtomicU32>,
+    regular_non_empty: CachePadded<AtomicU32>,
+    /// Gives producers claimable per-worker sleep eligibility without taking a lock.
+    sleeping_mask: CachePadded<AtomicU64>,
+    shard0: CachePadded<QueueShard>,
+
     #[cfg(test)]
     // Test-only initializer-completion observations. Completion publishes Release while holding
     // initialization; the startup test acquires while holding that same mutex. Exit removal is
@@ -772,6 +944,19 @@ pub(crate) struct WorkerGroupState {
     /// Pauses the submitting thread after a successful queue release for admission-order tests.
     pub(crate) after_admission: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
+    /// Pauses multi-shard expansion after storage initialization and before size publication.
+    before_multi_shard_publish: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
+    /// Pauses a regular dequeue before checking for urgent work on another shard.
+    before_regular_dequeue: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
+    /// Reports each parking registration after its waiter count becomes visible.
+    after_sleeping_worker_registered:
+        OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
+    /// Pauses enqueue notification immediately before its first sleeper probe.
+    before_enqueue_sleep_probe: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
     initialization: Mutex<()>,
     #[cfg(test)]
     initialization_changed: Condvar,
@@ -781,12 +966,21 @@ impl WorkerGroupState {
     pub(crate) fn new(description: impl Display + Send + Sync + 'static) -> Self {
         Self {
             description: WorkerGroupDescription::new(description),
-            queues: Mutex::new(TaskQueues::new()),
-            wake_condvar: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             update_revision: AtomicUsize::new(0),
+            active_shards: AtomicUsize::new(SINGLE_SHARD),
+            extra_shards: OnceLock::new(),
             next_worker_index: AtomicU32::new(0),
             worker_count: AtomicUsize::new(0),
+            next_park_slot: AtomicUsize::new(0),
+            slot0: OnceLock::new(),
+            extra_slots: OnceLock::new(),
+            has_overflow: AtomicBool::new(false),
+            overflow: OnceLock::new(),
+            urgent_non_empty: CachePadded::new(AtomicU32::new(0)),
+            regular_non_empty: CachePadded::new(AtomicU32::new(0)),
+            sleeping_mask: CachePadded::new(AtomicU64::new(0)),
+            shard0: CachePadded::new(QueueShard::new()),
             #[cfg(test)]
             initialized_workers: AtomicUsize::new(0),
             #[cfg(test)]
@@ -800,6 +994,14 @@ impl WorkerGroupState {
             #[cfg(test)]
             after_admission: OnceLock::new(),
             #[cfg(test)]
+            before_multi_shard_publish: OnceLock::new(),
+            #[cfg(test)]
+            before_regular_dequeue: OnceLock::new(),
+            #[cfg(test)]
+            after_sleeping_worker_registered: OnceLock::new(),
+            #[cfg(test)]
+            before_enqueue_sleep_probe: OnceLock::new(),
+            #[cfg(test)]
             initialization: Mutex::new(()),
             #[cfg(test)]
             initialization_changed: Condvar::new(),
@@ -808,14 +1010,493 @@ impl WorkerGroupState {
 
     #[cfg_attr(test, mutants::skip)]
     pub(crate) fn signal_shutdown(&self) {
-        // This group-local terminal bit is distinct from the runtime shutdown and poison flags.
-        // A worker observes this Release through Acquire while holding the queue predicate
-        // mutex. Shutdown takes and releases that mutex before notifying, so no worker can check
-        // a stale value and enter wait after the final notification. The atomic does not publish
-        // or replace queue access itself.
-        self.shutdown_flag.store(true, Ordering::Release);
-        drop(self.queues.lock().expect(NEVER_POISONED));
-        self.wake_condvar.notify_all();
+        // SeqCst makes the terminal publication ordered with the parking recheck.
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        // SeqCst keeps the selected shard range stable relative to terminal publication.
+        let active = self.active_shards.load(Ordering::SeqCst);
+        for index in 0..active {
+            self.shard(index)
+                .queues
+                .lock()
+                .expect(NEVER_POISONED)
+                .closed = true;
+        }
+        self.notify_all_waiters();
+    }
+
+    pub(crate) fn shard(&self, index: usize) -> &QueueShard {
+        if index == 0 {
+            return &self.shard0;
+        }
+
+        let extra_index = index
+            .checked_sub(1)
+            .expect("the shard-zero branch returned before accessing extra storage");
+        self.extra_shards
+            .get()
+            .expect("multi-shard state initializes extra queues before publishing its size")
+            .get(extra_index)
+            .expect("active shard indexes stay within the fixed extra-shard allocation")
+    }
+
+    fn ensure_multi_shard(&self) {
+        // Acquire observes expansion or terminal publication before allocating extra storage.
+        if self.active_shards.load(Ordering::Acquire) > SINGLE_SHARD
+            || self.shutdown_flag.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        _ = self.extra_shards.get_or_init(|| {
+            repeat_with(|| CachePadded::new(QueueShard::new()))
+                .take(EXTRA_SHARD_COUNT)
+                .collect()
+        });
+        #[cfg(test)]
+        if let Some(before_publish) = self.before_multi_shard_publish.get() {
+            before_publish();
+        }
+        // SeqCst publishes fully initialized storage and orders competing worker expansion.
+        self.active_shards
+            .store(MULTI_SHARD_COUNT, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_worker_participating(&self) {
+        // Release publishes participation while preserving the caller's worker-count snapshot.
+        let previous = self.worker_count.fetch_add(1, Ordering::Release);
+        if previous >= 1 {
+            self.ensure_multi_shard();
+        }
+    }
+
+    pub(crate) fn next_worker_index(&self) -> u32 {
+        // Worker indices are diagnostic and shard selectors; uniqueness is the only contract.
+        self.next_worker_index.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn try_pop(&self, cursor: &mut ShardScanCursor) -> Option<(ErasedTaskHandle, bool)> {
+        // Acquire observes the queue publication associated with every set bit.
+        if self.active_shards.load(Ordering::Acquire) == SINGLE_SHARD {
+            if self.urgent_non_empty.load(Ordering::Acquire) == 0
+                && self.regular_non_empty.load(Ordering::Acquire) == 0
+            {
+                return None;
+            }
+            if let Some((task, urgent)) = self.pop_from_shard(0, false) {
+                cursor.advance_from_dequeue(0, urgent);
+                return Some((task, urgent));
+            }
+            if self.urgent_non_empty.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+        }
+
+        loop {
+            let urgent = self.urgent_non_empty.load(Ordering::Acquire);
+            if urgent != 0 {
+                let shard = pick_shard(urgent, cursor.urgent);
+                if let Some((task, urgent)) = self.pop_from_shard(shard, true) {
+                    cursor.advance_from_dequeue(shard, urgent);
+                    return Some((task, urgent));
+                }
+                continue;
+            }
+
+            let regular = self.regular_non_empty.load(Ordering::Acquire);
+            if regular != 0 {
+                let shard = pick_shard(regular, cursor.regular);
+                if let Some((task, urgent)) = self.pop_from_shard(shard, false) {
+                    cursor.advance_from_dequeue(shard, urgent);
+                    return Some((task, urgent));
+                }
+                continue;
+            }
+
+            return None;
+        }
+    }
+
+    fn pop_from_shard(&self, index: usize, urgent_only: bool) -> Option<(ErasedTaskHandle, bool)> {
+        let shard = self.shard(index);
+        let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+
+        if let Some(task) = queues.urgent.pop_front() {
+            // Release publishes the counter update together with the queue transition.
+            shard
+                .urgent_len
+                .store(queues.urgent.len(), Ordering::Release);
+            if queues.urgent.is_empty() {
+                // Release publishes that consumers emptied the shard before parking decisions.
+                self.urgent_non_empty
+                    .fetch_and(!(1_u32 << index), Ordering::Release);
+            }
+            return Some((task, true));
+        }
+
+        if queues.urgent.is_empty() {
+            // Release clears a stale observation after the shard mutex confirms no urgent work.
+            self.urgent_non_empty
+                .fetch_and(!(1_u32 << index), Ordering::Release);
+        }
+
+        if urgent_only {
+            return None;
+        }
+
+        #[cfg(test)]
+        if let Some(before_dequeue) = self.before_regular_dequeue.get() {
+            before_dequeue();
+        }
+
+        // A producer on another shard may have published urgent work after this worker selected a
+        // regular shard. Retry urgent selection so a later regular admission cannot overtake it.
+        // Acquire pairs with the producer's Release publication of the non-empty mask.
+        if self.urgent_non_empty.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+
+        let task = queues.regular.pop_front();
+        if let Some(task) = task {
+            // Release publishes the counter update together with the queue transition.
+            shard
+                .regular_len
+                .store(queues.regular.len(), Ordering::Release);
+            if queues.regular.is_empty() {
+                // Release publishes that consumers emptied the shard before parking decisions.
+                self.regular_non_empty
+                    .fetch_and(!(1_u32 << index), Ordering::Release);
+            }
+            return Some((task, false));
+        }
+
+        if queues.regular.is_empty() {
+            // Release clears a stale observation after the shard mutex confirms no regular work.
+            self.regular_non_empty
+                .fetch_and(!(1_u32 << index), Ordering::Release);
+        }
+        None
+    }
+
+    pub(crate) fn active_shards(&self) -> usize {
+        // Acquire pairs with lazy expansion and makes the corresponding shard storage visible.
+        self.active_shards.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn urgent_non_empty(&self) -> &AtomicU32 {
+        &self.urgent_non_empty
+    }
+
+    pub(crate) fn regular_non_empty(&self) -> &AtomicU32 {
+        &self.regular_non_empty
+    }
+
+    pub(crate) fn shutdown_flag(&self) -> &AtomicBool {
+        &self.shutdown_flag
+    }
+
+    pub(crate) fn update_revision(&self) -> &AtomicUsize {
+        &self.update_revision
+    }
+
+    pub(crate) fn producer_shard(&self) -> usize {
+        // Acquire pairs with lazy expansion before any producer addresses a nonzero shard.
+        if self.active_shards.load(Ordering::Acquire) == SINGLE_SHARD {
+            0
+        } else {
+            PRODUCER_SHARD.with(Cell::get)
+        }
+    }
+
+    /// Allocates the stable parking identity that this worker uses for its entire lifetime.
+    pub(crate) fn register_park_slot(&self) -> ParkSlot {
+        // Relaxed assignment creates unique identities; publication through each `OnceLock`
+        // establishes the corresponding `Thread` handle before any notifier reads it.
+        let slot = self.next_park_slot.fetch_add(1, Ordering::Relaxed);
+        if slot < INLINE_PARK_SLOTS {
+            self.park_slot_cell(slot)
+                .set(thread::current())
+                .expect("each worker registers its parking slot exactly once");
+            return ParkSlot::Inline(
+                u8::try_from(slot).expect("inline parking slots fit in the slot index type"),
+            );
+        }
+
+        _ = self.overflow.get_or_init(OverflowPark::new);
+        // SeqCst closes the initialization/read gap for notifiers that raced registration.
+        self.has_overflow.store(true, Ordering::SeqCst);
+        ParkSlot::Overflow
+    }
+
+    /// Returns the initialized storage cell for one inline parking slot.
+    fn park_slot_cell(&self, slot: usize) -> &OnceLock<Thread> {
+        if slot == 0 {
+            return &self.slot0;
+        }
+
+        let index = slot
+            .checked_sub(1)
+            .expect("the slot-zero branch returned before accessing extra storage");
+        self.extra_slots
+            .get_or_init(|| {
+                repeat_with(OnceLock::new)
+                    .take(EXTRA_PARK_SLOT_COUNT)
+                    .collect()
+            })
+            .get(index)
+            .expect("inline parking indexes stay within the extra-slot allocation")
+    }
+
+    /// Wakes one sleeping worker after queue admission.
+    pub(crate) fn notify_after_enqueue(&self) {
+        #[cfg(test)]
+        if let Some(before_sleep_probe) = self.before_enqueue_sleep_probe.get() {
+            before_sleep_probe();
+        }
+
+        // This probe must remain SeqCst even when `was_empty == false`. The shard mutex orders
+        // the earlier empty-to-nonempty `non_empty.fetch_or(..., SeqCst)` before the second
+        // producer's probe, placing that probe after any worker that observed `non_empty == 0` in
+        // the SeqCst total order. A weaker probe could miss a newly registered sleeper.
+        let mut mask = self.sleeping_mask.load(Ordering::SeqCst);
+        while mask != 0 {
+            let slot = usize::try_from(mask.trailing_zeros())
+                .expect("a sleeping-mask bit index fits in usize");
+            let bit = 1_u64 << slot;
+            // AcqRel claims one sleeper and publishes that its wake token now belongs to us.
+            let previous = self.sleeping_mask.fetch_and(!bit, Ordering::AcqRel);
+            if (previous & bit) != 0 {
+                self.unpark_slot(slot);
+                return;
+            }
+            mask = previous;
+        }
+
+        if self.has_overflow.load(Ordering::SeqCst)
+            && let Some(overflow) = self.overflow.get()
+            && overflow.sleeping.load(Ordering::SeqCst) > 0
+        {
+            let overflow_guard = overflow.mutex.lock().expect(NEVER_POISONED);
+            // The mutex closes the predicate-check/wait gap; this relaxed recheck only decides
+            // whether a notification can still be useful.
+            if overflow.sleeping.load(Ordering::Relaxed) > 0 {
+                overflow.condvar.notify_one();
+            }
+            drop(overflow_guard);
+        }
+    }
+
+    /// Wakes every worker after a group-wide event.
+    pub(crate) fn notify_all_waiters(&self) {
+        // SeqCst clearing participates in the registration and event-publication handshake.
+        let mut mask = self.sleeping_mask.swap(0, Ordering::SeqCst);
+        while mask != 0 {
+            let slot = usize::try_from(mask.trailing_zeros())
+                .expect("a sleeping-mask bit index fits in usize");
+            self.unpark_slot(slot);
+            mask &= mask
+                .checked_sub(1)
+                .expect("broadcast iteration proceeds only while the mask is nonzero");
+        }
+
+        if self.has_overflow.load(Ordering::SeqCst)
+            && let Some(overflow) = self.overflow.get()
+            // SeqCst observes whether any overflow waiter can consume the terminal wakeup.
+            && overflow.sleeping.load(Ordering::SeqCst) > 0
+        {
+            let overflow_guard = overflow.mutex.lock().expect(NEVER_POISONED);
+            // The mutex closes the predicate-check/wait gap; this relaxed recheck only decides
+            // whether a broadcast can still be useful.
+            if overflow.sleeping.load(Ordering::Relaxed) > 0 {
+                overflow.condvar.notify_all();
+            }
+            drop(overflow_guard);
+        }
+    }
+
+    /// Unparks the thread registered in one inline slot.
+    fn unpark_slot(&self, slot: usize) {
+        self.park_slot_cell(slot)
+            .get()
+            .expect("sleeping-mask registration stores the worker thread first")
+            .unpark();
+    }
+
+    /// Waits for work, a policy update or shutdown after a bounded spin.
+    pub(crate) fn park_until_work_or_event(&self, slot: ParkSlot, revision: usize) -> ParkOutcome {
+        for _ in 0..PARK_SPIN_ITERATIONS {
+            if let Some(outcome) = self.poll_park_exit(revision, Ordering::Acquire) {
+                return outcome;
+            }
+            std::hint::spin_loop();
+        }
+
+        match slot {
+            ParkSlot::Inline(index) => self.park_inline(index, revision),
+            ParkSlot::Overflow => self.park_overflow(revision),
+        }
+    }
+
+    /// Parks one worker through its claimable bit in the lock-free sleeping mask.
+    fn park_inline(&self, index: u8, revision: usize) -> ParkOutcome {
+        let slot = usize::from(index);
+        let bit = 1_u64 << slot;
+
+        loop {
+            // SeqCst registration orders with every producer claim and terminal broadcast.
+            self.sleeping_mask.fetch_or(bit, Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(after_registration) = self.after_sleeping_worker_registered.get() {
+                after_registration();
+            }
+
+            if let Some(outcome) = self.poll_park_exit(revision, Ordering::SeqCst) {
+                // No wakeup can depend on this bit once the worker has observed its exit.
+                self.sleeping_mask.fetch_and(!bit, Ordering::Relaxed);
+                return outcome;
+            }
+
+            thread::park();
+
+            // A claimed bit was removed by the notifier; this removes only a spurious or stale
+            // registration while retaining the OS-provided wake token semantics.
+            if (self.sleeping_mask.load(Ordering::Relaxed) & bit) != 0 {
+                self.sleeping_mask.fetch_and(!bit, Ordering::Relaxed);
+            }
+
+            if let Some(outcome) = self.poll_park_exit(revision, Ordering::Acquire) {
+                return outcome;
+            }
+        }
+    }
+
+    /// Parks one worker beyond the inline mask capacity through the cold condvar fallback.
+    fn park_overflow(&self, revision: usize) -> ParkOutcome {
+        let overflow = self
+            .overflow
+            .get()
+            .expect("overflow parking slots initialize their shared gate during registration");
+        let mut guard = overflow.mutex.lock().expect(NEVER_POISONED);
+
+        loop {
+            // SeqCst registration orders with the producer's predicate check and notification.
+            overflow.sleeping.fetch_add(1, Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(after_registration) = self.after_sleeping_worker_registered.get() {
+                after_registration();
+            }
+
+            if let Some(outcome) = self.poll_park_exit(revision, Ordering::SeqCst) {
+                // The mutex remains held, so removing eligibility cannot race a waiter wakeup.
+                overflow.sleeping.fetch_sub(1, Ordering::Relaxed);
+                return outcome;
+            }
+
+            guard = overflow.condvar.wait(guard).expect(NEVER_POISONED);
+            overflow.sleeping.fetch_sub(1, Ordering::Relaxed);
+
+            if let Some(outcome) = self.poll_park_exit(revision, Ordering::Acquire) {
+                return outcome;
+            }
+        }
+    }
+
+    /// Observes the events that allow a parking worker to resume normal worker-loop work.
+    fn poll_park_exit(&self, revision: usize, order: Ordering) -> Option<ParkOutcome> {
+        if self.shutdown_flag.load(order) {
+            return Some(ParkOutcome::Shutdown);
+        }
+        if self.update_revision.load(order) != revision
+            || self.urgent_non_empty.load(order) != 0
+            || self.regular_non_empty.load(order) != 0
+        {
+            return Some(ParkOutcome::CheckWork);
+        }
+        None
+    }
+
+    pub(crate) fn queue_observations(&self) -> (usize, usize, u64) {
+        let active = self.active_shards();
+        let mut regular: usize = 0;
+        let mut urgent: usize = 0;
+        let mut admitted: u64 = 0;
+        for index in 0..active {
+            let shard = self.shard(index);
+            // Acquire observes each counter's latest store while holding that shard's queue lock.
+            regular = regular
+                .checked_add(shard.regular_len.load(Ordering::Acquire))
+                .expect("queue allocations coexist in one addressable process space");
+            urgent = urgent
+                .checked_add(shard.urgent_len.load(Ordering::Acquire))
+                .expect("queue allocations coexist in one addressable process space");
+            admitted = admitted
+                .checked_add(shard.admitted_tasks.load(Ordering::Acquire))
+                .expect("cumulative task admission count fits u64");
+        }
+        (regular, urgent, admitted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_shard_queues(&self, index: usize) -> &Mutex<ShardQueues> {
+        &self.shard(index).queues
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push(&self, index: usize, task: ErasedTaskHandle, urgent: bool) {
+        let shard = self.shard(index);
+        let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+        let admitted_tasks = queues
+            .admitted_tasks
+            .checked_add(1)
+            .expect("cumulative shard admissions cannot exceed u64");
+        let target = if urgent {
+            &mut queues.urgent
+        } else {
+            &mut queues.regular
+        };
+        let was_empty = target.is_empty();
+        target.push_back(task);
+        queues.admitted_tasks = admitted_tasks;
+        // Release publishes fixture insertion through the same observation path as admission.
+        shard
+            .admitted_tasks
+            .store(queues.admitted_tasks, Ordering::Release);
+        if urgent {
+            shard
+                .urgent_len
+                .store(queues.urgent.len(), Ordering::Release);
+        } else {
+            shard
+                .regular_len
+                .store(queues.regular.len(), Ordering::Release);
+        }
+        if was_empty {
+            let bit = 1_u32 << index;
+            // SeqCst participates in the empty-queue transition's parking handshake.
+            if urgent {
+                self.urgent_non_empty.fetch_or(bit, Ordering::SeqCst);
+            } else {
+                self.regular_non_empty.fetch_or(bit, Ordering::SeqCst);
+            }
+        }
+        drop(queues);
+        self.notify_after_enqueue();
+    }
+
+    #[cfg(test)]
+    fn register_overflow_park_slot(&self) -> ParkSlot {
+        _ = self.overflow.get_or_init(OverflowPark::new);
+        self.has_overflow.store(true, Ordering::SeqCst);
+        ParkSlot::Overflow
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_is_empty(&self) -> bool {
+        (0..self.active_shards()).all(|index| self.shard(index).queues.lock().unwrap().is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_shard(&self, index: usize) -> bool {
+        self.shard(index).queues.try_lock().is_ok()
     }
 
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
@@ -855,19 +1536,37 @@ pub(crate) type WorkerEntry = Box<dyn FnOnce() + Send>;
 mod tests {
     use std::fmt::{Display, Formatter, Result as FmtResult};
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
+    use testing::with_watchdog;
 
-    use super::WorkerGroupDescription;
-    use crate::Pool;
+    use super::{
+        CachePadded, MULTI_SHARD_COUNT, PRODUCER_SHARD, ParkOutcome, SHARD_MASK, ShardScanCursor,
+        WorkerGroupDescription, WorkerGroupState, pick_shard,
+    };
+    use crate::hooks::WorkerEvent;
+    use crate::pool_inner::AdmissionOutcome;
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, Worker, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
+    use crate::{ErasedTaskHandle, Pool, PoolRuntime, VicinalTask, init_task};
 
     assert_impl_all!(Worker: Send, Sync, UnwindSafe, RefUnwindSafe);
+    assert_impl_all!(
+        CachePadded<u8>: Send,
+        Sync,
+        Unpin,
+        UnwindSafe,
+        RefUnwindSafe
+    );
     assert_not_impl_any!(Worker: Copy, Clone);
 
     /// Supplies one routable group without workers so admitted tasks remain observable.
@@ -892,6 +1591,555 @@ mod tests {
         fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
             self.group
         }
+    }
+
+    /// Supplies an inert task for direct queue-state tests.
+    struct NoopTask;
+
+    impl VicinalTask for NoopTask {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {}
+    }
+
+    fn test_task() -> ErasedTaskHandle {
+        init_task(crate::alloc_uninit_task_slot(), NoopTask)
+    }
+
+    /// Runs a test callback when a worker executes its task.
+    struct CallbackTask {
+        callback: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl VicinalTask for CallbackTask {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
+            let this = self.get_mut();
+            if let Some(callback) = this.callback.take() {
+                callback();
+            }
+        }
+    }
+
+    /// Creates an executable queue task from one test callback.
+    fn callback_task(callback: impl FnOnce() + Send + 'static) -> ErasedTaskHandle {
+        init_task(
+            crate::alloc_uninit_task_slot(),
+            CallbackTask {
+                callback: Some(Box::new(callback)),
+            },
+        )
+    }
+
+    #[test]
+    fn pick_shard_prefers_home_and_wraps_for_every_bit() {
+        for home in 0..MULTI_SHARD_COUNT {
+            assert_eq!(pick_shard(u32::MAX, home), home);
+        }
+
+        for bit in 0..MULTI_SHARD_COUNT {
+            let mask = 1_u32 << bit;
+            for home in 0..MULTI_SHARD_COUNT {
+                let expected = (0..MULTI_SHARD_COUNT)
+                    .find(|offset| ((home + offset) & SHARD_MASK) == bit)
+                    .map(|offset| (home + offset) & SHARD_MASK)
+                    .unwrap();
+                assert_eq!(pick_shard(mask, home), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn second_worker_expands_prequeued_single_shard() {
+        let state = WorkerGroupState::new("expansion");
+        state.test_push(0, test_task(), false);
+
+        state.mark_worker_participating();
+        assert_eq!(state.active_shards(), 1);
+        state.mark_worker_participating();
+
+        assert_eq!(state.active_shards(), MULTI_SHARD_COUNT);
+        let mut cursor = ShardScanCursor::new(31);
+        assert!(state.try_pop(&mut cursor).is_some());
+        assert!(state.test_queue_is_empty());
+    }
+
+    #[test]
+    fn urgent_cross_shard_precedes_regular() {
+        with_watchdog(|| {
+            let state = Arc::new(WorkerGroupState::new("priority"));
+            state.ensure_multi_shard();
+            state.test_push(0, test_task(), false);
+
+            let (at_recheck_sender, at_recheck) = channel();
+            let (release_sender, release) = channel();
+            let release = Mutex::new(release);
+            let paused = AtomicBool::new(false);
+            assert!(
+                state
+                    .before_regular_dequeue
+                    .set(Box::new(move || {
+                        if !paused.swap(true, Ordering::AcqRel) {
+                            at_recheck_sender.send(()).unwrap();
+                            release.lock().unwrap().recv().unwrap();
+                        }
+                    }))
+                    .is_ok()
+            );
+
+            thread::scope(|scope| {
+                let worker = scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let mut cursor = ShardScanCursor::new(0);
+                        state.try_pop(&mut cursor).unwrap()
+                    }
+                });
+
+                at_recheck.recv().unwrap();
+                state.test_push(1, test_task(), true);
+                release_sender.send(()).unwrap();
+
+                let (_, urgent) = worker.join().unwrap();
+                assert!(urgent);
+            });
+
+            let mut cursor = ShardScanCursor::new(0);
+            let (_, urgent) = state.try_pop(&mut cursor).unwrap();
+            assert!(!urgent);
+        });
+    }
+
+    #[test]
+    fn rotating_scan_start_reaches_non_home_shards_under_replenishment() {
+        let state = WorkerGroupState::new("scan-progress");
+        state.ensure_multi_shard();
+        state.test_push(SHARD_MASK, test_task(), false);
+        let mut home_zero_cursor = ShardScanCursor::new(0);
+        let mut home_one_cursor = ShardScanCursor::new(1);
+
+        for home in [0, 1, 0] {
+            state.test_push(1, test_task(), false);
+            let cursor = if home == 0 {
+                &mut home_zero_cursor
+            } else {
+                &mut home_one_cursor
+            };
+            drop(state.try_pop(cursor).unwrap());
+        }
+
+        assert!(
+            state
+                .test_shard_queues(SHARD_MASK)
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn urgent_replenishment_does_not_stall_regular_scan_progress() {
+        let state = WorkerGroupState::new("mixed-priority-scan-progress");
+        state.ensure_multi_shard();
+        state.test_push(SHARD_MASK, test_task(), false);
+        let mut cursor = ShardScanCursor::new(0);
+
+        for _ in 0..MULTI_SHARD_COUNT {
+            state.test_push(0, test_task(), true);
+            state.test_push(1, test_task(), false);
+
+            let (_, urgent) = state.try_pop(&mut cursor).unwrap();
+            assert!(urgent);
+            let (_, urgent) = state.try_pop(&mut cursor).unwrap();
+            assert!(!urgent);
+        }
+
+        assert!(
+            state
+                .test_shard_queues(SHARD_MASK)
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn concurrent_push_and_park_stress_has_no_lost_wakeups() {
+        with_watchdog(|| {
+            const PRODUCERS: usize = 2;
+            const WORKERS: usize = 2;
+            const TASKS_PER_PRODUCER: usize = 8;
+
+            let state = Arc::new(WorkerGroupState::new("push-park"));
+            state.mark_worker_participating();
+            state.mark_worker_participating();
+            let (completed_sender, completed) = channel();
+            let start = Arc::new(Barrier::new(PRODUCERS + WORKERS));
+
+            thread::scope(|scope| {
+                for producer in 0..PRODUCERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        move || {
+                            start.wait();
+                            for sequence in 0..TASKS_PER_PRODUCER {
+                                state.test_push(
+                                    (producer.checked_add(sequence).unwrap()) & SHARD_MASK,
+                                    test_task(),
+                                    sequence & 1 != 0,
+                                );
+                            }
+                        }
+                    });
+                }
+
+                for home in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        let completed_sender = completed_sender.clone();
+                        move || {
+                            let mut cursor = ShardScanCursor::new(home);
+                            let park_slot = state.register_park_slot();
+                            start.wait();
+                            loop {
+                                if let Some((task, _urgent)) = state.try_pop(&mut cursor) {
+                                    completed_sender.send(()).unwrap();
+                                    drop(task);
+                                    continue;
+                                }
+                                if matches!(
+                                    state.park_until_work_or_event(park_slot, 0),
+                                    ParkOutcome::Shutdown
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+                drop(completed_sender);
+
+                for _ in 0..PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() {
+                    completed.recv().unwrap();
+                }
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+            assert_eq!(
+                state.queue_observations().2,
+                PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() as u64
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn second_producer_wakes_parked_worker_while_first_task_blocks() {
+        with_watchdog(|| {
+            const WORKERS: usize = 2;
+
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(NoWorkerPolicy)
+                .build()
+                .unwrap();
+            let group = pool
+                .inner
+                .groups
+                .iter()
+                .next()
+                .expect("the policy creates one group");
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+
+            let (first_probe_sender, first_probe) = channel();
+            let (release_first_probe_sender, release_first_probe) = channel();
+            let release_first_probe = Mutex::new(release_first_probe);
+            let first_notification = AtomicBool::new(true);
+            assert!(
+                state
+                    .before_enqueue_sleep_probe
+                    .set(Box::new(move || {
+                        if first_notification.swap(false, Ordering::Relaxed) {
+                            first_probe_sender.send(()).unwrap();
+                            release_first_probe.lock().unwrap().recv().unwrap();
+                        }
+                    }))
+                    .is_ok()
+            );
+
+            let (first_task_started_sender, first_task_started) = channel();
+            let (second_task_started_sender, second_task_started) = channel();
+            let (completed_sender, completed) = channel();
+
+            thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let completed_sender = completed_sender.clone();
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        move || {
+                            let park_slot = state.register_park_slot();
+                            let mut cursor = ShardScanCursor::new(worker);
+                            loop {
+                                if let Some((mut task, _urgent)) = state.try_pop(&mut cursor) {
+                                    task.as_pin_mut()
+                                        .call(WorkerEvent::new("test", group_id), &runtime);
+                                    completed_sender.send(()).unwrap();
+                                    drop(task);
+                                    continue;
+                                }
+
+                                if matches!(
+                                    state.park_until_work_or_event(park_slot, 0),
+                                    ParkOutcome::Shutdown
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+                drop(completed_sender);
+
+                for _ in 0..WORKERS {
+                    sleeping.recv().unwrap();
+                }
+
+                scope.spawn({
+                    let inner = Arc::clone(&pool.inner);
+                    let state = Arc::clone(&state);
+                    move || {
+                        inner.enqueue(
+                            &state,
+                            callback_task(move || {
+                                first_task_started_sender.send(()).unwrap();
+                                second_task_started.recv().unwrap();
+                            }),
+                            false,
+                        );
+                    }
+                });
+                first_probe.recv().unwrap();
+
+                scope.spawn({
+                    let inner = Arc::clone(&pool.inner);
+                    let state = Arc::clone(&state);
+                    move || {
+                        inner.enqueue(
+                            &state,
+                            callback_task(move || {
+                                second_task_started_sender.send(()).unwrap();
+                            }),
+                            false,
+                        );
+                    }
+                });
+
+                first_task_started.recv().unwrap();
+                release_first_probe_sender.send(()).unwrap();
+                completed.recv().unwrap();
+                completed.recv().unwrap();
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn update_broadcast_repark_does_not_lose_later_enqueue() {
+        with_watchdog(|| {
+            let state = Arc::new(WorkerGroupState::new("broadcast-repark"));
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+            let (woke_sender, woke) = channel();
+            let (release_sender, release) = channel();
+
+            thread::scope(|scope| {
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let park_slot = state.register_park_slot();
+                        assert!(matches!(
+                            state.park_until_work_or_event(park_slot, 0),
+                            ParkOutcome::CheckWork
+                        ));
+                        woke_sender.send(()).unwrap();
+                        release.recv().unwrap();
+                        assert!(matches!(
+                            state.park_until_work_or_event(park_slot, 1),
+                            ParkOutcome::CheckWork
+                        ));
+                        let mut cursor = ShardScanCursor::new(0);
+                        drop(state.try_pop(&mut cursor).unwrap());
+                    }
+                });
+
+                sleeping.recv().unwrap();
+                state.update_revision.fetch_add(1, Ordering::SeqCst);
+                state.notify_all_waiters();
+                woke.recv().unwrap();
+
+                release_sender.send(()).unwrap();
+                sleeping.recv().unwrap();
+                state.test_push(0, test_task(), false);
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    fn overflow_parking_wakes_on_enqueue_and_broadcast() {
+        with_watchdog(|| {
+            let state = Arc::new(WorkerGroupState::new("overflow-parking"));
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+            let (woke_sender, woke) = channel();
+
+            thread::scope(|scope| {
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let park_slot = state.register_overflow_park_slot();
+                        assert!(matches!(
+                            state.park_until_work_or_event(park_slot, 0),
+                            ParkOutcome::CheckWork
+                        ));
+                        let mut cursor = ShardScanCursor::new(0);
+                        drop(state.try_pop(&mut cursor).unwrap());
+                        woke_sender.send(()).unwrap();
+
+                        assert!(matches!(
+                            state.park_until_work_or_event(park_slot, 0),
+                            ParkOutcome::CheckWork
+                        ));
+                        woke_sender.send(()).unwrap();
+                    }
+                });
+
+                sleeping.recv().unwrap();
+                state.test_push(0, test_task(), false);
+                woke.recv().unwrap();
+
+                sleeping.recv().unwrap();
+                state.update_revision.fetch_add(1, Ordering::SeqCst);
+                state.notify_all_waiters();
+                woke.recv().unwrap();
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    fn concurrent_expansion_shutdown_and_enqueue_leaves_no_tasks() {
+        with_watchdog(|| {
+            const NONZERO_PRODUCER_SHARD: usize = 17;
+
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(NoWorkerPolicy)
+                .build()
+                .unwrap();
+            let group = pool.inner.groups.iter().next().unwrap();
+            let state = Arc::clone(&group.state);
+            let outcome = match pool
+                .inner
+                .enqueue_result::<false>(&state, test_task(), false)
+            {
+                Ok(outcome) => outcome,
+                Err(failure) => failure.resume(),
+            };
+            assert_eq!(outcome, AdmissionOutcome::Admitted);
+
+            let (at_publish_sender, at_publish) = channel();
+            let (release_sender, release) = channel();
+            let release = Mutex::new(release);
+            assert!(
+                state
+                    .before_multi_shard_publish
+                    .set(Box::new(move || {
+                        at_publish_sender.send(()).unwrap();
+                        release.lock().unwrap().recv().unwrap();
+                    }))
+                    .is_ok()
+            );
+
+            thread::scope(|scope| {
+                let expansion = scope.spawn({
+                    let state = Arc::clone(&state);
+                    move || state.ensure_multi_shard()
+                });
+
+                at_publish.recv().unwrap();
+                assert_eq!(state.active_shards(), 1);
+                pool.inner.runtime.stop_workers();
+                pool.inner
+                    .runtime
+                    .drain_groups(|result| assert!(result.is_ok()));
+                assert!(state.test_queue_is_empty());
+
+                release_sender.send(()).unwrap();
+                expansion.join().unwrap();
+            });
+
+            assert_eq!(state.active_shards(), MULTI_SHARD_COUNT);
+            PRODUCER_SHARD.with(|producer| producer.set(NONZERO_PRODUCER_SHARD));
+            assert_eq!(state.producer_shard(), NONZERO_PRODUCER_SHARD);
+            let outcome = match pool
+                .inner
+                .enqueue_result::<false>(&state, test_task(), false)
+            {
+                Ok(outcome) => outcome,
+                Err(failure) => failure.resume(),
+            };
+            assert_eq!(outcome, AdmissionOutcome::RejectedByShutdown);
+            assert!(
+                (0..MULTI_SHARD_COUNT)
+                    .all(|index| { state.test_shard_queues(index).lock().unwrap().is_empty() })
+            );
+
+            drop(pool);
+        });
+    }
+
+    #[test]
+    fn queue_observation_sums_expanded_shards() {
+        let state = WorkerGroupState::new("observations");
+        state.ensure_multi_shard();
+        state.test_push(0, test_task(), false);
+        state.test_push(17, test_task(), true);
+        state.test_push(31, test_task(), false);
+
+        assert_eq!(state.queue_observations(), (2, 1, 3));
     }
 
     #[test]

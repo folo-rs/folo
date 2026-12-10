@@ -13,7 +13,7 @@ use std::sync::atomic::{self, Ordering};
 #[cfg(test)]
 use crate::NEVER_POISONED;
 use crate::hooks::WorkerEvent;
-use crate::worker_group::TaskQueues;
+use crate::worker_group::ShardQueues;
 use crate::{ErasedTaskHandle, PoolRuntime};
 
 /// The body of a worker thread's main loop, isolated from thread management.
@@ -23,18 +23,18 @@ use crate::{ErasedTaskHandle, PoolRuntime};
 /// pool. Priority between the two queues lives here and nowhere else.
 pub(crate) struct WorkerCore<'a> {
     #[cfg(test)]
-    queues: &'a Mutex<TaskQueues>,
+    queues: &'a Mutex<ShardQueues>,
     #[cfg(test)]
     shutdown_flag: &'a AtomicBool,
     #[cfg(not(test))]
     /// Retains the queue borrow even though production iterations receive the popped task directly.
-    lifetime: std::marker::PhantomData<&'a Mutex<TaskQueues>>,
+    lifetime: std::marker::PhantomData<&'a Mutex<ShardQueues>>,
 }
 
 impl WorkerCore<'_> {
     #[cfg(test)]
     pub(crate) fn new<'a>(
-        _queues: &'a Mutex<TaskQueues>,
+        _queues: &'a Mutex<ShardQueues>,
         _shutdown_flag: &'a AtomicBool,
     ) -> WorkerCore<'a> {
         WorkerCore {
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn empty_queues_no_shutdown_returns_waiting() {
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let core = WorkerCore::new(&queues, &shutdown);
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn empty_queues_with_shutdown_returns_shutdown() {
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(true);
 
         let core = WorkerCore::new(&queues, &shutdown);
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn boundary_shutdown_abandons_dequeued_task_outside_queue_lock() {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
 
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn cancellation_reports_cleanup_ownership_of_selected_failure() {
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn selected_execution_failure_precedes_clean_stop_reason_for_cleanup() {
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn secondary_execution_failure_cleans_dequeued_task_without_selected_scope() {
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
         let runtime = PoolRuntime::new(
@@ -473,7 +473,7 @@ mod tests {
         /// Identifies the panic from dropping the unexecuted task capture.
         struct CaptureDropFailure;
 
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
         let pool = MultiPool::new();
 
@@ -556,7 +556,7 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
@@ -576,7 +576,7 @@ mod tests {
         REGULAR_COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let urgent_task = alloc_task(&pool, CountingTask::new(&URGENT_COUNTER));
@@ -598,7 +598,7 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(false);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
@@ -616,7 +616,7 @@ mod tests {
         COUNTER.store(0, Ordering::Relaxed);
 
         let pool = MultiPool::new();
-        let queues = Mutex::new(TaskQueues::new());
+        let queues = Mutex::new(ShardQueues::new());
         let shutdown = AtomicBool::new(true);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));

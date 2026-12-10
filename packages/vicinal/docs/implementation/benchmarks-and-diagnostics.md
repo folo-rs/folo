@@ -38,6 +38,15 @@ between the low and `every_processor` cases indicate ideal linear scaling across
 single-caller batch cases under `vicinal/spawn/*_100` and `vicinal/fire_and_forget/*_100` remain
 single-processor baselines for direct comparison with `thread::spawn` and `ThreadPool`.
 
+The `vicinal/spawn/system_scaling` group applies the same balanced producer workload to a shared
+`WorkersPerSystem` group. Its `one_processor` and `every_processor` cases select matching producer
+and worker counts, isolating shared-group multi-producer and multi-worker scaling.
+
+The `vicinal/spawn/system_burst` group keeps one producer pinned to one processor and eagerly starts
+one `WorkersPerSystem` worker per available processor. After warming the pool, `single` measures
+wake-from-idle submission and completion for one task, while `batch_100` reuses a handle vector to
+measure burst wake-up and completion across the shared group.
+
 ## Built-in policy comparison benchmarks
 
 The `vicinal/policies` Criterion group compares `WorkersPerProcessor`,
