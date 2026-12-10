@@ -38,6 +38,24 @@ between the low and `every_processor` cases indicate ideal linear scaling across
 single-caller batch cases under `vicinal/spawn/*_100` and `vicinal/fire_and_forget/*_100` remain
 single-processor baselines for direct comparison with `thread::spawn` and `ThreadPool`.
 
+## Built-in policy comparison benchmarks
+
+The `vicinal/policies` Criterion group compares `WorkersPerProcessor`,
+`WorkersPerMemoryRegion`, and `WorkersPerSystem` under the same hardware selection. Their
+configured worker counts approximate one worker per processor. `WorkersPerMemoryRegion` uses
+`ceil(processors / regions)` workers per region, which is exact on symmetric topologies but can
+slightly exceed the processor count when regions have different sizes. Each measurement submits
+a fixed task batch, distributed evenly across producers pinned to every processor. Tasks execute
+`simulate_work()`, giving every policy the same deterministic CPU-only workload.
+
+Pool construction, eager worker startup, and the team's unmeasured warmup batch happen outside
+measurement. Producer threads remain pinned across Criterion iterations, so measured time covers
+dispatch and task completion rather than thread creation. Producers synchronize at Criterion
+sample boundaries rather than after each batch, measuring sustained multi-producer throughput
+without per-batch barrier overhead. The group is excluded by `.cargo/bench_history.toml` because
+its concurrent workload depends on scheduler decisions, and results remain available for manual
+inspection. It has no Callgrind counterpart.
+
 ## Inspection benchmarks
 
 The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and

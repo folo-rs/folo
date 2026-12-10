@@ -1,6 +1,8 @@
 #![expect(missing_docs, reason = "benchmarks")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
+use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread::{self, Builder, JoinHandle, Thread};
@@ -14,12 +16,12 @@ use criterion::{
 };
 use events_once::EventPool;
 use futures::executor::block_on;
-use many_cpus::{ProcessorSet, SystemHardware};
+use many_cpus::{Processor, ProcessorSet, SystemHardware};
 use new_zealand::nz;
 use testing::DefaultAllocator;
 use threadpool::ThreadPool;
 use vicinal::hooks::{TaskCompletion, TaskObserver, WorkerEvent};
-use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor};
+use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor, WorkersPerSystem};
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
@@ -47,6 +49,10 @@ const WORK_STEP_COUNT: usize = 32;
 /// while exercising the balanced workload in `docs/design.md`.
 const BALANCED_TASKS_PER_PROCESSOR: usize = 1_000;
 
+/// Keeps the fixed comparison batch large enough to reveal policy overhead without extending
+/// Criterion samples beyond a bounded microbenchmark.
+const POLICY_COMPARISON_TASK_COUNT: usize = 1_000;
+
 /// Signals producer threads to leave their synchronization loop during team destruction.
 const SHUTDOWN_SENTINEL: u64 = u64::MAX;
 
@@ -65,7 +71,7 @@ struct ProducerLatch {
     producer: Thread,
 }
 
-/// Keeps pinned producers alive across measurements of balanced dispatch throughput.
+/// Keeps pinned producers alive across multi-processor throughput measurements.
 struct ProducerTeam {
     start: Arc<Barrier>,
     finish: Arc<Barrier>,
@@ -131,7 +137,21 @@ impl BoundPolicy for IdlePoolBoundPolicy {
 
 impl ProducerTeam {
     /// Creates one producer on each selected processor and waits for every producer to warm up.
-    fn new(scheduler: Scheduler, selected_processors: &ProcessorSet) -> Self {
+    fn new<F>(
+        scheduler: Scheduler,
+        selected_processors: &ProcessorSet,
+        task_counts: Vec<usize>,
+        task_body: F,
+    ) -> Self
+    where
+        F: Fn() + Copy + Send + 'static,
+    {
+        assert_eq!(
+            task_counts.len(),
+            selected_processors.len(),
+            "every selected processor must have a task count"
+        );
+
         let participants = selected_processors
             .len()
             .checked_add(1)
@@ -140,6 +160,13 @@ impl ProducerTeam {
         let start = Arc::new(Barrier::new(participants));
         let finish = Arc::new(Barrier::new(participants));
         let iterations = Arc::new(AtomicU64::new(0));
+        let task_counts = Arc::new(
+            selected_processors
+                .iter()
+                .map(Processor::id)
+                .zip(task_counts)
+                .collect::<BTreeMap<_, _>>(),
+        );
 
         let handles = selected_processors
             .spawn_threads({
@@ -147,13 +174,18 @@ impl ProducerTeam {
                 let start = Arc::clone(&start);
                 let finish = Arc::clone(&finish);
                 let iterations = Arc::clone(&iterations);
-                move |_| {
+                let task_counts = Arc::clone(&task_counts);
+                move |processor| {
+                    let task_count = task_counts
+                        .get(&processor.id())
+                        .copied()
+                        .expect("every selected processor has a task count");
                     let latch = Arc::new(ProducerLatch {
                         remaining: AtomicUsize::new(0),
                         producer: thread::current(),
                     });
 
-                    submit_batch(&scheduler, &latch, BALANCED_TASKS_PER_PROCESSOR);
+                    submit_batch(&scheduler, &latch, task_count, task_body);
                     ready.wait();
 
                     loop {
@@ -165,7 +197,7 @@ impl ProducerTeam {
                         }
 
                         for _ in 0..iterations {
-                            submit_batch(&scheduler, &latch, BALANCED_TASKS_PER_PROCESSOR);
+                            submit_batch(&scheduler, &latch, task_count, task_body);
                         }
                         finish.wait();
                     }
@@ -213,13 +245,24 @@ impl Drop for ProducerTeam {
 }
 
 /// Submits one local batch and waits without creating a second producer thread.
-fn submit_batch(scheduler: &Scheduler, latch: &Arc<ProducerLatch>, task_count: usize) {
+fn submit_batch<F>(
+    scheduler: &Scheduler,
+    latch: &Arc<ProducerLatch>,
+    task_count: usize,
+    task_body: F,
+) where
+    F: Fn() + Copy + Send + 'static,
+{
+    if task_count == 0 {
+        return;
+    }
+
     latch.remaining.store(task_count, Ordering::Relaxed);
 
     for _ in 0..task_count {
         let latch = Arc::clone(latch);
         scheduler.spawn_and_forget(move || {
-            black_box(WORK_SEED);
+            task_body();
             // AcqRel orders the final task's completion with the producer's completion check.
             if latch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                 latch.producer.unpark();
@@ -270,6 +313,7 @@ fn entrypoint(criterion: &mut Criterion) {
     joined_dispatch(criterion, &allocs, &times, &one_processor);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
+    policy_comparison(criterion, hardware);
     balanced_scaling(
         criterion,
         hardware,
@@ -961,6 +1005,104 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
     group.finish();
 }
 
+/// Compares built-in worker policies with equivalent total concurrency.
+fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
+    let every_processor = hardware.processors();
+    let processor_count = every_processor.len();
+    let region_count = every_processor
+        .iter()
+        .map(Processor::memory_region_id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    // WorkersPerMemoryRegion applies ceil(processors / regions) workers to every region. This
+    // matches one worker per processor on symmetric topologies but can slightly overprovision
+    // processors when regions have different sizes.
+    let workers_per_region = NonZero::new(
+        u32::try_from(processor_count.div_ceil(region_count))
+            .expect("the processor count fits in the worker-count type"),
+    )
+    .expect("rounding up a positive processor count produces a positive worker count");
+    let workers_per_system = NonZero::new(
+        u32::try_from(processor_count).expect("the processor count fits in the worker-count type"),
+    )
+    .expect("the hardware exposes at least one processor");
+    let tasks_per_processor = POLICY_COMPARISON_TASK_COUNT
+        .checked_div(processor_count)
+        .expect("the selected processor set is nonempty");
+    let processors_with_extra_task = POLICY_COMPARISON_TASK_COUNT
+        .checked_rem(processor_count)
+        .expect("the selected processor set is nonempty");
+    let task_counts: Vec<usize> = (0..processor_count)
+        .map(|index| {
+            tasks_per_processor
+                .checked_add(usize::from(index < processors_with_extra_task))
+                .expect("the task count fits in usize")
+        })
+        .collect();
+
+    let mut group = criterion.benchmark_group("vicinal/policies");
+    group.throughput(Throughput::Elements(POLICY_COMPARISON_TASK_COUNT as u64));
+
+    group.bench_function("workers_per_processor", |b| {
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(WorkersPerProcessor::new(nz!(1_u32)))
+            .eager(every_processor.clone())
+            .build()
+            .unwrap();
+        let team = ProducerTeam::new(
+            pool.scheduler(),
+            &every_processor,
+            task_counts.clone(),
+            || {
+                black_box(simulate_work());
+            },
+        );
+
+        b.iter_custom(|iterations| team.run_iterations(iterations));
+    });
+
+    group.bench_function("workers_per_memory_region", |b| {
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(WorkersPerMemoryRegion::new(workers_per_region))
+            .eager(every_processor.clone())
+            .build()
+            .unwrap();
+        let team = ProducerTeam::new(
+            pool.scheduler(),
+            &every_processor,
+            task_counts.clone(),
+            || {
+                black_box(simulate_work());
+            },
+        );
+
+        b.iter_custom(|iterations| team.run_iterations(iterations));
+    });
+
+    group.bench_function("workers_per_system", |b| {
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(WorkersPerSystem::new(workers_per_system))
+            .eager(every_processor.clone())
+            .build()
+            .unwrap();
+        let team = ProducerTeam::new(
+            pool.scheduler(),
+            &every_processor,
+            task_counts.clone(),
+            || {
+                black_box(simulate_work());
+            },
+        );
+
+        b.iter_custom(|iterations| team.run_iterations(iterations));
+    });
+
+    group.finish();
+}
+
 /// Observes task lifecycle events without changing the balanced dispatch workload.
 struct BenchTaskObserver;
 
@@ -1015,7 +1157,10 @@ fn balanced_scaling(
                 builder.build().unwrap()
             };
             let scheduler = pool.scheduler();
-            let team = ProducerTeam::new(scheduler, &selected_processors);
+            let task_counts = vec![BALANCED_TASKS_PER_PROCESSOR; selected_processors.len()];
+            let team = ProducerTeam::new(scheduler, &selected_processors, task_counts, || {
+                black_box(WORK_SEED);
+            });
 
             b.iter_custom(|iterations| team.run_iterations(iterations));
         });
