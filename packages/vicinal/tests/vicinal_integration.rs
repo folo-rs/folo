@@ -13,6 +13,7 @@ use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use testing::with_watchdog;
 use vicinal::Pool;
+use vicinal::policies::WorkersPerSystem;
 
 testing::init_tracing!();
 
@@ -276,6 +277,125 @@ fn concurrent_spawns_with_fake_hardware() {
         let pool = Pool::builder().hardware(hardware).build().unwrap();
 
         assert_concurrent_spawns(&pool, TASKS_PER_PRODUCER);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "spawns more than 32 OS threads to cross the production shard threshold end-to-end"
+)]
+fn multi_shard_pool_exceeding_shard_count() {
+    with_watchdog(|| {
+        const WORKER_COUNT: usize = 36;
+        const PRODUCERS: usize = 4;
+        const TASKS_PER_PRODUCER: usize = 18;
+        const TASK_COUNT: usize = PRODUCERS * TASKS_PER_PRODUCER;
+
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(36_u32)))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(PRODUCERS));
+
+        let producers = (0..PRODUCERS)
+            .map(|producer: usize| {
+                thread::spawn({
+                    let scheduler = scheduler.clone();
+                    let completed = Arc::clone(&completed);
+                    let start = Arc::clone(&start);
+                    move || {
+                        start.wait();
+                        for (sequence, handle) in (0..TASKS_PER_PRODUCER)
+                            .map(|sequence| {
+                                let completed = Arc::clone(&completed);
+                                let task = move || {
+                                    completed.fetch_add(1, Ordering::Relaxed);
+                                    sequence
+                                };
+                                let priority_selector = producer.checked_add(sequence).unwrap();
+                                if priority_selector & 1 == 0 {
+                                    scheduler.spawn(task)
+                                } else {
+                                    scheduler.spawn_urgent(task)
+                                }
+                            })
+                            .enumerate()
+                        {
+                            assert_eq!(block_on(handle).unwrap(), sequence);
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        assert_eq!(completed.load(Ordering::Relaxed), TASK_COUNT);
+
+        let rendezvous = Arc::new(Barrier::new(WORKER_COUNT));
+        let rendezvous_tasks = iter::repeat_with(|| {
+            scheduler.spawn({
+                let rendezvous = Arc::clone(&rendezvous);
+                move || rendezvous.wait()
+            })
+        })
+        .take(WORKER_COUNT)
+        .collect::<Vec<_>>();
+        for task in rendezvous_tasks {
+            block_on(task).unwrap();
+        }
+
+        let group = pool
+            .inspect_groups()
+            .next()
+            .expect("the system policy creates one group");
+        assert_eq!(group.worker_count(), 36);
+        assert_eq!(
+            group.admitted_tasks(),
+            u64::try_from(TASK_COUNT + WORKER_COUNT)
+                .expect("the test task count fits in the admission metric")
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "spawns >64 OS threads to exercise inline and overflow parking end-to-end"
+)]
+fn overflow_park_pool_exceeding_inline_slots() {
+    with_watchdog(|| {
+        const WORKERS: usize = 68;
+
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(nz!(68_u32)))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let synchronized = Arc::new(Barrier::new(WORKERS));
+        let handles = iter::repeat_with(|| {
+            scheduler.spawn({
+                let synchronized = Arc::clone(&synchronized);
+                move || synchronized.wait()
+            })
+        })
+        .take(WORKERS)
+        .collect::<Vec<_>>();
+
+        for handle in handles {
+            _ = block_on(handle).unwrap();
+        }
+
+        let group = pool
+            .inspect_groups()
+            .next()
+            .expect("the system policy creates one group");
+        assert_eq!(group.worker_count(), WORKERS);
+        assert_eq!(group.admitted_tasks(), WORKERS as u64);
     });
 }
 

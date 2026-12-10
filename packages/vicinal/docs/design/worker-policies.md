@@ -67,6 +67,11 @@ It requires one worker at binding time and leaves existing workers to drain the 
 growth fails. It has no configured maximum. Once a worker enters
 `Worker::run()`, the API keeps it alive until the pool shuts down; policies cannot remove it.
 
+`WorkerGroup::set_idle_spinning(bool)` configures an advisory scheduling hint that is enabled by
+default. It indicates whether idle workers in that group may spin briefly before parking. It does
+not promise a particular spin duration or that every idle wait uses the spin path, and changes take
+effect eventually on subsequent idle waits.
+
 ## Updating worker state
 
 A policy can configure a worker with `Worker::on_update(callback)`. This builder method takes
@@ -109,6 +114,12 @@ a custom policy may interpret or ignore it. Workers persist until shutdown. Shar
 counts are not multiplied by the number of submitting processors; a system count is also
 independent of the number of submitting regions. Counts must be nonzero but may exceed the
 processor count, supporting blocking workloads.
+
+Built-in policies disable the spin hint for a newly prepared group that is restricted to one
+processor, avoiding contention between a worker and submitters pinned to that processor.
+A shared regional or system group enables the hint when its permitted affinity expands to another
+processor. Eager shared groups begin with the hint enabled when their processor set already has
+multiple processors.
 
 ## Locality boundaries
 

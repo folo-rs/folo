@@ -6,12 +6,12 @@ use std::sync::atomic::Ordering;
 
 use tracing::trace;
 
+use crate::ParkOutcome;
 use crate::hooks::WorkerEvent;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
 use crate::{IterationResult, PoolRuntime, ShardScanCursor, WorkerCore, WorkerGroupState, metrics};
-use crate::{ParkOutcome, SHARD_MASK};
 
 /// Keeps worker failure publication pending until the task's remaining cleanup has completed.
 enum ExecutionPublication<'a> {
@@ -59,8 +59,7 @@ pub(crate) fn worker_loop_with(
     let mut metrics_exit_push = WorkerMetricsExitPush { unpushed_tasks: 0 };
     let pool_id = runtime.pool_id();
     let mut needs_top_refresh = true;
-    let home_shard = (worker_index as usize) & SHARD_MASK;
-    let mut cursor = ShardScanCursor::new(home_shard);
+    let mut cursor = ShardScanCursor::new(worker_index as usize);
     loop {
         // Consecutive tasks already refresh in `before_task`, avoiding a duplicate check.
         if needs_top_refresh && refresh_update(state, &mut revision, update).is_break() {

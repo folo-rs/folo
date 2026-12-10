@@ -220,7 +220,7 @@ pub(crate) use worker_core::*;
 #[cfg(test)]
 pub(crate) use worker_group::WorkerEntry;
 pub(crate) use worker_group::WorkerGroupState;
-pub(crate) use worker_group::{ParkOutcome, SHARD_MASK, ShardScanCursor};
+pub(crate) use worker_group::{ParkOutcome, ShardScanCursor};
 
 #[cfg(test)]
 ::testing::set_allocator!();

@@ -302,11 +302,13 @@ impl BoundBuiltInPolicy {
         locality: GroupId,
         affinity: ProcessorSet,
     ) -> PreparedGroup {
+        let multi_processor = affinity.len() > 1;
         let affinity = Arc::new(RwLock::new(affinity));
         let group = registry.add(BuiltInGroupDescription {
             locality,
             affinity: Arc::clone(&affinity),
         });
+        group.set_idle_spinning(multi_processor);
         PreparedGroup {
             group,
             locality,
@@ -410,6 +412,7 @@ impl BoundBuiltInPolicy {
         // snapshot and update request.
         // A competing submitter either observes the member as ready or rebuilds from this
         // snapshot after acquiring the write lock, so it cannot erase an earlier processor.
+        route.group.set_idle_spinning(true);
         route.group.enqueue_update();
         member.store(true, Ordering::Release);
         drop(current);
@@ -660,13 +663,16 @@ mod tests {
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, OnceLock};
 
+    use futures::executor::block_on;
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
     use ohno::ErrorExt;
+    use testing::with_watchdog;
 
     use super::*;
     use crate::Pool;
+    use crate::policies::{WorkersPerMemoryRegion, WorkersPerProcessor, WorkersPerSystem};
 
     /// Records formatted text while asserting that description output may take the policy lock.
     struct ReentrantWriter {
@@ -721,6 +727,115 @@ mod tests {
         write!(&mut writer, "{description}").unwrap();
 
         assert_ne!(writer.output, "");
+    }
+
+    #[test]
+    fn processor_groups_disable_idle_spinning() {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            pin_processor(&hardware, 0);
+            let pool = Pool::builder()
+                .hardware(hardware)
+                .worker_policy(WorkersPerProcessor::new(nz!(2)))
+                .build()
+                .unwrap();
+
+            block_on(pool.scheduler().spawn(|| ())).unwrap();
+
+            let group = pool.inner.groups.iter().next().unwrap();
+            assert!(!group.state().is_idle_spinning());
+        });
+    }
+
+    #[test]
+    fn lazy_memory_region_group_enables_idle_spinning_after_expansion() {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            pin_processor(&hardware, 0);
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .worker_policy(WorkersPerMemoryRegion::new(nz!(1)))
+                .build()
+                .unwrap();
+
+            block_on(pool.scheduler().spawn(|| ())).unwrap();
+            let group = pool.inner.groups.iter().next().unwrap();
+            assert!(!group.state().is_idle_spinning());
+
+            pin_processor(&hardware, 1);
+            block_on(pool.scheduler().spawn(|| ())).unwrap();
+            assert!(group.state().is_idle_spinning());
+        });
+    }
+
+    #[test]
+    fn lazy_system_group_enables_idle_spinning_after_expansion() {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            pin_processor(&hardware, 0);
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .worker_policy(WorkersPerSystem::new(nz!(1)))
+                .build()
+                .unwrap();
+
+            block_on(pool.scheduler().spawn(|| ())).unwrap();
+            let group = pool.inner.groups.iter().next().unwrap();
+            assert!(!group.state().is_idle_spinning());
+
+            pin_processor(&hardware, 1);
+            block_on(pool.scheduler().spawn(|| ())).unwrap();
+            assert!(group.state().is_idle_spinning());
+        });
+    }
+
+    #[test]
+    fn eager_shared_groups_enable_idle_spinning_immediately() {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            let regional = Pool::builder()
+                .hardware(hardware.clone())
+                .eager(hardware.all_processors())
+                .worker_policy(WorkersPerMemoryRegion::new(nz!(1)))
+                .build()
+                .unwrap();
+            assert!(
+                regional
+                    .inner
+                    .groups
+                    .iter()
+                    .next()
+                    .expect("eager regional binding creates its group")
+                    .state()
+                    .is_idle_spinning()
+            );
+
+            let system = Pool::builder()
+                .hardware(hardware.clone())
+                .eager(hardware.all_processors())
+                .worker_policy(WorkersPerSystem::new(nz!(1)))
+                .build()
+                .unwrap();
+            assert!(
+                system
+                    .inner
+                    .groups
+                    .iter()
+                    .next()
+                    .expect("eager system binding creates its group")
+                    .state()
+                    .is_idle_spinning()
+            );
+        });
+    }
+
+    /// Restricts this test thread to one processor in the fake topology.
+    fn pin_processor(hardware: &SystemHardware, id: ProcessorId) {
+        hardware
+            .all_processors()
+            .filter(|processor| processor.id() == id)
+            .expect("the fake topology contains the requested processor")
+            .pin_current_thread_to();
     }
 
     #[derive(Debug)]

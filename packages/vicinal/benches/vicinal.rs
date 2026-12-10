@@ -34,6 +34,9 @@ static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator)
 /// Keeps the low and high cases distinct without making each sample excessively long.
 const TASK_BATCH_SIZE: usize = 100;
 
+/// Keeps serial handoff chains long enough to amortize timing noise while retaining short samples.
+const SERIAL_HANDOFF_STEPS: usize = 100;
+
 /// Keeps workers idle for a meaningful ring without making CI thread startup or teardown costly.
 const IDLE_WORKER_COUNT: usize = 128;
 
@@ -312,6 +315,8 @@ fn entrypoint(criterion: &mut Criterion) {
 
     initialization(criterion, &one_processor);
     joined_dispatch(criterion, &allocs, &times, &one_processor);
+    serial_handoff(criterion, &one_processor);
+    parking_scale(criterion);
     fire_and_forget_dispatch(criterion, &allocs, &times);
     region_contention(criterion, &one_processor);
     policy_comparison(criterion, hardware);
@@ -410,6 +415,99 @@ fn joined_dispatch(
     spawn_urgent(&mut group, allocs, times);
     spawn_threads(&mut group, allocs, times);
     spawn_threadpool(&mut group, allocs, times, one_processor);
+
+    group.finish();
+}
+
+/// Measures serial producer-to-worker handoffs with single-shard and multi-shard policies.
+fn serial_handoff(c: &mut Criterion, one_processor: &ProcessorSet) {
+    let mut group = c.benchmark_group("vicinal/spawn/serial_handoff");
+    group.throughput(Throughput::Elements(SERIAL_HANDOFF_STEPS as u64));
+
+    for (name, workers) in [("1_worker", nz!(1_u32)), ("2_workers", nz!(2_u32))] {
+        group.bench_function(name, |b| {
+            let pool = Pool::builder()
+                .worker_policy(WorkersPerProcessor::new(workers))
+                .eager(one_processor.clone())
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+
+            block_on(scheduler.spawn(|| black_box(WORK_SEED))).unwrap();
+
+            b.iter(|| {
+                for _ in 0..SERIAL_HANDOFF_STEPS {
+                    let handle = scheduler.spawn(|| black_box(WORK_SEED));
+                    black_box(block_on(handle).unwrap());
+                }
+            });
+        });
+    }
+
+    group.finish();
+}
+
+/// Measures parking wake-up costs below and above the inline sleeping-slot capacity.
+fn parking_scale(c: &mut Criterion) {
+    let hardware = SystemHardware::current();
+    let every_processor = hardware.processors();
+    let mut group = c.benchmark_group("vicinal/spawn/parking_scale");
+
+    for (name, workers, task_count) in [("inline", nz!(64_u32), 64), ("overflow", nz!(68_u32), 68)]
+    {
+        group.throughput(Throughput::Elements(task_count as u64));
+        group.bench_function(name, |b| {
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .worker_policy(WorkersPerSystem::new(workers))
+                .eager(every_processor.clone())
+                .build()
+                .unwrap();
+            let scheduler = pool.scheduler();
+            let mut handles = Vec::with_capacity(task_count);
+
+            let rendezvous = Arc::new(Barrier::new(task_count));
+            for _ in 0..task_count {
+                handles.push(scheduler.spawn({
+                    let rendezvous = Arc::clone(&rendezvous);
+                    move || {
+                        rendezvous.wait();
+                        simulate_work()
+                    }
+                }));
+            }
+
+            #[expect(
+                clippy::iter_with_drain,
+                reason = "we reuse the batch vector in the measured iterations"
+            )]
+            for handle in handles.drain(..) {
+                black_box(block_on(handle).unwrap());
+            }
+
+            b.iter(|| {
+                handles.clear();
+                let rendezvous = Arc::new(Barrier::new(task_count));
+                for _ in 0..task_count {
+                    handles.push(scheduler.spawn({
+                        let rendezvous = Arc::clone(&rendezvous);
+                        move || {
+                            rendezvous.wait();
+                            simulate_work()
+                        }
+                    }));
+                }
+
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "we reuse the batch vector in the next iteration"
+                )]
+                for handle in handles.drain(..) {
+                    black_box(block_on(handle).unwrap());
+                }
+            });
+        });
+    }
 
     group.finish();
 }

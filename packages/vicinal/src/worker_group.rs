@@ -169,6 +169,19 @@ impl WorkerGroup {
         self.state.worker_count()
     }
 
+    /// Controls the group's advisory idle-spinning hint.
+    ///
+    /// Spinning is enabled by default. When disabled, idle workers in this group avoid the
+    /// bounded spin that may precede parking. Policies may disable it for groups restricted to one
+    /// processor to avoid competing with submitters on that processor.
+    ///
+    /// This hint does not promise a specific spin duration or that a worker spins during every
+    /// idle wait. Updates take effect eventually on subsequent idle waits.
+    #[inline]
+    pub fn set_idle_spinning(&self, enabled: bool) {
+        self.state.set_idle_spinning(enabled);
+    }
+
     /// Reserves one worker for the policy to run in a policy-owned thread.
     ///
     /// Reservation precedes thread creation. A worker reserved while
@@ -901,6 +914,8 @@ fn pick_shard(mask: u32, home_shard: usize) -> usize {
 pub(crate) struct WorkerGroupState {
     pub(crate) description: WorkerGroupDescription,
     shutdown_flag: AtomicBool,
+    /// Advisory hint for speculative spinning before an idle worker enters its parking primitive.
+    idle_spinning: AtomicBool,
     update_revision: AtomicUsize,
     active_shards: AtomicUsize,
     extra_shards: OnceLock<Box<[CachePadded<QueueShard>]>>,
@@ -967,6 +982,7 @@ impl WorkerGroupState {
         Self {
             description: WorkerGroupDescription::new(description),
             shutdown_flag: AtomicBool::new(false),
+            idle_spinning: AtomicBool::new(true),
             update_revision: AtomicUsize::new(0),
             active_shards: AtomicUsize::new(SINGLE_SHARD),
             extra_shards: OnceLock::new(),
@@ -1072,6 +1088,33 @@ impl WorkerGroupState {
     pub(crate) fn next_worker_index(&self) -> u32 {
         // Worker indices are diagnostic and shard selectors; uniqueness is the only contract.
         self.next_worker_index.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Updates the advisory hint without coordinating it with unrelated worker state.
+    pub(crate) fn set_idle_spinning(&self, enabled: bool) {
+        // This advisory hint does not publish worker state; each idle wait may observe it later.
+        self.idle_spinning.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns the current test-local observation of the advisory spinning hint.
+    #[cfg(test)]
+    pub(crate) fn is_idle_spinning(&self) -> bool {
+        // The test observes only this independently toggled advisory hint.
+        self.idle_spinning.load(Ordering::Relaxed)
+    }
+
+    /// Seeds the parking identity counter before concurrent test workers register.
+    #[cfg(test)]
+    pub(crate) fn set_next_park_slot(&self, next: usize) {
+        // The test publishes this seed before starting any worker that consumes it.
+        self.next_park_slot.store(next, Ordering::Relaxed);
+    }
+
+    /// Seeds the worker index counter before concurrent test workers participate.
+    #[cfg(test)]
+    pub(crate) fn set_next_worker_index(&self, next: u32) {
+        // The test publishes this seed before starting any worker that consumes it.
+        self.next_worker_index.store(next, Ordering::Relaxed);
     }
 
     pub(crate) fn try_pop(&self, cursor: &mut ShardScanCursor) -> Option<(ErasedTaskHandle, bool)> {
@@ -1323,11 +1366,15 @@ impl WorkerGroupState {
 
     /// Waits for work, a policy update or shutdown after a bounded spin.
     pub(crate) fn park_until_work_or_event(&self, slot: ParkSlot, revision: usize) -> ParkOutcome {
-        for _ in 0..PARK_SPIN_ITERATIONS {
-            if let Some(outcome) = self.poll_park_exit(revision, Ordering::Acquire) {
-                return outcome;
+        // Relaxed observes this advisory hint independently; event visibility uses the poll
+        // orderings below, so this load has no publication responsibility.
+        if self.idle_spinning.load(Ordering::Relaxed) {
+            for _ in 0..PARK_SPIN_ITERATIONS {
+                if let Some(outcome) = self.poll_park_exit(revision, Ordering::Acquire) {
+                    return outcome;
+                }
+                std::hint::spin_loop();
             }
-            std::hint::spin_loop();
         }
 
         match slot {
@@ -1535,6 +1582,7 @@ pub(crate) type WorkerEntry = Box<dyn FnOnce() + Send>;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fmt::{Display, Formatter, Result as FmtResult};
+    use std::iter::repeat_with;
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1549,13 +1597,14 @@ mod tests {
     use testing::with_watchdog;
 
     use super::{
-        CachePadded, MULTI_SHARD_COUNT, PRODUCER_SHARD, ParkOutcome, SHARD_MASK, ShardScanCursor,
-        WorkerGroupDescription, WorkerGroupState, pick_shard,
+        CachePadded, INLINE_PARK_SLOTS, MULTI_SHARD_COUNT, PRODUCER_SHARD, ParkOutcome, ParkSlot,
+        SHARD_MASK, ShardScanCursor, WorkerGroupDescription, WorkerGroupState, pick_shard,
     };
     use crate::hooks::WorkerEvent;
     use crate::pool_inner::AdmissionOutcome;
     use crate::worker_policy::{
-        BindContext, BindError, BoundPolicy, Worker, WorkerGroupId, WorkerGroups, WorkerPolicy,
+        BindContext, BindError, BoundPolicy, Worker, WorkerGroup, WorkerGroupId, WorkerGroups,
+        WorkerPolicy,
     };
     use crate::{ErasedTaskHandle, Pool, PoolRuntime, VicinalTask, init_task};
 
@@ -1626,6 +1675,41 @@ mod tests {
                 callback: Some(Box::new(callback)),
             },
         )
+    }
+
+    /// Executes one queued test task through the same task boundary used by workers.
+    fn execute_next(
+        state: &WorkerGroupState,
+        cursor: &mut ShardScanCursor,
+        group: WorkerGroupId,
+        runtime: &PoolRuntime,
+    ) -> bool {
+        let Some((mut task, _urgent)) = state.try_pop(cursor) else {
+            return false;
+        };
+        task.as_pin_mut()
+            .call(WorkerEvent::new("test", group), runtime);
+        drop(task);
+        true
+    }
+
+    /// Creates one pool-owned group while leaving worker startup under the test's control.
+    fn no_worker_group() -> (Pool, WorkerGroup) {
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy)
+            .build()
+            .unwrap();
+        let group = pool
+            .inner
+            .groups
+            .iter()
+            .next()
+            .expect("the policy creates one group");
+        (pool, group)
     }
 
     #[test]
@@ -1830,6 +1914,680 @@ mod tests {
                 state.queue_observations().2,
                 PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() as u64
             );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn single_shard_concurrent_enqueue_dequeue_and_park() {
+        with_watchdog(|| {
+            const PRODUCERS: usize = 2;
+            const TASKS_PER_PHASE: usize = 2;
+            const PHASES: usize = 2;
+            const TOTAL_TASKS: usize = PRODUCERS * TASKS_PER_PHASE * PHASES;
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            state.mark_worker_participating();
+            assert_eq!(state.active_shards(), 1);
+
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || _ = sleeping_sender.send(())))
+                    .is_ok()
+            );
+            let (completed_sender, completed) = channel();
+            let start = Arc::new(Barrier::new(PRODUCERS + 1));
+            let next_phase = Arc::new(Barrier::new(PRODUCERS + 1));
+
+            thread::scope(|scope| {
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    let runtime = Arc::clone(&pool.inner.runtime);
+                    let completed_sender = completed_sender.clone();
+                    move || {
+                        let slot = state.register_park_slot();
+                        let mut cursor = ShardScanCursor::new(0);
+                        loop {
+                            while execute_next(&state, &mut cursor, group_id, &runtime) {
+                                completed_sender.send(()).unwrap();
+                            }
+                            if matches!(
+                                state.park_until_work_or_event(slot, 0),
+                                ParkOutcome::Shutdown
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                });
+                sleeping.recv().unwrap();
+
+                for producer in 0..PRODUCERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        let next_phase = Arc::clone(&next_phase);
+                        move || {
+                            start.wait();
+                            for phase in 0..PHASES {
+                                for sequence in 0..TASKS_PER_PHASE {
+                                    let urgent = (producer + phase + sequence) & 1 != 0;
+                                    state.test_push(0, test_task(), urgent);
+                                }
+                                next_phase.wait();
+                            }
+                        }
+                    });
+                }
+                start.wait();
+
+                let tasks_per_phase = PRODUCERS
+                    .checked_mul(TASKS_PER_PHASE)
+                    .expect("the fixed producer matrix fits in usize");
+                for _ in 0..tasks_per_phase {
+                    completed.recv().unwrap();
+                }
+                sleeping.recv().unwrap();
+                next_phase.wait();
+                for _ in 0..tasks_per_phase {
+                    completed.recv().unwrap();
+                }
+                next_phase.wait();
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+            assert_eq!(state.queue_observations().2, TOTAL_TASKS as u64);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn live_single_to_multi_shard_expansion_while_tasks_in_flight() {
+        with_watchdog(|| {
+            const PRODUCERS: usize = 2;
+            const TASKS_PER_PHASE: usize = 4;
+            const TOTAL_TASKS: usize = 1 + PRODUCERS * TASKS_PER_PHASE * 2;
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            state.mark_worker_participating();
+            let (blocked_sender, blocked) = channel();
+            let (release_sender, release) = channel();
+            let release = Mutex::new(release);
+            state.test_push(
+                0,
+                callback_task(move || {
+                    blocked_sender.send(()).unwrap();
+                    release.lock().unwrap().recv().unwrap();
+                }),
+                false,
+            );
+
+            let (completed_sender, completed) = channel();
+            let initial_phase = Arc::new(Barrier::new(PRODUCERS + 1));
+            let expanded_phase = Arc::new(Barrier::new(PRODUCERS + 1));
+            thread::scope(|scope| {
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    let runtime = Arc::clone(&pool.inner.runtime);
+                    let completed_sender = completed_sender.clone();
+                    move || {
+                        let slot = state.register_park_slot();
+                        let mut cursor = ShardScanCursor::new(0);
+                        loop {
+                            if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                completed_sender.send(()).unwrap();
+                                continue;
+                            }
+                            if matches!(
+                                state.park_until_work_or_event(slot, 0),
+                                ParkOutcome::Shutdown
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                });
+                blocked.recv().unwrap();
+
+                for producer in 0..PRODUCERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let initial_phase = Arc::clone(&initial_phase);
+                        let expanded_phase = Arc::clone(&expanded_phase);
+                        move || {
+                            initial_phase.wait();
+                            for sequence in 0..TASKS_PER_PHASE {
+                                state.test_push(0, test_task(), (producer + sequence) & 1 != 0);
+                            }
+                            expanded_phase.wait();
+                            for sequence in 0..TASKS_PER_PHASE {
+                                let shard =
+                                    (MULTI_SHARD_COUNT - 1 - producer - sequence) & SHARD_MASK;
+                                state.test_push(shard, test_task(), sequence & 1 != 0);
+                            }
+                        }
+                    });
+                }
+                initial_phase.wait();
+
+                for worker in 1..=2 {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        let completed_sender = completed_sender.clone();
+                        move || {
+                            state.mark_worker_participating();
+                            let slot = state.register_park_slot();
+                            let mut cursor = ShardScanCursor::new(worker);
+                            loop {
+                                if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                    completed_sender.send(()).unwrap();
+                                    continue;
+                                }
+                                if matches!(
+                                    state.park_until_work_or_event(slot, 0),
+                                    ParkOutcome::Shutdown
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+                while state.active_shards() != MULTI_SHARD_COUNT {
+                    thread::yield_now();
+                }
+                expanded_phase.wait();
+                release_sender.send(()).unwrap();
+
+                for _ in 0..TOTAL_TASKS {
+                    completed.recv().unwrap();
+                }
+                state.signal_shutdown();
+            });
+
+            assert_eq!(state.active_shards(), MULTI_SHARD_COUNT);
+            assert_eq!(state.queue_observations().2, TOTAL_TASKS as u64);
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn multi_shard_worker_index_wrapping_above_shard_count() {
+        with_watchdog(|| {
+            const WORKERS: usize = 4;
+            const TASKS: usize = 8;
+            const TASKS_PER_PRODUCER: usize = 4;
+            const TARGET_SHARDS: [usize; 4] = [0, 1, 30, 31];
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            state.set_next_worker_index(
+                u32::try_from(
+                    MULTI_SHARD_COUNT
+                        .checked_sub(2)
+                        .expect("the fixed shard count exceeds the test offset"),
+                )
+                .expect("the fixed shard count fits in a worker index"),
+            );
+            for _ in 0..WORKERS {
+                state.mark_worker_participating();
+            }
+            let (index_sender, indices) = channel();
+            let (completed_sender, completed) = channel();
+            let start = Arc::new(Barrier::new(3));
+
+            thread::scope(|scope| {
+                for _ in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        let index_sender = index_sender.clone();
+                        let completed_sender = completed_sender.clone();
+                        move || {
+                            let index = state.next_worker_index();
+                            index_sender.send(index).unwrap();
+                            let slot = state.register_park_slot();
+                            let mut cursor = ShardScanCursor::new(index as usize);
+                            loop {
+                                if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                    completed_sender.send(()).unwrap();
+                                    continue;
+                                }
+                                if matches!(
+                                    state.park_until_work_or_event(slot, 0),
+                                    ParkOutcome::Shutdown
+                                ) {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+                for producer in 0_usize..2 {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        move || {
+                            start.wait();
+                            for sequence in 0..TASKS_PER_PRODUCER {
+                                let target = producer.checked_add(sequence).unwrap() & 3;
+                                let shard = TARGET_SHARDS
+                                    .get(target)
+                                    .copied()
+                                    .expect("the mask selects one target shard");
+                                state.test_push(shard, test_task(), sequence & 1 != 0);
+                            }
+                        }
+                    });
+                }
+
+                let mut observed = repeat_with(|| indices.recv().unwrap())
+                    .take(WORKERS)
+                    .collect::<Vec<_>>();
+                observed.sort_unstable();
+                assert_eq!(observed, [30, 31, 32, 33]);
+                assert_eq!(
+                    observed
+                        .iter()
+                        .map(|index| (*index as usize) & SHARD_MASK)
+                        .collect::<Vec<_>>(),
+                    [30, 31, 0, 1]
+                );
+                start.wait();
+
+                for _ in 0..TASKS {
+                    completed.recv().unwrap();
+                }
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn inline_to_overflow_park_boundary_mixed_modality() {
+        with_watchdog(|| {
+            const WORKERS: usize = 4;
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            state.set_next_park_slot(INLINE_PARK_SLOTS - 2);
+            for _ in 0..WORKERS {
+                state.mark_worker_participating();
+            }
+
+            let (slot_sender, slots) = channel();
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+            let task_barrier = Arc::new(Barrier::new(WORKERS));
+            let (completed_sender, completed) = channel();
+            let (updated_sender, updated) = channel();
+            let (shutdown_sender, shutdown) = channel();
+
+            thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        let slot_sender = slot_sender.clone();
+                        let completed_sender = completed_sender.clone();
+                        let updated_sender = updated_sender.clone();
+                        let shutdown_sender = shutdown_sender.clone();
+                        move || {
+                            let slot = state.register_park_slot();
+                            let slot_observation = match slot {
+                                ParkSlot::Inline(index) => Some(index),
+                                ParkSlot::Overflow => None,
+                            };
+                            slot_sender.send(slot_observation).unwrap();
+                            let mut cursor = ShardScanCursor::new(worker);
+                            loop {
+                                let outcome = state.park_until_work_or_event(slot, 0);
+                                assert!(matches!(outcome, ParkOutcome::CheckWork));
+                                if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                    break;
+                                }
+                            }
+                            completed_sender.send(()).unwrap();
+
+                            let outcome = state.park_until_work_or_event(slot, 0);
+                            assert!(matches!(outcome, ParkOutcome::CheckWork));
+                            updated_sender.send(()).unwrap();
+
+                            let outcome = state.park_until_work_or_event(slot, 1);
+                            assert!(matches!(outcome, ParkOutcome::Shutdown));
+                            shutdown_sender.send(()).unwrap();
+                        }
+                    });
+                }
+
+                let mut inline = (0..WORKERS)
+                    .filter_map(|_| slots.recv().unwrap())
+                    .collect::<Vec<_>>();
+                inline.sort_unstable();
+                assert_eq!(inline, [62, 63]);
+                for _ in 0..WORKERS {
+                    sleeping.recv().unwrap();
+                }
+
+                let enqueue = Arc::new(Barrier::new(WORKERS));
+                for shard in [0, 1, 30, 31] {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let enqueue = Arc::clone(&enqueue);
+                        let task_barrier = Arc::clone(&task_barrier);
+                        move || {
+                            enqueue.wait();
+                            state.test_push(
+                                shard,
+                                callback_task(move || {
+                                    task_barrier.wait();
+                                }),
+                                shard & 1 != 0,
+                            );
+                        }
+                    });
+                }
+                for _ in 0..WORKERS {
+                    completed.recv().unwrap();
+                }
+
+                for _ in 0..WORKERS {
+                    sleeping.recv().unwrap();
+                }
+                state.update_revision.fetch_add(1, Ordering::SeqCst);
+                state.notify_all_waiters();
+                for _ in 0..WORKERS {
+                    updated.recv().unwrap();
+                }
+
+                for _ in 0..WORKERS {
+                    sleeping.recv().unwrap();
+                }
+                state.signal_shutdown();
+                for _ in 0..WORKERS {
+                    shutdown.recv().unwrap();
+                }
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn overflow_only_concurrent_enqueue_and_broadcast() {
+        with_watchdog(|| {
+            const PRODUCERS: usize = 2;
+            const WORKERS: usize = 2;
+            const TASKS_PER_PRODUCER: usize = 6;
+            const UPDATES: usize = 6;
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            state.set_next_park_slot(INLINE_PARK_SLOTS);
+            for _ in 0..WORKERS {
+                state.mark_worker_participating();
+            }
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+            let start = Arc::new(Barrier::new(PRODUCERS + 2));
+            let (completed_sender, completed) = channel();
+
+            thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        let completed_sender = completed_sender.clone();
+                        move || {
+                            let slot = state.register_park_slot();
+                            assert!(matches!(slot, ParkSlot::Overflow));
+                            let mut cursor = ShardScanCursor::new(worker);
+                            let mut revision = state.update_revision.load(Ordering::Acquire);
+                            loop {
+                                if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                    completed_sender.send(()).unwrap();
+                                    continue;
+                                }
+                                match state.park_until_work_or_event(slot, revision) {
+                                    ParkOutcome::Shutdown => return,
+                                    ParkOutcome::CheckWork => {
+                                        revision = state.update_revision.load(Ordering::Acquire);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                for _ in 0..WORKERS {
+                    sleeping.recv().unwrap();
+                }
+                for producer in 0..PRODUCERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        move || {
+                            start.wait();
+                            for sequence in 0..TASKS_PER_PRODUCER {
+                                state.test_push(
+                                    (producer + sequence * 7) & SHARD_MASK,
+                                    test_task(),
+                                    (producer + sequence) & 1 != 0,
+                                );
+                            }
+                        }
+                    });
+                }
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    let start = Arc::clone(&start);
+                    move || {
+                        start.wait();
+                        for _ in 0..UPDATES {
+                            state.update_revision.fetch_add(1, Ordering::SeqCst);
+                            state.notify_all_waiters();
+                            thread::yield_now();
+                        }
+                    }
+                });
+                start.wait();
+                for _ in 0..PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() {
+                    completed.recv().unwrap();
+                }
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn concurrent_updates_enqueues_and_shutdown_stress() {
+        with_watchdog(|| {
+            const PRODUCERS: usize = 2;
+            const WORKERS: usize = 2;
+            const UPDATES: usize = 8;
+            const TASKS_PER_PRODUCER: usize = 8;
+
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            for _ in 0..WORKERS {
+                state.mark_worker_participating();
+            }
+            let start = Arc::new(Barrier::new(PRODUCERS + WORKERS + 2));
+            let (completed_sender, completed) = channel();
+
+            thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let runtime = Arc::clone(&pool.inner.runtime);
+                        let start = Arc::clone(&start);
+                        let completed_sender = completed_sender.clone();
+                        move || {
+                            let slot = state.register_park_slot();
+                            let mut cursor = ShardScanCursor::new(worker);
+                            let mut revision = state.update_revision.load(Ordering::Acquire);
+                            start.wait();
+                            loop {
+                                if execute_next(&state, &mut cursor, group_id, &runtime) {
+                                    completed_sender.send(()).unwrap();
+                                    continue;
+                                }
+                                match state.park_until_work_or_event(slot, revision) {
+                                    ParkOutcome::Shutdown => return,
+                                    ParkOutcome::CheckWork => {
+                                        revision = state.update_revision.load(Ordering::Acquire);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                for producer in 0..PRODUCERS {
+                    scope.spawn({
+                        let state = Arc::clone(&state);
+                        let start = Arc::clone(&start);
+                        move || {
+                            start.wait();
+                            for sequence in 0..TASKS_PER_PRODUCER {
+                                state.test_push(
+                                    (producer.checked_add(sequence).unwrap()) & SHARD_MASK,
+                                    test_task(),
+                                    sequence & 1 != 0,
+                                );
+                            }
+                        }
+                    });
+                }
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    let start = Arc::clone(&start);
+                    move || {
+                        start.wait();
+                        for _ in 0..UPDATES {
+                            state.update_revision.fetch_add(1, Ordering::SeqCst);
+                            state.notify_all_waiters();
+                            thread::yield_now();
+                        }
+                    }
+                });
+                start.wait();
+                for _ in 0..PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() {
+                    completed.recv().unwrap();
+                }
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn idle_spinning_hint_toggle_preserves_wakeups() {
+        with_watchdog(|| {
+            let (pool, group) = no_worker_group();
+            let group_id = group.id();
+            let state = Arc::clone(&group.state);
+            assert!(state.is_idle_spinning());
+            group.set_idle_spinning(false);
+            assert!(!state.is_idle_spinning());
+
+            let (sleeping_sender, sleeping) = channel();
+            assert!(
+                state
+                    .after_sleeping_worker_registered
+                    .set(Box::new(move || sleeping_sender.send(()).unwrap()))
+                    .is_ok()
+            );
+            let (completed_sender, completed) = channel();
+            let (updated_sender, updated) = channel();
+
+            thread::scope(|scope| {
+                scope.spawn({
+                    let state = Arc::clone(&state);
+                    let runtime = Arc::clone(&pool.inner.runtime);
+                    let completed_sender = completed_sender.clone();
+                    let updated_sender = updated_sender.clone();
+                    move || {
+                        let slot = state.register_park_slot();
+                        let mut cursor = ShardScanCursor::new(0);
+
+                        assert!(matches!(
+                            state.park_until_work_or_event(slot, 0),
+                            ParkOutcome::CheckWork
+                        ));
+                        assert!(execute_next(&state, &mut cursor, group_id, &runtime));
+                        completed_sender.send(()).unwrap();
+
+                        assert!(matches!(
+                            state.park_until_work_or_event(slot, 0),
+                            ParkOutcome::CheckWork
+                        ));
+                        updated_sender.send(()).unwrap();
+
+                        assert!(matches!(
+                            state.park_until_work_or_event(slot, 1),
+                            ParkOutcome::CheckWork
+                        ));
+                        assert!(execute_next(&state, &mut cursor, group_id, &runtime));
+                        completed_sender.send(()).unwrap();
+
+                        assert!(matches!(
+                            state.park_until_work_or_event(slot, 1),
+                            ParkOutcome::Shutdown
+                        ));
+                    }
+                });
+
+                sleeping.recv().unwrap();
+                state.test_push(0, test_task(), false);
+                completed.recv().unwrap();
+                sleeping.recv().unwrap();
+
+                group.set_idle_spinning(true);
+                assert!(state.is_idle_spinning());
+                group.enqueue_update();
+                updated.recv().unwrap();
+                sleeping.recv().unwrap();
+
+                group.set_idle_spinning(false);
+                assert!(!state.is_idle_spinning());
+                state.test_push(0, test_task(), true);
+                completed.recv().unwrap();
+                sleeping.recv().unwrap();
+                state.signal_shutdown();
+            });
+
+            assert!(state.test_queue_is_empty());
         });
     }
 
