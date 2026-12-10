@@ -41,8 +41,10 @@ single-processor baselines for direct comparison with `thread::spawn` and `Threa
 ## Built-in policy comparison benchmarks
 
 The `vicinal/policies` Criterion group compares `WorkersPerProcessor`,
-`WorkersPerMemoryRegion`, and `WorkersPerSystem` under the same hardware selection. Their
-configured worker counts approximate one worker per processor. `WorkersPerMemoryRegion` uses
+`WorkersPerMemoryRegion`, and `WorkersPerSystem` under the same hardware selection.
+`WorkersPerProcessor` measures both one and two workers per processor to compare per-processor
+worker scaling alongside the regional and system-wide policies. The other policies configure
+worker counts that approximate one worker per processor. `WorkersPerMemoryRegion` uses
 `ceil(processors / regions)` workers per region, which is exact on symmetric topologies but can
 slightly exceed the processor count when regions have different sizes. Each measurement submits
 a fixed task batch, distributed evenly across producers pinned to every processor. Tasks execute

@@ -1005,7 +1005,7 @@ fn region_contention(criterion: &mut Criterion, caller: &ProcessorSet) {
     group.finish();
 }
 
-/// Compares built-in worker policies with equivalent total concurrency.
+/// Compares built-in worker policies under the same producer workload.
 fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
     let every_processor = hardware.processors();
     let processor_count = every_processor.len();
@@ -1043,10 +1043,31 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
     let mut group = criterion.benchmark_group("vicinal/policies");
     group.throughput(Throughput::Elements(POLICY_COMPARISON_TASK_COUNT as u64));
 
-    group.bench_function("workers_per_processor", |b| {
+    group.bench_function("workers_per_processor/1", |b| {
         let pool = Pool::builder()
             .hardware(hardware.clone())
             .worker_policy(WorkersPerProcessor::new(nz!(1_u32)))
+            .eager(every_processor.clone())
+            .build()
+            .unwrap();
+        let team = ProducerTeam::new(
+            pool.scheduler(),
+            &every_processor,
+            task_counts.clone(),
+            || {
+                black_box(simulate_work());
+            },
+        );
+
+        b.iter_custom(|iterations| team.run_iterations(iterations));
+    });
+
+    // The additional per-processor worker case reveals how this policy scales when each
+    // processor can keep more than one task in flight.
+    group.bench_function("workers_per_processor/2", |b| {
+        let pool = Pool::builder()
+            .hardware(hardware.clone())
+            .worker_policy(WorkersPerProcessor::new(nz!(2_u32)))
             .eager(every_processor.clone())
             .build()
             .unwrap();
