@@ -6,12 +6,14 @@ use std::sync::atomic::Ordering;
 
 use tracing::trace;
 
-use crate::ParkOutcome;
 use crate::hooks::WorkerEvent;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
-use crate::{IterationResult, PoolRuntime, ShardScanCursor, WorkerCore, WorkerGroupState, metrics};
+use crate::{
+    IterationResult, ParkOutcome, PoolRuntime, ShardScanCursor, WorkerCore, WorkerGroupState,
+    metrics,
+};
 
 /// Keeps worker failure publication pending until the task's remaining cleanup has completed.
 enum ExecutionPublication<'a> {
