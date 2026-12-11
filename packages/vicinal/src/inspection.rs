@@ -508,7 +508,7 @@ mod tests {
     impl std::fmt::Write for LockProbe<'_> {
         fn write_str(&mut self, s: &str) -> FmtResult {
             let state = self.groups.resolve(self.id);
-            if !state.try_lock_shard(0) {
+            if !state.try_lock_all_shards() {
                 return Err(FmtError);
             }
 

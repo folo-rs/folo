@@ -178,40 +178,7 @@ impl PoolInner {
             if TRACK_ADMISSION {
                 prepared.as_pin_mut().mark_admitted();
             }
-            let admitted_tasks = queues
-                .admitted_tasks
-                .checked_add(1)
-                .expect("cumulative shard admissions cannot exceed u64");
-            let target = if urgent {
-                &mut queues.urgent
-            } else {
-                &mut queues.regular
-            };
-            let was_empty = target.is_empty();
-            target.push_back(prepared);
-            queues.admitted_tasks = admitted_tasks;
-            // Release stores publish only while the shard mutex protects their queue transition.
-            if urgent {
-                shard
-                    .urgent_len
-                    .store(queues.urgent.len(), Ordering::Release);
-            } else {
-                shard
-                    .regular_len
-                    .store(queues.regular.len(), Ordering::Release);
-            }
-            shard
-                .admitted_tasks
-                .store(admitted_tasks, Ordering::Release);
-            if was_empty {
-                let bit = 1_u64 << shard_index;
-                // SeqCst participates in the empty-queue transition's parking handshake.
-                if urgent {
-                    state.urgent_non_empty().fetch_or(bit, Ordering::SeqCst);
-                } else {
-                    state.regular_non_empty().fetch_or(bit, Ordering::SeqCst);
-                }
-            }
+            state.push_to_locked_shard(shard_index, &mut queues, prepared, urgent);
             drop(queues);
 
             state.notify_after_enqueue(shard_index);

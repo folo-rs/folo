@@ -194,7 +194,7 @@ fn shutdown_racing_enqueue_drops_outside_locks() {
         let group = group.clone();
         move || {
             let state = group.state();
-            assert!(state.try_lock_shard(0));
+            assert!(state.try_lock_all_shards());
             drop(crate::alloc_uninit_task_slot::<NoopTask>());
             drop(inner.worker_handles.try_lock().unwrap());
             dropped.fetch_add(1, Ordering::Relaxed);

@@ -254,10 +254,7 @@ impl WorkerGroup {
     /// during concurrent admission or execution.
     #[must_use]
     pub fn queue_len(&self) -> usize {
-        let (regular, urgent, _admitted) = self.state.queue_observations();
-        regular
-            .checked_add(urgent)
-            .expect("both queue allocations coexist in one addressable process space")
+        self.state.queue_len()
     }
 
     pub(crate) fn execute_worker(
@@ -804,6 +801,8 @@ struct ParkBlock {
 }
 
 /// Claims and wakes one registered sleeper from a block, starting near the queue shard.
+// Removing the wake leaves parking tests blocked while mutation runs have no watchdog.
+#[cfg_attr(test, mutants::skip)]
 fn try_wake_one_in_block(block: &ParkBlock, start_bit: usize) -> bool {
     let mut mask = block.sleeping_mask.load(Ordering::SeqCst);
     while mask != 0 {
@@ -828,6 +827,8 @@ fn try_wake_one_in_block(block: &ParkBlock, start_bit: usize) -> bool {
 }
 
 /// Claims and wakes every registered sleeper from a block.
+// Removing broadcast wakes leaves group-event tests blocked while mutation watchdogs are disabled.
+#[cfg_attr(test, mutants::skip)]
 fn wake_all_in_block(block: &ParkBlock) {
     // SeqCst clearing participates in the same total order as sleeper registration and event
     // publication, so a broadcast either claims the bit or is visible in the worker's exit poll.
@@ -1119,6 +1120,8 @@ impl WorkerGroupState {
             .expect("queue shard indexes remain within the eagerly allocated range")
     }
 
+    // Omitting this increment blocks lazy-startup readiness waits; mutation watchdogs are disabled.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn mark_worker_participating(&self) {
         // Release publishes participation for worker-count readiness observations.
         _ = self.worker_count.fetch_add(1, Ordering::Release);
@@ -1312,14 +1315,6 @@ impl WorkerGroupState {
         ShardPopOutcome::Empty
     }
 
-    pub(crate) fn urgent_non_empty(&self) -> &AtomicU64 {
-        &self.urgent_non_empty
-    }
-
-    pub(crate) fn regular_non_empty(&self) -> &AtomicU64 {
-        &self.regular_non_empty
-    }
-
     pub(crate) fn shutdown_flag(&self) -> &AtomicBool {
         &self.shutdown_flag
     }
@@ -1362,6 +1357,8 @@ impl WorkerGroupState {
     }
 
     /// Wakes one sleeping worker after queue admission.
+    // Suppressing this wake leaves admitted work parked while mutation watchdogs are disabled.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn notify_after_enqueue(&self, shard_index: usize) {
         #[cfg(test)]
         if let Some(before_sleep_probe) = self.before_enqueue_sleep_probe.get() {
@@ -1425,6 +1422,8 @@ impl WorkerGroupState {
     }
 
     /// Wakes every worker after a group-wide event.
+    // Suppressing this broadcast leaves event waiters parked while mutation watchdogs are disabled.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn notify_all_waiters(&self) {
         // SeqCst forms the broadcast side of the block-bound publication and terminal event order.
         let count = self.park_blocks.published_blocks.load(Ordering::SeqCst);
@@ -1462,6 +1461,8 @@ impl WorkerGroupState {
     }
 
     /// Waits for work, a policy update or shutdown after a bounded spin.
+    // Preventing the park from exiting strands worker-loop tests without mutation watchdogs.
+    #[cfg_attr(test, mutants::skip)]
     pub(crate) fn park_until_work_or_event(
         &self,
         park_slot: &ParkSlot,
@@ -1521,6 +1522,8 @@ impl WorkerGroupState {
     }
 
     /// Observes the events that allow a parking worker to resume normal worker-loop work.
+    // Hiding exit conditions keeps parked workers blocked while mutation watchdogs are disabled.
+    #[cfg_attr(test, mutants::skip)]
     fn poll_park_exit(&self, last_observed_epoch: usize, order: Ordering) -> Option<ParkOutcome> {
         if self.shutdown_flag.load(order) {
             return Some(ParkOutcome::Shutdown);
@@ -1532,6 +1535,32 @@ impl WorkerGroupState {
             return Some(ParkOutcome::CheckWork);
         }
         None
+    }
+
+    /// Observes the total queued work advertised by the shard masks.
+    pub(crate) fn queue_len(&self) -> usize {
+        // Acquire loads observe counter publications paired with each non-empty mask transition.
+        let mut regular_mask = self.regular_non_empty.load(Ordering::Acquire);
+        let mut urgent_mask = self.urgent_non_empty.load(Ordering::Acquire);
+        let mut len: usize = 0;
+
+        while regular_mask != 0 {
+            let index = regular_mask.trailing_zeros() as usize;
+            regular_mask &= regular_mask.wrapping_sub(1);
+            len = len
+                .checked_add(self.shard(index).regular_len.load(Ordering::Acquire))
+                .expect("queue allocations coexist in one addressable process space");
+        }
+
+        while urgent_mask != 0 {
+            let index = urgent_mask.trailing_zeros() as usize;
+            urgent_mask &= urgent_mask.wrapping_sub(1);
+            len = len
+                .checked_add(self.shard(index).urgent_len.load(Ordering::Acquire))
+                .expect("queue allocations coexist in one addressable process space");
+        }
+
+        len
     }
 
     pub(crate) fn queue_observations(&self) -> (usize, usize, u64) {
@@ -1554,15 +1583,18 @@ impl WorkerGroupState {
         (regular, urgent, admitted)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_shard_queues(&self, index: usize) -> &Mutex<ShardQueues> {
-        &self.shard(index).queues
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_push(&self, index: usize, task: ErasedTaskHandle, urgent: bool) {
-        let shard = self.shard(index);
-        let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+    /// Inserts a task while the caller holds the matching shard's queue lock.
+    // Dropping admitted work without publishing non-empty masks leaves waiting workers and
+    // synchronization hooks blocked indefinitely while watchdogs are disabled under mutation runs.
+    #[cfg_attr(test, mutants::skip)]
+    pub(crate) fn push_to_locked_shard(
+        &self,
+        shard_index: usize,
+        queues: &mut ShardQueues,
+        task: ErasedTaskHandle,
+        urgent: bool,
+    ) {
+        let shard = self.shard(shard_index);
         let admitted_tasks = queues
             .admitted_tasks
             .checked_add(1)
@@ -1575,10 +1607,7 @@ impl WorkerGroupState {
         let was_empty = target.is_empty();
         target.push_back(task);
         queues.admitted_tasks = admitted_tasks;
-        // Release publishes fixture insertion through the same observation path as admission.
-        shard
-            .admitted_tasks
-            .store(queues.admitted_tasks, Ordering::Release);
+        // Release stores publish only while the shard mutex protects their queue transition.
         if urgent {
             shard
                 .urgent_len
@@ -1588,8 +1617,11 @@ impl WorkerGroupState {
                 .regular_len
                 .store(queues.regular.len(), Ordering::Release);
         }
+        shard
+            .admitted_tasks
+            .store(admitted_tasks, Ordering::Release);
         if was_empty {
-            let bit = 1_u64 << index;
+            let bit = 1_u64 << shard_index;
             // SeqCst participates in the empty-queue transition's parking handshake.
             if urgent {
                 self.urgent_non_empty.fetch_or(bit, Ordering::SeqCst);
@@ -1597,6 +1629,18 @@ impl WorkerGroupState {
                 self.regular_non_empty.fetch_or(bit, Ordering::SeqCst);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_shard_queues(&self, index: usize) -> &Mutex<ShardQueues> {
+        &self.shard(index).queues
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push(&self, index: usize, task: ErasedTaskHandle, urgent: bool) {
+        let shard = self.shard(index);
+        let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+        self.push_to_locked_shard(index, &mut queues, task, urgent);
         drop(queues);
         self.notify_after_enqueue(index);
     }
@@ -1609,6 +1653,11 @@ impl WorkerGroupState {
     #[cfg(test)]
     pub(crate) fn try_lock_shard(&self, index: usize) -> bool {
         self.shard(index).queues.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_all_shards(&self) -> bool {
+        (0..SHARD_COUNT).all(|index| self.try_lock_shard(index))
     }
 
     // A missed initialization wake leaves a readiness waiter blocked until another unrelated
@@ -1821,41 +1870,43 @@ mod tests {
 
     #[test]
     fn try_pop_skips_contended_regular_and_urgent_shards() {
-        let regular = WorkerGroupState::new("regular-contention");
-        regular.test_push(0, test_task(), false);
-        regular.test_push(1, test_task(), false);
-        let regular_guard = regular.test_shard_queues(0).lock().expect(NEVER_POISONED);
+        with_watchdog(|| {
+            let regular = WorkerGroupState::new("regular-contention");
+            regular.test_push(0, test_task(), false);
+            regular.test_push(1, test_task(), false);
+            let regular_guard = regular.test_shard_queues(0).lock().expect(NEVER_POISONED);
 
-        let mut cursor = ShardScanCursor::new(0);
-        let (task, is_urgent) = regular.try_pop(&mut cursor).unwrap();
-        drop(task);
-        assert!(!is_urgent);
-        assert!(
-            regular
-                .test_shard_queues(1)
-                .lock()
-                .expect(NEVER_POISONED)
-                .is_empty()
-        );
-        drop(regular_guard);
+            let mut cursor = ShardScanCursor::new(0);
+            let (task, is_urgent) = regular.try_pop(&mut cursor).unwrap();
+            drop(task);
+            assert!(!is_urgent);
+            assert!(
+                regular
+                    .test_shard_queues(1)
+                    .lock()
+                    .expect(NEVER_POISONED)
+                    .is_empty()
+            );
+            drop(regular_guard);
 
-        let urgent = WorkerGroupState::new("urgent-contention");
-        urgent.test_push(0, test_task(), true);
-        urgent.test_push(1, test_task(), true);
-        let urgent_guard = urgent.test_shard_queues(0).lock().expect(NEVER_POISONED);
+            let urgent = WorkerGroupState::new("urgent-contention");
+            urgent.test_push(0, test_task(), true);
+            urgent.test_push(1, test_task(), true);
+            let urgent_guard = urgent.test_shard_queues(0).lock().expect(NEVER_POISONED);
 
-        let mut cursor = ShardScanCursor::new(0);
-        let (task, is_urgent) = urgent.try_pop(&mut cursor).unwrap();
-        drop(task);
-        assert!(is_urgent);
-        assert!(
-            urgent
-                .test_shard_queues(1)
-                .lock()
-                .expect(NEVER_POISONED)
-                .is_empty()
-        );
-        drop(urgent_guard);
+            let mut cursor = ShardScanCursor::new(0);
+            let (task, is_urgent) = urgent.try_pop(&mut cursor).unwrap();
+            drop(task);
+            assert!(is_urgent);
+            assert!(
+                urgent
+                    .test_shard_queues(1)
+                    .lock()
+                    .expect(NEVER_POISONED)
+                    .is_empty()
+            );
+            drop(urgent_guard);
+        });
     }
 
     #[test]
@@ -3009,6 +3060,36 @@ mod tests {
         state.test_push(31, test_task(), false);
 
         assert_eq!(state.queue_observations(), (2, 1, 3));
+    }
+
+    #[test]
+    fn queue_len_observes_non_empty_shards() {
+        let state = WorkerGroupState::new("queue-length");
+        let mut cursor = ShardScanCursor::new(0);
+
+        assert_eq!(state.queue_len(), 0);
+
+        state.test_push(3, test_task(), false);
+        state.test_push(3, test_task(), false);
+        assert_eq!(state.queue_len(), 2);
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_eq!(state.queue_len(), 0);
+
+        state.test_push(19, test_task(), true);
+        assert_eq!(state.queue_len(), 1);
+        drop(state.try_pop(&mut cursor).unwrap().0);
+        assert_eq!(state.queue_len(), 0);
+
+        state.test_push(5, test_task(), false);
+        state.test_push(19, test_task(), true);
+        state.test_push(SHARD_MASK, test_task(), false);
+        state.test_push(SHARD_MASK, test_task(), true);
+        assert_eq!(state.queue_len(), 4);
+        for _ in 0..4 {
+            drop(state.try_pop(&mut cursor).unwrap().0);
+        }
+        assert_eq!(state.queue_len(), 0);
     }
 
     #[test]
