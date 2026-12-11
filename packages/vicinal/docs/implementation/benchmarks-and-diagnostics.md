@@ -38,6 +38,49 @@ between the low and `every_processor` cases indicate ideal linear scaling across
 single-caller batch cases under `vicinal/spawn/*_100` and `vicinal/fire_and_forget/*_100` remain
 single-processor baselines for direct comparison with `thread::spawn` and `ThreadPool`.
 
+The `vicinal/spawn/system_scaling` group applies the same balanced producer workload to a shared
+`WorkersPerSystem` group. Its `one_processor` and `every_processor` cases select matching producer
+and worker counts, isolating shared-group multi-producer and multi-worker scaling.
+
+The `vicinal/spawn/system_burst` group keeps one producer pinned to one processor and eagerly starts
+one `WorkersPerSystem` worker per available processor. After warming the pool, `single` measures
+wake-from-idle submission and completion for one task, while `batch_100` reuses a handle vector to
+measure burst wake-up and completion across the shared group.
+
+The `vicinal/spawn/serial_handoff` group keeps the producer on one processor and compares one
+worker with two workers in per-processor groups. Each pool starts eagerly and completes one
+unmeasured task before the serial joined-task handoffs. This isolates the cost of alternating
+submission and completion between the submitting thread and either one worker or two workers.
+
+The `vicinal/spawn/parking_scale` group measures parking behavior at the low and high edges of
+the target two-to-500-worker domain. The `2_workers` case uses two workers and two tasks that
+rendezvous at one barrier. The `500_workers` case uses 500 workers and 500 tasks at one barrier,
+so the barrier ensures that all 500 workers execute in every iteration. It does not require every
+worker to have parked first. Both pools start eagerly on the available processors and complete an
+unmeasured rendezvous before measurement. Each sample reuses one preallocated handle vector,
+covering wake-up, task dispatch and joined completion. Flat sampling keeps the full-domain case
+bounded despite the larger worker rendezvous.
+
+## Built-in policy comparison benchmarks
+
+The `vicinal/policies` Criterion group compares `WorkersPerProcessor`,
+`WorkersPerMemoryRegion`, and `WorkersPerSystem` under the same hardware selection.
+`WorkersPerProcessor` measures both one and two workers per processor to compare per-processor
+worker scaling alongside the regional and system-wide policies. The other policies configure
+worker counts that approximate one worker per processor. `WorkersPerMemoryRegion` uses
+`ceil(processors / regions)` workers per region, which is exact on symmetric topologies but can
+slightly exceed the processor count when regions have different sizes. Each measurement submits
+a fixed task batch, distributed evenly across producers pinned to every processor. Tasks execute
+`simulate_work()`, giving every policy the same deterministic CPU-only workload.
+
+Pool construction, eager worker startup, and the team's unmeasured warmup batch happen outside
+measurement. Producer threads remain pinned across Criterion iterations, so measured time covers
+dispatch and task completion rather than thread creation. Producers synchronize at Criterion
+sample boundaries rather than after each batch, measuring sustained multi-producer throughput
+without per-batch barrier overhead. The group is excluded by `.cargo/bench_history.toml` because
+its concurrent workload depends on scheduler decisions, and results remain available for manual
+inspection. It has no Callgrind counterpart.
+
 ## Inspection benchmarks
 
 The Criterion `vicinal_introspection/inspection` group uses worker-free custom policies with one and

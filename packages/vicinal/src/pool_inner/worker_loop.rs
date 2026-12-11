@@ -10,7 +10,10 @@ use crate::hooks::WorkerEvent;
 use crate::pool_inner::POOL_LOG_TARGET;
 use crate::pool_runtime::ReservedCallbackFailure;
 use crate::worker_core::WorkerTaskFailure;
-use crate::{IterationResult, NEVER_POISONED, PoolRuntime, WorkerCore, WorkerGroupState, metrics};
+use crate::{
+    IterationResult, ParkOutcome, PoolRuntime, ShardScanCursor, WorkerCore, WorkerGroupState,
+    metrics,
+};
 
 /// Keeps worker failure publication pending until the task's remaining cleanup has completed.
 enum ExecutionPublication<'a> {
@@ -54,19 +57,19 @@ pub(crate) fn worker_loop_with(
     mut revision: usize,
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> bool {
+    let park_slot = state.register_park_slot();
     let mut metrics_exit_push = WorkerMetricsExitPush { unpushed_tasks: 0 };
     let pool_id = runtime.pool_id();
     let mut needs_top_refresh = true;
+    let mut cursor = ShardScanCursor::new(worker_index as usize);
     loop {
         // Consecutive tasks already refresh in `before_task`, avoiding a duplicate check.
         if needs_top_refresh && refresh_update(state, &mut revision, update).is_break() {
             break;
         }
 
-        let mut queues = state.queues.lock().expect(NEVER_POISONED);
-        let queued = queues.pop();
+        let queued = state.try_pop(&mut cursor);
         let outcome = if let Some(queued) = queued {
-            drop(queues);
             WorkerCore::run_dequeued_with_worker(
                 queued,
                 Some(runtime),
@@ -80,61 +83,26 @@ pub(crate) fn worker_loop_with(
         } else {
             // If an update arrived while we skipped the top-of-loop refresh, apply it
             // before pushing metrics, running test wait hooks, or sleeping.
-            if !needs_top_refresh && state.update_revision.load(Ordering::Acquire) != revision {
-                drop(queues);
+            if !needs_top_refresh && state.update_revision().load(Ordering::Acquire) != revision {
                 needs_top_refresh = true;
                 continue;
             }
 
             if metrics_exit_push.unpushed_tasks > 0 {
-                drop(queues);
                 metrics::push_worker_metrics();
                 metrics_exit_push.unpushed_tasks = 0;
-                queues = state.queues.lock().expect(NEVER_POISONED);
             }
 
-            // The fixture hook can block, so invoke it without the queue predicate mutex.
+            // This hook and metric publication can both call back into pool code, so neither
+            // runs while a queue or parking lock is held.
             #[cfg(test)]
             if let Some(before_wait) = state.before_wait.get() {
-                drop(queues);
                 before_wait(worker_index, revision);
-                queues = state.queues.lock().expect(NEVER_POISONED);
             }
 
-            loop {
-                // Recheck every predicate through the same mutex used by admission and
-                // shutdown before sleeping. Condvar::wait atomically releases that guard
-                // and registers the waiter, closing the otherwise-missed-notification gap.
-                if state.shutdown_flag.load(Ordering::Acquire) {
-                    drop(queues);
-                    break Ok(IterationResult::Shutdown);
-                }
-                if state.update_revision.load(Ordering::Acquire) != revision {
-                    drop(queues);
-                    break Ok(IterationResult::WaitingForWork);
-                }
-                if let Some(queued) = queues.pop() {
-                    drop(queues);
-                    break WorkerCore::run_dequeued_with_worker(
-                        queued,
-                        Some(runtime),
-                        WorkerEvent::new(runtime.pool_name(), group_id),
-                        || refresh_update(state, &mut revision, update).is_continue(),
-                        |failures| match runtime.reserve_callback_failure(failures) {
-                            Ok(reservation) => (ExecutionPublication::Reserved(reservation), true),
-                            Err(failures) => (ExecutionPublication::Secondary(failures), false),
-                        },
-                    );
-                }
-                queues.waiting_workers = queues
-                    .waiting_workers
-                    .checked_add(1)
-                    .expect("worker count cannot exceed addressable workers");
-                queues = state.wake_condvar.wait(queues).expect(NEVER_POISONED);
-                queues.waiting_workers = queues
-                    .waiting_workers
-                    .checked_sub(1)
-                    .expect("every completed wait follows one waiting-worker increment");
+            match state.park_until_work_or_event(&park_slot, revision) {
+                ParkOutcome::Shutdown => Ok(IterationResult::Shutdown),
+                ParkOutcome::CheckWork => Ok(IterationResult::WaitingForWork),
             }
         };
         let outcome = match outcome {
@@ -201,11 +169,11 @@ fn refresh_update(
     update: &mut Option<Box<dyn FnMut() + Send>>,
 ) -> ControlFlow<()> {
     loop {
-        if state.shutdown_flag.load(Ordering::Acquire) {
+        if state.shutdown_flag().load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
 
-        let latest = state.update_revision.load(Ordering::Acquire);
+        let latest = state.update_revision().load(Ordering::Acquire);
         if latest == *revision {
             return ControlFlow::Continue(());
         }
@@ -253,8 +221,8 @@ mod tests {
                 observed: Arc::clone(&observed),
             },
         );
-        state.queues.lock().unwrap().push(task, false);
-        state.update_revision.store(1, Ordering::Release);
+        state.test_push(0, task, false);
+        state.update_revision().store(1, Ordering::Release);
 
         let mut revision = 0;
         let mut calls = 0_u8;
@@ -266,12 +234,12 @@ mod tests {
                     .checked_add(1)
                     .expect("the test publishes only one nested update");
                 if calls == 1 {
-                    state.update_revision.fetch_add(1, Ordering::Release);
+                    state.update_revision().fetch_add(1, Ordering::Release);
                 }
                 applied.store(calls.into(), Ordering::Release);
             }
         }));
-        let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
+        let core = WorkerCore::new(&state);
         let runtime = PoolRuntime::new(
             0,
             "updates".to_string(),
@@ -308,7 +276,8 @@ mod tests {
         let observed = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let slot = crate::alloc_uninit_task_slot();
-        state.queues.lock().unwrap().push(
+        state.test_push(
+            0,
             init_task(
                 slot,
                 ObserveUpdate {
@@ -318,7 +287,7 @@ mod tests {
             ),
             false,
         );
-        state.update_revision.store(1, Ordering::Release);
+        state.update_revision().store(1, Ordering::Release);
 
         let mut revision = 0;
         let mut update: Option<Box<dyn FnMut() + Send>> = Some(Box::new({
@@ -327,11 +296,11 @@ mod tests {
             let calls = Arc::clone(&calls);
             move || {
                 calls.fetch_add(1, Ordering::Release);
-                state.update_revision.fetch_add(1, Ordering::Release);
+                state.update_revision().fetch_add(1, Ordering::Release);
                 runtime.stop_workers();
             }
         }));
-        let core = WorkerCore::new(&state.queues, &state.shutdown_flag);
+        let core = WorkerCore::new(&state);
 
         let outcome = core
             .run_one_iteration_with(

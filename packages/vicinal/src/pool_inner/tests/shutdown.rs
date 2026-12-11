@@ -21,7 +21,7 @@ use super::helpers::{
 use crate::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use crate::{BuiltInWorkerPolicy, JoinHandle, Pool, Scheduler};
+use crate::{BuiltInWorkerPolicy, JoinHandle, Pool, Scheduler, ShardScanCursor};
 
 /// Records whether submissions after shutdown reach custom policy selection.
 #[derive(Debug)]
@@ -136,11 +136,9 @@ fn completion_waker_can_drop_handles_and_submit() {
         if cancel {
             drop(pool);
         } else {
+            let mut cursor = ShardScanCursor::new(0);
             let mut task = state
-                .queues
-                .lock()
-                .unwrap()
-                .pop()
+                .try_pop(&mut cursor)
                 .expect("the task remains queued")
                 .0;
             task.as_pin_mut().call(
@@ -196,7 +194,7 @@ fn shutdown_racing_enqueue_drops_outside_locks() {
         let group = group.clone();
         move || {
             let state = group.state();
-            drop(state.queues.try_lock().unwrap());
+            assert!(state.try_lock_all_shards());
             drop(crate::alloc_uninit_task_slot::<NoopTask>());
             drop(inner.worker_handles.try_lock().unwrap());
             dropped.fetch_add(1, Ordering::Relaxed);
@@ -207,7 +205,7 @@ fn shutdown_racing_enqueue_drops_outside_locks() {
     inner.enqueue(state, task, false);
 
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    assert!(state.queues.lock().unwrap().is_empty());
+    assert!(state.test_queue_is_empty());
 }
 
 /// An urgent capture's destructor failure must not prevent normal-queue resource release.
@@ -221,9 +219,10 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
         .unwrap();
     let group = policy.group();
     let state = group.state();
-    state.queues.lock().unwrap().push(probe(|| panic!()), true);
+    state.test_push(0, probe(|| panic!()), true);
     let dropped = Arc::new(AtomicUsize::new(0));
-    state.queues.lock().unwrap().push(
+    state.test_push(
+        0,
         probe({
             let dropped = Arc::clone(&dropped);
             move || {
@@ -236,7 +235,7 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
     drop(pool);
 
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    assert!(state.queues.lock().unwrap().is_empty());
+    assert!(state.test_queue_is_empty());
 }
 
 /// Secondary cleanup panics do not replace the first failure retained for schedulers.
@@ -259,14 +258,12 @@ fn shutdown_retains_the_first_cleanup_failure() {
     let inner = Arc::clone(&pool.inner);
     let scheduler = pool.scheduler();
     let before = crate::current_thread_task_pool_len();
-    {
-        let mut queues = state.queues.lock().unwrap();
-        queues.push(probe(|| panic::panic_any(FirstFailure)), true);
-        queues.push(probe(|| panic::panic_any(SecondFailure)), true);
-    }
+    state.test_push(0, probe(|| panic::panic_any(FirstFailure)), true);
+    state.test_push(0, probe(|| panic::panic_any(SecondFailure)), true);
 
     let dropped = Arc::new(AtomicUsize::new(0));
-    state.queues.lock().unwrap().push(
+    state.test_push(
+        0,
         probe({
             let dropped = Arc::clone(&dropped);
             move || {
@@ -464,7 +461,7 @@ fn system_post_shutdown_submissions_do_not_expand_or_restart() {
         assert_retained_scheduler(&scheduler);
 
         let state = inner.groups.sole_state();
-        assert!(state.queues.lock().unwrap().is_empty());
+        assert!(state.test_queue_is_empty());
         assert_eq!(inner.runtime.active_workers(), 0);
         assert_eq!(inner.groups.len(), 1);
     });

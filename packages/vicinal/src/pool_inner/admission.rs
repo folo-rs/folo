@@ -5,6 +5,7 @@ use std::any::Any;
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::thread::JoinHandle as ThreadJoinHandle;
 
@@ -149,13 +150,22 @@ impl PoolInner {
     ) -> Result<AdmissionOutcome, SubmissionFailure> {
         let mut task = Some(task);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let mut queues = state.queues.lock().expect(NEVER_POISONED);
+            let shard_index = state.producer_shard();
+            let shard = state.shard(shard_index);
+            let mut queues = shard.queues.lock().expect(NEVER_POISONED);
 
             if self.runtime.is_poisoned() {
                 drop(queues);
                 panic!("worker pool is poisoned");
             }
-            if self.runtime.is_shutdown() {
+            // SeqCst observes shutdown before the queue insertion decision and orders the
+            // subsequent poison recheck with terminal publication.
+            if queues.closed
+                || self.runtime.is_shutdown()
+                || state.shutdown_flag().load(Ordering::SeqCst)
+            {
+                drop(queues);
+                assert!(!self.runtime.is_poisoned(), "worker pool is poisoned");
                 return AdmissionOutcome::RejectedByShutdown;
             }
 
@@ -168,14 +178,10 @@ impl PoolInner {
             if TRACK_ADMISSION {
                 prepared.as_pin_mut().mark_admitted();
             }
-            queues.push(prepared, urgent);
-            let should_notify = queues.waiting_workers > 0;
-            // Keep the queue locked until the observation is published so a worker cannot
-            // finish an admitted task before inspection can record the admission.
+            state.push_to_locked_shard(shard_index, &mut queues, prepared, urgent);
             drop(queues);
-            if should_notify {
-                state.wake_condvar.notify_one();
-            }
+
+            state.notify_after_enqueue(shard_index);
             #[cfg(test)]
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();

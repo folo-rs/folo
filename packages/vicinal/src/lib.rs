@@ -219,7 +219,7 @@ pub(crate) use worker::BindingReservation;
 pub(crate) use worker_core::*;
 #[cfg(test)]
 pub(crate) use worker_group::WorkerEntry;
-pub(crate) use worker_group::WorkerGroupState;
+pub(crate) use worker_group::{ParkOutcome, ShardScanCursor, WorkerGroupState};
 
 #[cfg(test)]
 ::testing::set_allocator!();
