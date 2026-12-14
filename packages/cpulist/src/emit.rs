@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::num::NonZero;
+use std::ops::ControlFlow;
 
-use itertools::{FoldWhile, Itertools};
+use itertools::Itertools;
 use new_zealand::nz;
 
 use crate::Item;
@@ -36,7 +37,7 @@ where
     while !remaining.is_empty() {
         let group = remaining
             .iter()
-            .fold_while(None, |acc: Option<(Item, NonZero<Item>)>, p: &Item| {
+            .try_fold(None, |acc: Option<(Item, NonZero<Item>)>, p: &Item| {
                 if let Some((start, len)) = acc {
                     let expected_next_p = start.checked_add(len.get())
                         .expect("overflow impossible unless we iterate far beyond any realistic processor ID range");
@@ -46,20 +47,21 @@ where
                             .expect("overflow impossible unless we iterate far beyond any realistic processor ID range");
 
                         // This item is part of the current group.
-                        FoldWhile::Continue(Some((start, new_len)))
+                        ControlFlow::Continue(Some((start, new_len)))
                     } else {
                         // This item is not part of the current group.
-                        FoldWhile::Done(Some((start, len)))
+                        ControlFlow::Break(Some((start, len)))
                     }
                 } else {
                     // Start a new group.
-                    FoldWhile::Continue(Some((*p, nz!(1))))
+                    ControlFlow::Continue(Some((*p, nz!(1))))
                 }
             });
 
-        let (start, len) = group
-            .into_inner()
-            .expect("this must be Some if we still have remaining items");
+        let (start, len) = match group {
+            ControlFlow::Continue(group) | ControlFlow::Break(group) => group,
+        }
+        .expect("this must be Some if we still have remaining items");
 
         groups.push((start, len));
 
