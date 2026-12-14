@@ -127,8 +127,8 @@ rustup, installed-tool or other environment caches.
 Artifact upload completion, run-artifact discovery and transfer readiness are separate observations
 in GitHub Actions. Every repository-owned same-run download uses
 `.github/actions/artifact-download/action.yml`. It calls `Wait-GitHubRunArtifact` in
-`scripts/workflow/ArtifactVisibility.psm1` to freeze exact IDs and names, then lets the pinned
-official `actions/download-artifact` transfer and extract them into isolated staging.
+`scripts/workflow/ArtifactVisibility.psm1` to freeze exact IDs and names, then lets the official
+`actions/download-artifact` v8 release transfer and extract them into isolated staging.
 
 The helper supports artifact ID, exact name and wildcard-pattern selectors. Pattern consumers
 state the complete producer count, and the helper counts distinct artifact names so duplicate
@@ -168,7 +168,9 @@ a job-level `uses:` reference. The action repository provides the following shar
 | `bench-history-backfill.yml` | `.github/workflows/backfill.yml` |
 
 These shared workflows own preparation and collection; history and PR also own analysis,
-report artifacts and GitHub publication. Backfill only writes measurements to configured storage.
+report artifacts and GitHub publication. Backfill writes measurements to configured storage
+and retains collection completion artifacts and an Actions result card, but performs no benchmark
+analysis or publication.
 Their jobs invoke the repository's root **composite action**, a bundle of steps
 used through a step-level `uses:` reference. It installs and invokes `cargo-bench-history`
 for measurements and analysis, and `cargo-bench-history-github` (the **companion**) for
@@ -204,9 +206,10 @@ payloads even when append-only persistence skips existing history. Artifacts con
 that receipt. The source-built history, PR and caller-canary workflows pin the matching
 snapshot-capable action adapter; backfill retains its independent collection-only contract.
 
-Analysis downloads through the REST run-artifacts endpoint so surviving older-attempt
-artifacts remain visible. Rust reconciles receipts with each platform's latest job attempt,
-then writes the selected snapshots for exact-current analysis. It
+Analysis uses producer-aware preflight through the shared artifact-download action to freeze
+the current collection receipts while retaining valid artifacts from producer jobs that did
+not rerun. It then transfers and verifies those exact selections. Rust reconciles receipts with
+each platform's latest job attempt, then writes the selected snapshots for exact-current analysis. It
 rejects missing, conflicting or mismatched evidence instead of silently narrowing success.
 Collection artifacts are outside the persisted history cache.
 Artifact downloads pass the ambient GitHub token, repository and run ID explicitly with
@@ -288,7 +291,7 @@ The matrix checks out the resolved `to` commit with full history, while configur
 setup hook and source installation remain invocation-owned. The core tool validates and traverses
 the inclusive first-parent range, preserving the selected project directory in its worktrees.
 
-Folo pins the released v2 reusable workflow to an immutable commit and passes
+Folo selects the maintained v3 reusable workflow at `@v3.0.16` and passes
 `install-method: path`, `source-path: .`, shared exclusions, all features and the shared
 repetition count and compiler stability flags. Fixed skip-existing behavior makes each platform
 resumable. `max-commits: '1'` reaches the core as an attempt budget after existing-result
@@ -297,12 +300,13 @@ matches [observed nightly capacity](design.md#nightly-history-backfill), not a h
 Each attempted commit retains its full repetitions, storage and flush/cleanup; the final log
 summary distinguishes stored, existing, empty, failed and deferred work.
 
-The caller omits `ignore-errors`, retaining its strict false default. The v2 workflow has no
+The caller omits `ignore-errors`, retaining its strict false default. The v3 workflow has no
 whole-job failure-suppression input or job-level `continue-on-error`. Its matrix keeps
 `fail-fast: false` and the six-hour exceptional watchdog; genuine failures and timeout remain
 unsuccessful job conclusions rather than successful bounded completion.
 
-Backfill creates no receipts, analysis job, report artifacts, publication sink or public outputs.
+Backfill creates collection completion evidence and an Actions result card. It creates no
+benchmark analysis job, benchmark report artifacts, publication sink or public outputs.
 Shared run/work concurrency prefixes differ from Folo's caller group; non-cancelling
 `queue: max` project/platform queues serialize aliases of the same configured storage project
 without deduplicating invocations by event or SHA.
@@ -396,7 +400,8 @@ targets at the frozen endpoint. It checks the expected project and requires both
 endpoints as clean stored commits in one comparable partition for every target. Additional
 machine partitions and older runs cannot substitute for the selected range. The listing is
 retained as test evidence even when its verification assertions fail;
-it is not an output of the reusable backfill workflow, which has no analysis or report phase.
+it is distinct from the reusable backfill workflow's collection evidence and Actions result card.
+The reusable workflow has no benchmark analysis or report phase.
 The verifier does not manufacture a workflow verdict or require a judged-clean analysis outcome.
 `Assert-BackfillCanary.ps1` owns the query and assertions under script analysis.
 `BackfillCanary.Tests.ps1` invokes that script with mocked Cargo output to exercise
@@ -410,7 +415,7 @@ An additional Linux rolling call supplies zero minimum age and a sub-second look
 selecting only the event head through the quiet-window fallback. Its isolated project and
 endpoint query establish actual stored results independently of the explicit-range call.
 A separate no-eligible call uses an age older than all repository history; job evidence must
-show successful preparation and no executed backfill matrix. Neither scenario copies the
+show successful preparation and v3 `result` completion with no executed backfill matrix. Neither scenario copies the
 planner into the caller. Frozen-clock tests own exact cutoff and calendar assertions.
 The no-work verifier matches the complete nested job-name segment, so Standard and Deep caller
 prefixes do not hide executed work or substitute an unrelated preparation job.
@@ -419,7 +424,7 @@ by that path; it must not compete with rolling collection for the same pending-r
 
 The reusable canary's always-run `result` job requires success from every configuration, storage,
 collection, backfill and verification job. Only the inner no-eligible backfill matrix may skip;
-its preparation and no-work verification must succeed. Missing, failed, cancelled or unexpectedly
+its preparation, `result` job and no-work verification must succeed. Missing, failed, cancelled or unexpectedly
 skipped contract jobs fail the reusable call and the Standard fan-in.
 
 Invalid input, failed collection, stale attempts and lifecycle mutation cases remain covered

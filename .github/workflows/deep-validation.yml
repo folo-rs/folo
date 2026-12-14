@@ -91,7 +91,7 @@ jobs:
         # Setup failures have job logs but may never reach the summary-writing check.
         # Ref: .github/workflows/implementation.md#failure-reporting.
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: scheduled-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
           path: ${{ runner.temp }}/${{ env.SCHEDULED_OUTPUT_NAME }}
@@ -330,7 +330,7 @@ jobs:
           ./scripts/scheduled/Invoke-ScheduledReport.ps1
       - name: Preserve reporting diagnostics
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: scheduled-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: .scheduled-report
