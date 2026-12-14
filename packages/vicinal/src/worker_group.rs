@@ -1238,6 +1238,15 @@ impl WorkerGroupState {
         debug_assert_ne!(candidates, 0);
         while let Some(mask_to_scan) = NonZero::new(candidates) {
             let shard = pick_shard(mask_to_scan, start);
+            debug_assert!(
+                shard < SHARD_COUNT,
+                "pick_shard must select a valid shard index"
+            );
+            debug_assert_ne!(
+                mask_to_scan.get() & (1_u64 << shard),
+                0,
+                "pick_shard must select a bit set in the candidate mask so scanning makes progress"
+            );
             let has_other_candidates =
                 (mask_to_scan.get() & mask_to_scan.get().wrapping_sub(1)) != 0;
             let outcome = if has_other_candidates {
@@ -1718,7 +1727,7 @@ mod tests {
     use std::fmt::{Display, Formatter, Result as FmtResult};
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -2941,37 +2950,19 @@ mod tests {
             let group_id = group.id();
             let state = Arc::clone(&group.state);
 
-            let (sleeping_sender, sleeping) = channel();
             let hold_registration = Arc::new(AtomicBool::new(false));
             let (release_registration_sender, release_registration) = channel();
             let release_registration = Mutex::new(release_registration);
-            let phase2_revision = Arc::new(AtomicUsize::new(usize::MAX));
             let (phase2_held_sender, phase2_held) = channel();
             assert!(
                 state
                     .after_sleeping_worker_registered
                     .set(Box::new({
                         let hold_registration = Arc::clone(&hold_registration);
-                        let phase2_revision = Arc::clone(&phase2_revision);
-                        let state = Arc::downgrade(&state);
                         move || {
-                            // The test publishes both conditions before broadcasting. Checking the
-                            // revision before consuming the hold prevents an old notification
-                            // from capturing the Phase-2 pause.
-                            let current_revision = state
-                                .upgrade()
-                                .expect("group state remains alive while the worker hook runs")
-                                .update_revision
-                                .load(Ordering::Acquire);
-                            let should_hold = current_revision
-                                == phase2_revision.load(Ordering::Acquire)
-                                && hold_registration.swap(false, Ordering::AcqRel);
-
-                            if should_hold {
+                            if hold_registration.swap(false, Ordering::AcqRel) {
                                 phase2_held_sender.send(()).unwrap();
                                 release_registration.lock().unwrap().recv().unwrap();
-                            } else {
-                                sleeping_sender.send(()).unwrap();
                             }
                         }
                     }))
@@ -2979,6 +2970,8 @@ mod tests {
             );
 
             let (first_task_started_sender, first_task_started) = channel();
+            let (spare_worker_busy_sender, spare_worker_busy) = channel();
+            let (release_spare_worker_sender, release_spare_worker) = channel();
             let (second_task_started_sender, second_task_started) = channel();
             let (completed_sender, completed) = channel();
 
@@ -3013,12 +3006,6 @@ mod tests {
                 }
                 drop(completed_sender);
 
-                for _ in 0..WORKERS {
-                    sleeping.recv().unwrap();
-                }
-
-                // Phase 1 finishes the first admission and confirms its task is running while the
-                // task body waits for the second callback.
                 pool.inner.enqueue(
                     &state,
                     callback_task(move || {
@@ -3027,18 +3014,19 @@ mod tests {
                     }),
                     false,
                 );
+                pool.inner.enqueue(
+                    &state,
+                    callback_task(move || {
+                        spare_worker_busy_sender.send(()).unwrap();
+                        release_spare_worker.recv().unwrap();
+                    }),
+                    false,
+                );
                 first_task_started.recv().unwrap();
+                spare_worker_busy.recv().unwrap();
 
-                // Phase 2 makes the other worker re-register after the broadcast, then holds it
-                // between publishing its sleeping bit and the worker's dequeue recheck.
-                let new_revision = state
-                    .update_revision
-                    .load(Ordering::Acquire)
-                    .wrapping_add(1);
-                phase2_revision.store(new_revision, Ordering::Release);
                 hold_registration.store(true, Ordering::Release);
-                state.update_revision.fetch_add(1, Ordering::SeqCst);
-                state.notify_all_waiters();
+                release_spare_worker_sender.send(()).unwrap();
                 phase2_held.recv().unwrap();
 
                 let sleeping_mask = state
@@ -3065,6 +3053,7 @@ mod tests {
                 });
 
                 release_registration_sender.send(()).unwrap();
+                completed.recv().unwrap();
                 completed.recv().unwrap();
                 completed.recv().unwrap();
                 state.signal_shutdown();

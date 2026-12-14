@@ -31,14 +31,17 @@ admission or execution because the pass is not an atomic snapshot across shards.
 not acquire queue locks, so the sample can expose the policy-provided description to caller
 formatting code without queue-state synchronization.
 
-Every group eagerly owns 64 shards in one `Box<[CachePadded<QueueShard>]>`. Each shard stores urgent
-and regular queues, its closed flag and its cumulative admission count behind one mutex. It
-separately publishes lock-free lengths and admission counters for observational inspection.
-Atomic 64-bit non-empty masks identify work-bearing shards without scanning all queues. Workers use
-the masks to find work without locking empty shards, and `queue_len()` uses them for current
-backlog lookup. Group inspection independently reads the published atomic counters across all
-shards without taking queue locks. That multi-shard pass is approximate during concurrent activity
-because it is not one atomic snapshot.
+Every group eagerly owns 64 shards in one `Box<[CachePadded<QueueShard>]>`. Each shard stores its
+urgent and regular queues behind one mutex. Its atomic queue lengths and cumulative atomic
+admission counter are updated under that mutex and read lock-free for observational inspection.
+Shutdown publishes the group-wide atomic shutdown flag, then acquires and releases every shard's
+mutex as a barrier. This ensures in-flight admissions finish before shutdown draining, while later
+admissions observe shutdown under the shard lock. Atomic 64-bit non-empty masks identify
+work-bearing shards without scanning all queues. Workers use the masks to find work without
+locking empty shards, and `queue_len()` uses them for current backlog lookup. Group inspection
+independently reads the published atomic counters across all shards without taking queue locks.
+That multi-shard pass is approximate during concurrent activity because it is not one atomic
+snapshot.
 
 Sharding spreads lock traffic across independent queues. Dequeue scans use `try_lock` to skip
 contended shards while other advertised shards remain, reducing mutex convoying, and block only for

@@ -175,11 +175,12 @@ Construction waits for failure reporting to finish even if the publisher is a po
 that never ran a worker. Submissions never wait for reporting: a callback can itself submit.
 
 Shutdown closes admission, signals every registered group, drains queues and waits for
-participating workers. Each group publishes its shutdown flag, closes every shard under its own
-queue lock, then broadcasts to parked workers. Enqueue checks the runtime and group shutdown
-state while holding its selected queue lock. A group created by a retained scheduler after clean
-shutdown is terminal and
-cannot start workers or retain work. Poisoned pools reject group creation entirely.
+participating workers. Each group publishes its group-wide shutdown flag, then acquires and
+releases every shard's queue lock as a barrier. This lets in-flight admissions finish and makes
+subsequent admissions observe shutdown under their shard lock before the group broadcasts to
+parked workers. Enqueue checks the runtime and group shutdown state while holding its selected
+queue lock. A group created by a retained scheduler after clean shutdown is terminal and cannot
+start workers or retain work. Poisoned pools reject group creation entirely.
 Draining pops tasks under the queue lock and destroys them outside it; reentrant callbacks
 observe the terminal pool state. A cleanup panic can itself be the first cause of poisoning.
 The drain races normally with workers: a worker may dequeue a task before its group observes the
