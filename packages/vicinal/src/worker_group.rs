@@ -11,6 +11,8 @@ use std::io;
 use std::iter::repeat_with;
 use std::num::NonZero;
 use std::ops::{ControlFlow, Deref, DerefMut};
+#[cfg(test)]
+use std::panic::resume_unwind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -203,7 +205,7 @@ impl WorkerGroup {
         );
     }
 
-    /// Estimates the combined urgent and regular backlog across this group's shards.
+    /// Returns an observation that estimates the group's combined urgent and regular backlog.
     ///
     /// This approximate observation may not correspond to any single instant during the call.
     /// It is for policy decisions, not a reservation. Tasks and policy callbacks may change the
@@ -721,7 +723,7 @@ pub(crate) struct QueueShard {
     pub(crate) queues: Mutex<ShardQueues>,
     pub(crate) regular_len: AtomicUsize,
     pub(crate) urgent_len: AtomicUsize,
-    /// Counts admitted tasks with wrapping arithmetic, preserving the prior counter semantics.
+    /// Counts admitted tasks with wrapping arithmetic.
     pub(crate) admitted_tasks: AtomicU64,
 }
 
@@ -737,7 +739,7 @@ impl QueueShard {
     }
 }
 
-/// Matches the atomic mask width used for one lock-free parking block.
+/// Width of the atomic sleeper mask in each parking block.
 const PARK_BLOCK_SLOTS: usize = 64;
 /// Explains why a published sleeping bit always has a registered thread handle.
 const REGISTERED_SLEEPER_HANDLE: &str =
@@ -1350,14 +1352,19 @@ impl WorkerGroupState {
         }
 
         #[cfg(test)]
-        if let Some(before_dequeue) = self.before_regular_dequeue.get() {
-            before_dequeue();
+        if let Some(before_dequeue) = self.before_regular_dequeue.get()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                before_dequeue();
+            }))
+        {
+            drop(queues);
+            resume_unwind(payload);
         }
 
         // A producer on another shard may have published urgent work after this worker selected a
         // regular shard. Retry urgent selection so a later regular admission cannot overtake it.
         // Acquire pairs with the producer's Release publication of the non-empty mask.
-        if self.urgent_non_empty.load(Ordering::Acquire) != 0 {
+        if NonZero::new(self.urgent_non_empty.load(Ordering::Acquire)).is_some() {
             return ShardPopOutcome::UrgentPreempted;
         }
 
@@ -1528,14 +1535,13 @@ impl WorkerGroupState {
         }
 
         loop {
-            // SeqCst closes the lost-wakeup gap. Sleeper registration publishes the block bound
-            // with `published_blocks.fetch_max` and its eligibility with
-            // `sleeping_mask.fetch_or`. An empty-to-nonempty admission publishes the occupancy bit
-            // with a transition-only SeqCst fetch-or; an append relies on the existing bit. Every
-            // successful enqueue still probes the sleeper mask after unlocking and attempts a
-            // wake-one claim. The worker's final SeqCst poll therefore observes either the
-            // admission or the sleeper claim. Policy updates and shutdown instead swap every
-            // sleeping mask separately from enqueue's wake-one probe.
+            // A notifier publishes work, a policy update or shutdown with SeqCst ordering before
+            // scanning sleeper masks with the same ordering. This worker sets its sleeping bit
+            // with SeqCst ordering before its final SeqCst poll for any of those events. The final
+            // poll can observe the event and skip `thread::park()`; it does not inspect claims on
+            // sleeping bits. If a notifier claims this sleeping bit instead, that claimant calls
+            // `unpark()` to supply the wake token. The token wakes an already-parked worker or is
+            // consumed immediately when this worker next calls `thread::park()`.
             park_slot
                 .block
                 .sleeping_mask
@@ -1930,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn try_pop_skips_contended_regular_and_urgent_shards() {
+    fn pop_skips_contended_regular_and_urgent_shards() {
         with_watchdog(|| {
             let regular = WorkerGroupState::new("regular-contention");
             assert!(
@@ -1994,21 +2000,37 @@ mod tests {
 
     #[test]
     fn urgent_cross_shard_preempts_multi_shard_regular_scan() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum RecheckEvent {
+            AtRecheck,
+            PopperExited,
+        }
+
+        /// Notifies the test if the popper exits before reaching the rendezvous hook.
+        struct NotifyOnExit(Sender<RecheckEvent>);
+
+        impl Drop for NotifyOnExit {
+            fn drop(&mut self) {
+                _ = self.0.send(RecheckEvent::PopperExited);
+            }
+        }
+
         with_watchdog(|| {
             let state = Arc::new(WorkerGroupState::new("multi-shard-priority"));
             state.test_push(0, test_task(), false);
             state.test_push(1, test_task(), false);
 
-            let (at_recheck_sender, at_recheck) = channel();
+            let (event_sender, events) = channel();
             let (release_sender, release) = channel();
             let release = Mutex::new(release);
             let paused = AtomicBool::new(false);
+            let hook_event_sender = event_sender.clone();
             assert!(
                 state
                     .before_regular_dequeue
                     .set(Box::new(move || {
                         if !paused.swap(true, Ordering::AcqRel) {
-                            at_recheck_sender.send(()).unwrap();
+                            hook_event_sender.send(RecheckEvent::AtRecheck).unwrap();
                             release.lock().unwrap().recv().unwrap();
                         }
                     }))
@@ -2016,19 +2038,25 @@ mod tests {
             );
 
             thread::scope(|scope| {
+                let release_sender = release_sender;
                 let worker = scope.spawn({
                     let state = Arc::clone(&state);
                     move || {
+                        let notify_on_exit = NotifyOnExit(event_sender);
                         let mut cursor = ShardScanCursor::new(0);
-                        state.pop(&mut cursor).unwrap()
+                        let popped = state.pop(&mut cursor).unwrap();
+                        drop(notify_on_exit);
+                        popped
                     }
                 });
 
-                at_recheck.recv().unwrap();
+                let event = events.recv().unwrap();
                 state.test_push(2, test_task(), true);
                 release_sender.send(()).unwrap();
 
-                let (task, is_urgent) = worker.join().unwrap();
+                let popped = worker.join();
+                assert_eq!(event, RecheckEvent::AtRecheck);
+                let (task, is_urgent) = popped.unwrap();
                 drop(task);
                 assert!(is_urgent);
             });
@@ -2036,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn try_pop_blocks_when_all_advertised_shards_are_contended() {
+    fn pop_blocks_when_all_advertised_shards_are_contended() {
         /// Ensures the waiting test observes failure if the popper unwinds early.
         struct NotifyOnExit(Sender<Option<usize>>);
 
@@ -2128,22 +2156,38 @@ mod tests {
     }
 
     #[test]
-    fn urgent_cross_shard_precedes_regular() {
+    fn urgent_cross_shard_preempts_regular_dequeue_on_same_shard() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum RecheckEvent {
+            AtRecheck,
+            PopperExited,
+        }
+
+        /// Notifies the test if the popper exits before reaching the rendezvous hook.
+        struct NotifyOnExit(Sender<RecheckEvent>);
+
+        impl Drop for NotifyOnExit {
+            fn drop(&mut self) {
+                _ = self.0.send(RecheckEvent::PopperExited);
+            }
+        }
+
         with_watchdog(|| {
             let state = Arc::new(WorkerGroupState::new("priority"));
 
             state.test_push(0, test_task(), false);
 
-            let (at_recheck_sender, at_recheck) = channel();
+            let (event_sender, events) = channel();
             let (release_sender, release) = channel();
             let release = Mutex::new(release);
             let paused = AtomicBool::new(false);
+            let hook_event_sender = event_sender.clone();
             assert!(
                 state
                     .before_regular_dequeue
                     .set(Box::new(move || {
                         if !paused.swap(true, Ordering::AcqRel) {
-                            at_recheck_sender.send(()).unwrap();
+                            hook_event_sender.send(RecheckEvent::AtRecheck).unwrap();
                             release.lock().unwrap().recv().unwrap();
                         }
                     }))
@@ -2151,19 +2195,25 @@ mod tests {
             );
 
             thread::scope(|scope| {
+                let release_sender = release_sender;
                 let worker = scope.spawn({
                     let state = Arc::clone(&state);
                     move || {
+                        let notify_on_exit = NotifyOnExit(event_sender);
                         let mut cursor = ShardScanCursor::new(0);
-                        state.pop(&mut cursor).unwrap()
+                        let popped = state.pop(&mut cursor).unwrap();
+                        drop(notify_on_exit);
+                        popped
                     }
                 });
 
-                at_recheck.recv().unwrap();
+                let event = events.recv().unwrap();
                 state.test_push(1, test_task(), true);
                 release_sender.send(()).unwrap();
 
-                let (_, urgent) = worker.join().unwrap();
+                let popped = worker.join();
+                assert_eq!(event, RecheckEvent::AtRecheck);
+                let (_, urgent) = popped.unwrap();
                 assert!(urgent);
             });
 
@@ -2573,8 +2623,15 @@ mod tests {
                 for _ in 0..WORKERS {
                     sleeping.recv().unwrap();
                 }
-                state.update_revision.fetch_add(1, Ordering::SeqCst);
-                state.notify_all_waiters();
+                let updater = scope.spawn({
+                    let group = &group;
+                    move || group.enqueue_update()
+                });
+                updater.join().unwrap();
+                if state.update_revision().load(Ordering::Acquire) == 0 {
+                    state.signal_shutdown();
+                    panic!("enqueue_update did not publish a policy-update revision");
+                }
                 for _ in 0..WORKERS {
                     updated.recv().unwrap();
                 }
@@ -2797,19 +2854,23 @@ mod tests {
                         }
                     });
                 }
-                scope.spawn({
-                    let state = Arc::clone(&state);
+                let updater = scope.spawn({
+                    let group = &group;
                     let start = Arc::clone(&start);
                     move || {
                         start.wait();
                         for _ in 0..UPDATES {
-                            state.update_revision.fetch_add(1, Ordering::SeqCst);
-                            state.notify_all_waiters();
+                            group.enqueue_update();
                             thread::yield_now();
                         }
                     }
                 });
                 start.wait();
+                updater.join().unwrap();
+                if state.update_revision().load(Ordering::Acquire) == 0 {
+                    state.signal_shutdown();
+                    panic!("enqueue_update did not publish a policy-update revision");
+                }
                 for _ in 0..PRODUCERS.checked_mul(TASKS_PER_PRODUCER).unwrap() {
                     completed.recv().unwrap();
                 }

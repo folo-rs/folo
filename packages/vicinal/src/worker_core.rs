@@ -21,7 +21,7 @@ pub(crate) struct WorkerCore<'a> {
     #[cfg(test)]
     state: &'a WorkerGroupState,
     #[cfg(not(test))]
-    /// Retains the queue borrow even though production iterations receive the popped task directly.
+    /// Ties the worker core to the borrowed `WorkerGroupState` lifetime.
     lifetime: std::marker::PhantomData<&'a WorkerGroupState>,
 }
 

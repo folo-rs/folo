@@ -59,8 +59,8 @@ Binding-time worker reservations and their readiness boundary follow the rules i
 [Eager construction](construction-and-initialization.md#eager-construction).
 
 A policy may retain a `WorkerGroup` handle and inspect its participating worker count with the
-instantaneous `worker_count()` observation or its combined urgent/regular backlog with
-`queue_len()`. The latter reads an approximate backlog estimate across all shards. During
+instantaneous `worker_count()` observation. `queue_len()` estimates the group's combined urgent
+and regular backlog across all shards. During
 concurrent activity, the estimate may not correspond to any single instant during the call.
 These observations are not reservations. Selection runs before the incoming task is admitted,
 so `queue_len()` does not include that task. The stand-alone `vicinal_growing_pool` example uses

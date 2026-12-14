@@ -19,15 +19,17 @@ An empty-to-nonempty transition sets the shard's occupancy bit; an append relies
 bit. Every successful enqueue still attempts to wake a sleeper after releasing the shard lock.
 
 Parking conditionally begins with a bounded spin while a worker rechecks shutdown, policy revision
-and both work bitmasks. The group's advisory `idle_spinning` hint gates that spin. The worker then
-registers in a lock-free 64-bit mask inside its stable parking block. Blocks lazily expand without
-changing existing worker identities. Admission tries to claim at most one advertised sleeper
-and calls `Thread::unpark` only after a successful claim, without taking a queue or parking
-lock. The worker rechecks work, policy updates and shutdown after setting its sleeping bit and
-again after waking. The `SeqCst` block-bound publication, sleeping-bit registration and exit poll
-close the registration-to-wait race. Policy updates and shutdown clear every published block's
-sleeping mask and unpark all claimed workers. Notifiers tolerate out-of-order block
-initialization by skipping unpublished indexed blocks.
+and both work bitmasks. The group's advisory `idle_spinning` hint gates that spin. Reserving a
+worker's stable parking slot stores its `Thread` handle and publishes the one-past-the-highest
+block index for notifier scans. Blocks lazily expand without changing existing worker identities.
+On each wait, the worker sets its sleeping bit with `SeqCst` ordering. Before `thread::park()`, it
+performs one final `SeqCst` poll for work, a policy update or shutdown, skipping park when an event
+is present. A notifier that claims the sleeping bit calls `unpark()` to supply the wake token.
+After waking, the worker rechecks exit conditions with `Acquire` ordering. Admission tries to claim
+at most one advertised sleeper and calls `Thread::unpark` only after a successful claim, without
+taking a queue or parking lock. Policy updates and shutdown clear every published block's sleeping
+mask and unpark all claimed workers. Notifiers tolerate out-of-order block initialization by
+skipping unpublished indexed blocks.
 
 Policy selection happens before queue admission. On a new route the built-in policy serializes
 group creation, publishes its initial policy state and requests the configured threads. It can
@@ -176,9 +178,10 @@ that never ran a worker. Submissions never wait for reporting: a callback can it
 
 Shutdown closes admission, signals every registered group, drains queues and waits for
 participating workers. Each group publishes its group-wide shutdown flag, then acquires and
-releases every shard's queue lock as a barrier. This lets in-flight admissions finish and makes
-subsequent admissions observe shutdown under their shard lock before the group broadcasts to
-parked workers. Enqueue checks the runtime and group shutdown state while holding its selected
+releases every shard's queue lock as a barrier. This per-shard lock pass lets in-flight queue
+insertions settle before the group broadcasts and drains. Any submission that acquires a shard
+after that pass observes shutdown under the lock and cannot insert. Enqueue checks the runtime and
+group shutdown state while holding its selected
 queue lock. A group created by a retained scheduler after clean shutdown is terminal and cannot
 start workers or retain work. Poisoned pools reject group creation entirely.
 Draining pops tasks under the queue lock and destroys them outside it; reentrant callbacks

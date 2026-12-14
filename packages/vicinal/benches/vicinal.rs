@@ -450,13 +450,14 @@ fn serial_handoff(c: &mut Criterion, one_processor: &ProcessorSet) {
     group.finish();
 }
 
-/// Measures parking wake-up costs at the low and high edges of the target worker domain.
+/// Times warmed full-pool batches at the low and high worker counts through joined completion.
 fn parking_scale(c: &mut Criterion) {
     let hardware = SystemHardware::current();
     let every_processor = hardware.processors();
     let mut group = c.benchmark_group("vicinal/spawn/parking_scale");
-    // Waking and rendezvousing 500 workers exceeds the default window with linear sampling's
-    // minimum triangular iteration schedule. Flat sampling retains the full sample count.
+    // The upper-end dispatch and rendezvous case exceeds the default window with linear
+    // sampling's minimum triangular iteration schedule. Flat sampling retains the full sample
+    // count.
     group.sampling_mode(SamplingMode::Flat);
 
     for (name, worker_count) in [("2_workers", nz!(2_u32)), ("500_workers", nz!(500_u32))] {
@@ -1250,11 +1251,11 @@ fn system_scaling(
     group.finish();
 }
 
-/// Measures one submission and a 100-task burst on a warmed shared worker pool.
+/// Measures one submission and a `TASK_BATCH_SIZE` burst on a warmed shared worker pool.
 ///
-/// `single` measures one submission through completion. `batch_100` measures a burst of 100
-/// tasks through joined completion. Both timings may include worker wake-ups on the warmed
-/// shared pool, but the fixtures do not require workers to park before submission.
+/// `single` measures one submission through completion. `batch_100` submits `TASK_BATCH_SIZE`
+/// tasks through joined completion. Both timings may include worker wake-ups on the warmed shared
+/// pool, but the fixtures do not require workers to park before submission.
 fn system_burst(criterion: &mut Criterion, hardware: &SystemHardware) {
     let mut group = criterion.benchmark_group("vicinal/spawn/system_burst");
 

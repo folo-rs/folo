@@ -216,13 +216,26 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
         .unwrap();
     let group = policy.group();
     let state = group.state();
-    state.test_push(0, probe(|| panic!()), true);
+    let drop_order = Arc::new(Mutex::new(Vec::new()));
+    state.test_push(
+        0,
+        probe({
+            let drop_order = Arc::clone(&drop_order);
+            move || {
+                drop_order.lock().unwrap().push("urgent");
+                panic!("injected urgent destructor failure");
+            }
+        }),
+        true,
+    );
     let dropped = Arc::new(AtomicUsize::new(0));
     state.test_push(
         1,
         probe({
             let dropped = Arc::clone(&dropped);
+            let drop_order = Arc::clone(&drop_order);
             move || {
+                drop_order.lock().unwrap().push("regular");
                 dropped.fetch_add(1, Ordering::Relaxed);
             }
         }),
@@ -233,6 +246,7 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
 
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
     assert!(state.test_queue_is_empty());
+    assert_eq!(*drop_order.lock().unwrap(), ["urgent", "regular"]);
 }
 
 /// Secondary cleanup panics do not replace the first failure retained for schedulers.

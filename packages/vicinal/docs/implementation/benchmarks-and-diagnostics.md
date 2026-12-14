@@ -57,14 +57,14 @@ disables idle spinning for both cases because each group selects only one proces
 comparison therefore measures the one-versus-two-worker difference without an idle-spinning
 hint difference.
 
-The `vicinal/spawn/parking_scale` group measures parking behavior at the low and high edges of
-the target two-to-500-worker domain. The `2_workers` case uses two workers and two tasks that
-rendezvous at one barrier. The `500_workers` case uses 500 workers and 500 tasks at one barrier,
-so the barrier ensures that all 500 workers execute in every iteration. It does not require every
-worker to have parked first. Both pools start eagerly on the available processors and complete an
-unmeasured rendezvous before measurement. Each sample reuses one preallocated handle vector,
-covering wake-up, task dispatch and joined completion. Flat sampling keeps the full-domain case
-bounded despite the larger worker rendezvous.
+The `vicinal/spawn/parking_scale` group times warmed full-pool batches at the low and high edges
+of the target two-to-500-worker domain, from submission through joined completion. The
+`2_workers` case uses two workers and two tasks that rendezvous at one barrier. The `500_workers`
+case uses 500 workers and 500 tasks at one barrier, so the barrier ensures that all 500 workers
+execute in every iteration. It does not require every worker to have parked first. Both pools start
+eagerly on the available processors and complete an unmeasured rendezvous before measurement.
+Each sample reuses one preallocated handle vector and includes wakes only when they happen. Flat
+sampling keeps the full-domain case bounded despite the larger worker rendezvous.
 
 ## Built-in policy comparison benchmarks
 
@@ -73,10 +73,12 @@ The `vicinal/policies` Criterion group compares `WorkersPerProcessor`,
 `WorkersPerProcessor` measures both one and two workers per processor to compare per-processor
 worker scaling alongside the regional and system-wide policies. The other policies configure
 worker counts that approximate one worker per processor. `WorkersPerMemoryRegion` uses
-`ceil(processors / regions)` workers per region, which is exact on symmetric topologies but can
-slightly exceed the processor count when regions have different sizes. Each measurement submits
-a fixed task batch, distributed evenly across producers pinned to every processor. Tasks execute
-`simulate_work()`, giving every policy the same deterministic CPU-only workload.
+`ceil(processors / regions)` workers per region. The total is therefore
+`regions × ceil(processors / regions)`. Because the rounded count applies to every region,
+asymmetric processor selections can both over- and under-provision individual regions even when
+the total matches; consider that effect when interpreting cross-policy timings. Each measurement
+submits a fixed task batch, distributed evenly across producers pinned to every processor. Tasks
+execute `simulate_work()`, giving every policy the same deterministic CPU-only workload.
 
 Pool construction, eager worker startup, and the team's unmeasured warmup batch happen outside
 measurement. Producer threads remain pinned across Criterion iterations, so measured time covers

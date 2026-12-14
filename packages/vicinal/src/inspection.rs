@@ -22,10 +22,10 @@ pub(crate) fn inspect_groups(
 
 /// An immutable observation of one captured worker group.
 ///
-/// Numeric values remain fixed after creation, but the sample is not an atomic snapshot across all
-/// fields and groups. The policy owns the description and may change its rendered value
-/// independently; each numeric field aggregated across shards is approximate under concurrent
-/// activity and may combine observations from different instants. Formatting through
+/// Numeric values remain fixed after creation. Under concurrent activity, `regular_queue_len`,
+/// `urgent_queue_len`, and `admitted_tasks` are approximate and may each combine observations from
+/// different instants, while `worker_count` is a separate observation. The policy owns the
+/// description and may change its rendered value independently. Formatting through
 /// [`Self::description`] reads the policy description when the caller invokes [`Display`].
 pub struct GroupSample<'a> {
     id: WorkerGroupId,

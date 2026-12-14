@@ -39,7 +39,10 @@ pub(crate) struct PoolRuntime {
     workers: Mutex<WorkerLifecycle>,
     workers_changed: Condvar,
     #[cfg(test)]
-    /// Runs after a worker updates participation state, before teardown waits for workers again.
+    /// Runs with the participation mutex held immediately before each condition-variable wait.
+    ///
+    /// The teardown caller invokes the hook while workers remain active, including the first wait,
+    /// and may invoke it again without a participation change.
     pub(crate) before_worker_wait:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     // Signals the fixture while a live reservation still holds the builder at the wait.
