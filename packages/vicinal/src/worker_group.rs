@@ -1028,8 +1028,9 @@ pub(crate) struct WorkerGroupState {
     /// Pauses a regular dequeue before checking for urgent work on another shard.
     before_regular_dequeue: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
-    /// Reports immediately before a final shard candidate starts waiting for its mutex.
-    before_blocking_shard_lock: OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    /// Reports the shard index immediately before a final candidate starts waiting for its mutex.
+    before_blocking_shard_lock:
+        OnceLock<Box<dyn Fn(usize) + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     #[cfg(test)]
     /// Runs after the worker sets its sleeping bit, before it rechecks whether it needs to park.
     after_sleeping_worker_registered:
@@ -1254,6 +1255,15 @@ impl WorkerGroupState {
                     TryPopShardOutcome::Locked(outcome) => outcome,
                     TryPopShardOutcome::Contended => {
                         candidates &= !(1_u64 << shard);
+                        debug_assert_eq!(
+                            candidates & (1_u64 << shard),
+                            0,
+                            "skipping a contended shard must remove it from the candidate mask"
+                        );
+                        debug_assert_ne!(
+                            candidates, 0,
+                            "the final advertised shard must block rather than skip as contended"
+                        );
                         continue;
                     }
                 }
@@ -1266,7 +1276,14 @@ impl WorkerGroupState {
                     return Some((shard, task, is_urgent));
                 }
                 ShardPopOutcome::UrgentPreempted => return None,
-                ShardPopOutcome::Empty => candidates &= !(1_u64 << shard),
+                ShardPopOutcome::Empty => {
+                    candidates &= !(1_u64 << shard);
+                    debug_assert_eq!(
+                        candidates & (1_u64 << shard),
+                        0,
+                        "observing an empty shard must remove it from the candidate mask"
+                    );
+                }
             }
         }
 
@@ -1278,7 +1295,7 @@ impl WorkerGroupState {
 
         #[cfg(test)]
         if let Some(before_blocking) = self.before_blocking_shard_lock.get() {
-            before_blocking();
+            before_blocking(index);
         }
 
         let queues = shard.queues.lock().expect(NEVER_POISONED);
@@ -1728,7 +1745,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
@@ -1916,6 +1933,18 @@ mod tests {
     fn try_pop_skips_contended_regular_and_urgent_shards() {
         with_watchdog(|| {
             let regular = WorkerGroupState::new("regular-contention");
+            assert!(
+                regular
+                    .before_blocking_shard_lock
+                    .set(Box::new(|shard| {
+                        assert_ne!(
+                            shard,
+                            0,
+                            "multi-shard pop must skip contended shards instead of blocking"
+                        );
+                    }))
+                    .is_ok()
+            );
             regular.test_push(0, test_task(), false);
             regular.test_push(1, test_task(), false);
             let regular_guard = regular.test_shard_queues(0).lock().expect(NEVER_POISONED);
@@ -1934,6 +1963,18 @@ mod tests {
             drop(regular_guard);
 
             let urgent = WorkerGroupState::new("urgent-contention");
+            assert!(
+                urgent
+                    .before_blocking_shard_lock
+                    .set(Box::new(|shard| {
+                        assert_ne!(
+                            shard,
+                            0,
+                            "multi-shard pop must skip contended shards instead of blocking"
+                        );
+                    }))
+                    .is_ok()
+            );
             urgent.test_push(0, test_task(), true);
             urgent.test_push(1, test_task(), true);
             let urgent_guard = urgent.test_shard_queues(0).lock().expect(NEVER_POISONED);
@@ -1998,6 +2039,15 @@ mod tests {
 
     #[test]
     fn try_pop_blocks_when_all_advertised_shards_are_contended() {
+        /// Ensures the waiting test observes failure if the popper unwinds early.
+        struct NotifyOnExit(Sender<Option<usize>>);
+
+        impl Drop for NotifyOnExit {
+            fn drop(&mut self) {
+                _ = self.0.send(None);
+            }
+        }
+
         with_watchdog(|| {
             let state = Arc::new(WorkerGroupState::new("all-shards-contended"));
             state.test_push(0, test_task(), false);
@@ -2005,12 +2055,13 @@ mod tests {
             let shard_zero = state.test_shard_queues(0).lock().expect(NEVER_POISONED);
             let (contender_ready_sender, contender_ready) = channel();
             let (release_sender, release) = channel();
-            let (blocking_sender, blocking) = channel();
+            let (event_sender, events) = channel();
+            let blocking_event_sender = event_sender.clone();
             assert!(
                 state
                     .before_blocking_shard_lock
-                    .set(Box::new(move || {
-                        blocking_sender.send(()).unwrap();
+                    .set(Box::new(move |shard| {
+                        let _send_result = blocking_event_sender.clone().send(Some(shard));
                     }))
                     .is_ok()
             );
@@ -2031,18 +2082,27 @@ mod tests {
                     let state = Arc::clone(&state);
                     move || {
                         let mut cursor = ShardScanCursor::new(0);
-                        state.pop(&mut cursor).unwrap()
+                        let notify_on_exit = NotifyOnExit(event_sender);
+                        let popped = state.pop(&mut cursor);
+                        drop(notify_on_exit);
+                        popped
                     }
                 });
 
-                blocking.recv().unwrap();
+                let first_event = events.recv().unwrap();
                 release_sender.send(()).unwrap();
-                let (task, is_urgent) = popper.join().unwrap();
+                drop(shard_zero);
+                contender.join().unwrap();
+                let popped = popper.join().unwrap();
+                assert_eq!(
+                    first_event,
+                    Some(1),
+                    "popper must skip contended shard 0 and block on final shard 1"
+                );
+                let (task, is_urgent) = popped.unwrap();
                 drop(task);
                 assert!(!is_urgent);
-                contender.join().unwrap();
             });
-            drop(shard_zero);
         });
     }
 

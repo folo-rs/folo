@@ -455,8 +455,9 @@ fn parking_scale(c: &mut Criterion) {
     let hardware = SystemHardware::current();
     let every_processor = hardware.processors();
     let mut group = c.benchmark_group("vicinal/spawn/parking_scale");
+    // Waking and rendezvousing 500 workers exceeds the default window with linear sampling's
+    // minimum triangular iteration schedule. Flat sampling retains the full sample count.
     group.sampling_mode(SamplingMode::Flat);
-    group.sample_size(20);
 
     for (name, worker_count) in [("2_workers", nz!(2_u32)), ("500_workers", nz!(500_u32))] {
         let participant_count =
