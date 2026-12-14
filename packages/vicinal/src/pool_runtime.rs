@@ -39,6 +39,7 @@ pub(crate) struct PoolRuntime {
     workers: Mutex<WorkerLifecycle>,
     workers_changed: Condvar,
     #[cfg(test)]
+    /// Runs after a worker updates participation state, before teardown waits for workers again.
     pub(crate) before_worker_wait:
         OnceLock<Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
     // Signals the fixture while a live reservation still holds the builder at the wait.
@@ -716,7 +717,7 @@ fn drain_registered_group(
     // Pop one task at a time so remaining queued tasks stay visible if a task's cancellation or
     // destructor reentrantly triggers shutdown.
     loop {
-        let Some((mut task, _urgent)) = group.try_pop(&mut cursor) else {
+        let Some((mut task, _urgent)) = group.pop(&mut cursor) else {
             break;
         };
         // Queued task cleanup normally poisons the pool. Shutdown retains that contract even when

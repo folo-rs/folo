@@ -137,10 +137,7 @@ fn completion_waker_can_drop_handles_and_submit() {
             drop(pool);
         } else {
             let mut cursor = ShardScanCursor::new(0);
-            let mut task = state
-                .try_pop(&mut cursor)
-                .expect("the task remains queued")
-                .0;
+            let mut task = state.pop(&mut cursor).expect("the task remains queued").0;
             task.as_pin_mut().call(
                 crate::hooks::WorkerEvent::new("test", group.id()),
                 &pool.inner.runtime,
@@ -222,7 +219,7 @@ fn shutdown_drains_both_queues_despite_a_destructor_panic() {
     state.test_push(0, probe(|| panic!()), true);
     let dropped = Arc::new(AtomicUsize::new(0));
     state.test_push(
-        0,
+        1,
         probe({
             let dropped = Arc::clone(&dropped);
             move || {
@@ -258,6 +255,8 @@ fn shutdown_retains_the_first_cleanup_failure() {
     let inner = Arc::clone(&pool.inner);
     let scheduler = pool.scheduler();
     let before = crate::current_thread_task_pool_len();
+
+    // Sharing a shard makes shard-local FIFO determine which destructor panic comes first.
     state.test_push(0, probe(|| panic::panic_any(FirstFailure)), true);
     state.test_push(0, probe(|| panic::panic_any(SecondFailure)), true);
 

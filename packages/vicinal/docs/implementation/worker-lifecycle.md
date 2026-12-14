@@ -1,27 +1,33 @@
 # Queue and worker lifecycle
 
-Each group eagerly stores normal and urgent queues in 64 independently locked shards. Producers use
-one stable per-thread `NEXT_PRODUCER_SHARD & 63` value. A worker's home shard is its worker index
-masked to the same range, so indices wrap uniformly when a group has more workers than shards.
-Urgent and regular scans rotate independently from those home shards. Urgent work from any shard
-takes priority over regular work. User task code runs after the selected shard lock is released.
+Each group eagerly stores regular and urgent queues. Storage layout, shard indexing and capacity
+details appear in [Ownership and coordination](ownership-and-coordination.md). Each submitting
+thread acquires the next shard index once during thread-local initialization, wraps it across the
+64 shards and reuses that cached index for later submissions. A worker's home shard follows its
+worker index, so urgent and regular scans rotate independently from that home. Workers check for
+urgent work across shards before selecting regular work. A concurrent admission on another shard
+can race with that selection, so this is a preference rather than a global dequeue guarantee.
+User task code runs after the selected shard lock is released.
 
 Queue insertion publishes shard lengths and the cumulative admission count while holding the shard
-lock. Atomic 64-bit non-empty bitmasks let workers find work without locking empty shards and let
-inspection observe all shard counters without queue locks. Those observations are approximate
-during concurrent activity rather than one atomic snapshot.
+lock. Workers use the non-empty masks to find work without locking empty shards, and `queue_len()`
+uses that information for current-backlog lookup. Group inspection instead reads the published
+atomic counters across all shards without taking queue locks. These lock-free group observations
+are approximate under concurrent activity because they do not form one atomic snapshot.
+
+An empty-to-nonempty transition sets the shard's occupancy bit; an append relies on the existing
+bit. Every successful enqueue still attempts to wake a sleeper after releasing the shard lock.
 
 Parking conditionally begins with a bounded spin while a worker rechecks shutdown, policy revision
 and both work bitmasks. The group's advisory `idle_spinning` hint gates that spin. The worker then
 registers in a lock-free 64-bit mask inside its stable parking block. Blocks lazily expand without
-changing existing worker identities. Eight directly indexed blocks cover the target 2–500 worker
-domain with room for 512 workers; a linked continuation serves higher indexes. Admission
-atomically claims one sleeping bit and calls `Thread::unpark`, without taking a queue or parking
-lock. A worker rechecks every exit condition after registration and after waking, while the
-`SeqCst` block-bound publication, sleeping-bit registration and exit poll close the
-registration-to-wait race. Policy updates and shutdown clear every published block's sleeping mask
-and unpark all claimed workers. Notifiers tolerate out-of-order block initialization by skipping
-unpublished indexed blocks.
+changing existing worker identities. Admission tries to claim at most one advertised sleeper
+and calls `Thread::unpark` only after a successful claim, without taking a queue or parking
+lock. The worker rechecks work, policy updates and shutdown after setting its sleeping bit and
+again after waking. The `SeqCst` block-bound publication, sleeping-bit registration and exit poll
+close the registration-to-wait race. Policy updates and shutdown clear every published block's
+sleeping mask and unpark all claimed workers. Notifiers tolerate out-of-order block
+initialization by skipping unpublished indexed blocks.
 
 Policy selection happens before queue admission. On a new route the built-in policy serializes
 group creation, publishes its initial policy state and requests the configured threads. It can

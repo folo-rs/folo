@@ -68,7 +68,7 @@ pub(crate) fn worker_loop_with(
             break;
         }
 
-        let queued = state.try_pop(&mut cursor);
+        let queued = state.pop(&mut cursor);
         let outcome = if let Some(queued) = queued {
             WorkerCore::run_dequeued_with_worker(
                 queued,

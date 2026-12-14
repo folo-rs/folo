@@ -663,7 +663,6 @@ mod tests {
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, OnceLock};
 
-    use futures::executor::block_on;
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
@@ -740,52 +739,40 @@ mod tests {
                 .build()
                 .unwrap();
 
-            block_on(pool.scheduler().spawn(|| ())).unwrap();
-
-            let group = pool.inner.groups.iter().next().unwrap();
-            assert!(!group.state().is_idle_spinning());
+            let group = pool.inner.select_group();
+            let group = pool.inner.groups.resolve(group);
+            assert!(!group.is_idle_spinning());
         });
     }
 
     #[test]
     fn lazy_memory_region_group_enables_idle_spinning_after_expansion() {
-        with_watchdog(|| {
-            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
-            pin_processor(&hardware, 0);
-            let pool = Pool::builder()
-                .hardware(hardware.clone())
-                .worker_policy(WorkersPerMemoryRegion::new(nz!(1)))
-                .build()
-                .unwrap();
-
-            block_on(pool.scheduler().spawn(|| ())).unwrap();
-            let group = pool.inner.groups.iter().next().unwrap();
-            assert!(!group.state().is_idle_spinning());
-
-            pin_processor(&hardware, 1);
-            block_on(pool.scheduler().spawn(|| ())).unwrap();
-            assert!(group.state().is_idle_spinning());
-        });
+        assert_lazy_shared_group_expands(WorkersPerMemoryRegion::new(nz!(1)));
     }
 
     #[test]
     fn lazy_system_group_enables_idle_spinning_after_expansion() {
+        assert_lazy_shared_group_expands(WorkersPerSystem::new(nz!(1)));
+    }
+
+    /// Verifies lazy affinity expansion and its spin-hint transition for a shared-group policy.
+    fn assert_lazy_shared_group_expands(policy: impl WorkerPolicy + Send) {
         with_watchdog(|| {
             let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
             pin_processor(&hardware, 0);
             let pool = Pool::builder()
                 .hardware(hardware.clone())
-                .worker_policy(WorkersPerSystem::new(nz!(1)))
+                .worker_policy(policy)
                 .build()
                 .unwrap();
 
-            block_on(pool.scheduler().spawn(|| ())).unwrap();
-            let group = pool.inner.groups.iter().next().unwrap();
-            assert!(!group.state().is_idle_spinning());
+            let first = pool.inner.select_group();
+            assert!(!pool.inner.groups.resolve(first).is_idle_spinning());
 
             pin_processor(&hardware, 1);
-            block_on(pool.scheduler().spawn(|| ())).unwrap();
-            assert!(group.state().is_idle_spinning());
+            let second = pool.inner.select_group();
+            assert_eq!(second, first);
+            assert!(pool.inner.groups.resolve(second).is_idle_spinning());
         });
     }
 

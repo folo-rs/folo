@@ -24,8 +24,9 @@ pub(crate) fn inspect_groups(
 ///
 /// Numeric values remain fixed after creation, but the sample is not an atomic snapshot across all
 /// fields and groups. The policy owns the description and may change its rendered value
-/// independently; formatting it through [`Self::description`] reads that value when the caller
-/// invokes [`Display`].
+/// independently; each numeric field aggregated across shards is approximate under concurrent
+/// activity and may combine observations from different instants. Formatting through
+/// [`Self::description`] reads the policy description when the caller invokes [`Display`].
 pub struct GroupSample<'a> {
     id: WorkerGroupId,
     /// Registry-owned state used to format the policy description while the pool remains alive.
@@ -136,7 +137,7 @@ mod tests {
     use super::*;
     use crate::hooks::WorkerEvent;
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
-    use crate::{Pool, PoolRuntime, VicinalTask};
+    use crate::{Pool, PoolRuntime, VicinalTask, alloc_uninit_task_slot, init_task};
 
     assert_impl_all!(
         GroupSample<'static>: Send,
@@ -302,23 +303,9 @@ mod tests {
             .unwrap();
         let group = pool.inner.groups.iter().next().unwrap();
         let state = group.state();
-        state.mark_worker_participating();
-        state.mark_worker_participating();
-        state.test_push(
-            0,
-            crate::init_task(crate::alloc_uninit_task_slot(), NoopTask),
-            false,
-        );
-        state.test_push(
-            17,
-            crate::init_task(crate::alloc_uninit_task_slot(), NoopTask),
-            true,
-        );
-        state.test_push(
-            31,
-            crate::init_task(crate::alloc_uninit_task_slot(), NoopTask),
-            false,
-        );
+        state.test_push(0, init_task(alloc_uninit_task_slot(), NoopTask), false);
+        state.test_push(17, init_task(alloc_uninit_task_slot(), NoopTask), true);
+        state.test_push(31, init_task(alloc_uninit_task_slot(), NoopTask), false);
 
         let sample = pool.inspect_groups().next().unwrap();
 

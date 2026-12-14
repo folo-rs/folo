@@ -58,14 +58,16 @@ execution, worker initialization, failure containment and worker lifetime throug
 Binding-time worker reservations and their readiness boundary follow the rules in
 [Eager construction](construction-and-initialization.md#eager-construction).
 
-A policy may retain a `WorkerGroup` handle and inspect its participating worker count with
-`worker_count()` or its combined urgent/regular backlog with `queue_len()`. These are instantaneous
-observations rather than reservations. Selection runs before the incoming task is admitted,
-so `queue_len()` does not include that task. The stand-alone `vicinal_growing_pool` example
-uses this boundary to attempt growth whenever a later task submission observes existing backlog.
-It requires one worker at binding time and leaves existing workers to drain the queue if later
-growth fails. It has no configured maximum. Once a worker enters
-`Worker::run()`, the API keeps it alive until the pool shuts down; policies cannot remove it.
+A policy may retain a `WorkerGroup` handle and inspect its participating worker count with the
+instantaneous `worker_count()` observation or its combined urgent/regular backlog with
+`queue_len()`. The latter reads an approximate backlog estimate across all shards. During
+concurrent activity, the estimate may not correspond to any single instant during the call.
+These observations are not reservations. Selection runs before the incoming task is admitted,
+so `queue_len()` does not include that task. The stand-alone `vicinal_growing_pool` example uses
+this boundary to attempt growth whenever a later task submission observes existing backlog. It
+requires one worker at binding time and leaves existing workers to drain the queue if later
+growth fails. It has no configured maximum. Once a worker enters `Worker::run()`, the API keeps it
+alive until the pool shuts down; policies cannot remove it.
 
 `WorkerGroup::set_idle_spinning(bool)` configures an advisory scheduling hint that is enabled by
 default. It indicates whether idle workers in that group may spin briefly before parking. It does

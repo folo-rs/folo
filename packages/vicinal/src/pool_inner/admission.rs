@@ -11,8 +11,10 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 
 use tracing::trace;
 
+#[cfg(test)]
+use crate::NEVER_POISONED;
 use crate::pool_inner::POOL_LOG_TARGET;
-use crate::{ErasedTaskHandle, NEVER_POISONED, PoolInner, PoolRuntime, WorkerGroupState};
+use crate::{ErasedTaskHandle, PoolInner, PoolRuntime, WorkerGroupState};
 
 /// Outcome of attempting to enqueue a prepared task into a worker group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,20 +153,16 @@ impl PoolInner {
         let mut task = Some(task);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let shard_index = state.producer_shard();
-            let shard = state.shard(shard_index);
-            let mut queues = shard.queues.lock().expect(NEVER_POISONED);
+            let mut locked = state.lock_shard(shard_index);
 
             if self.runtime.is_poisoned() {
-                drop(queues);
+                drop(locked);
                 panic!("worker pool is poisoned");
             }
             // SeqCst observes shutdown before the queue insertion decision and orders the
             // subsequent poison recheck with terminal publication.
-            if queues.closed
-                || self.runtime.is_shutdown()
-                || state.shutdown_flag().load(Ordering::SeqCst)
-            {
-                drop(queues);
+            if self.runtime.is_shutdown() || state.shutdown_flag().load(Ordering::SeqCst) {
+                drop(locked);
                 assert!(!self.runtime.is_poisoned(), "worker pool is poisoned");
                 return AdmissionOutcome::RejectedByShutdown;
             }
@@ -178,8 +176,8 @@ impl PoolInner {
             if TRACK_ADMISSION {
                 prepared.as_pin_mut().mark_admitted();
             }
-            state.push_to_locked_shard(shard_index, &mut queues, prepared, urgent);
-            drop(queues);
+            locked.push(prepared, urgent);
+            drop(locked);
 
             state.notify_after_enqueue(shard_index);
             #[cfg(test)]

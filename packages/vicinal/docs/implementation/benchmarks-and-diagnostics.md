@@ -12,10 +12,10 @@ The `create` cases time `PoolBuilder::build()`, including eager worker readiness
 configuration and processor-selection cloning happen outside measurement. The `first_task` cases
 build a fresh pool and acquire its scheduler outside measurement, then time regular submission
 through successful join-handle completion using the same small CPU-only task as the dispatch
-benchmarks. Task storage lives in thread-local storage ([task-storage.md](task-storage.md)) and reuses slots
-on the submitting thread across fresh pools; the result-channel backing storage is similarly
-thread-local and reused across fresh pools. In lazy mode, worker startup is cold on the first task
-of a fresh pool.
+benchmarks. Task storage lives in thread-local storage ([task-storage.md](task-storage.md)) and
+reuses slots on the submitting thread across fresh pools; the result-channel backing storage is
+similarly thread-local and reused across fresh pools. In lazy mode, worker startup is cold on the
+first task of a fresh pool.
 
 Per-iteration batching keeps pool teardown and worker waits outside both measurements and finishes
 them before preparing another pool. Criterion warmup also uses fresh pools rather than warming
@@ -42,15 +42,20 @@ The `vicinal/spawn/system_scaling` group applies the same balanced producer work
 `WorkersPerSystem` group. Its `one_processor` and `every_processor` cases select matching producer
 and worker counts, isolating shared-group multi-producer and multi-worker scaling.
 
+## Single-producer dispatch and parking benchmarks
+
 The `vicinal/spawn/system_burst` group keeps one producer pinned to one processor and eagerly starts
-one `WorkersPerSystem` worker per available processor. After warming the pool, `single` measures
-wake-from-idle submission and completion for one task, while `batch_100` reuses a handle vector to
-measure burst wake-up and completion across the shared group.
+one `WorkersPerSystem` worker per available processor. It times a warmed shared pool. `single`
+measures one submission through completion, while `batch_100` measures a 100-task burst through
+joined completion. The timings may include worker wake-ups, but they do not require workers to
+park before submission.
 
 The `vicinal/spawn/serial_handoff` group keeps the producer on one processor and compares one
-worker with two workers in per-processor groups. Each pool starts eagerly and completes one
-unmeasured task before the serial joined-task handoffs. This isolates the cost of alternating
-submission and completion between the submitting thread and either one worker or two workers.
+worker with two workers in per-processor groups through serial joined-task handoffs. Each pool
+starts eagerly and completes one unmeasured task before measurement. `WorkersPerProcessor`
+disables idle spinning for both cases because each group selects only one processor. The
+comparison therefore measures the one-versus-two-worker difference without an idle-spinning
+hint difference.
 
 The `vicinal/spawn/parking_scale` group measures parking behavior at the low and high edges of
 the target two-to-500-worker domain. The `2_workers` case uses two workers and two tasks that

@@ -14,9 +14,9 @@ use crate::{ErasedTaskHandle, PoolRuntime, WorkerGroupState};
 
 /// The body of a worker thread's main loop, isolated from thread management.
 ///
-/// It borrows only the parts of a group's state that executing work needs, which lets a
-/// single iteration be driven directly by tests without spawning a thread or constructing a
-/// pool. Priority between the two queues lives here and nowhere else.
+/// `WorkerGroupState` owns priority-aware dequeue selection. This adapter executes or cancels
+/// an already-selected task and lets tests cross that boundary without spawning a worker or
+/// constructing a pool.
 pub(crate) struct WorkerCore<'a> {
     #[cfg(test)]
     state: &'a WorkerGroupState,
@@ -99,7 +99,7 @@ impl WorkerCore<'_> {
         before_task: impl FnOnce() -> bool,
         stop_pool: impl FnOnce(Box<dyn Any + Send>) -> (P, bool),
     ) -> Result<IterationResult, WorkerTaskFailure<P>> {
-        let queued = self.state.try_pop(&mut ShardScanCursor::new(0));
+        let queued = self.state.pop(&mut ShardScanCursor::new(0));
         if let Some((task, urgent)) = queued {
             return Self::run_dequeued_with_worker(
                 (task, urgent),
