@@ -1938,8 +1938,7 @@ mod tests {
                     .before_blocking_shard_lock
                     .set(Box::new(|shard| {
                         assert_ne!(
-                            shard,
-                            0,
+                            shard, 0,
                             "multi-shard pop must skip contended shards instead of blocking"
                         );
                     }))
@@ -1968,8 +1967,7 @@ mod tests {
                     .before_blocking_shard_lock
                     .set(Box::new(|shard| {
                         assert_ne!(
-                            shard,
-                            0,
+                            shard, 0,
                             "multi-shard pop must skip contended shards instead of blocking"
                         );
                     }))
