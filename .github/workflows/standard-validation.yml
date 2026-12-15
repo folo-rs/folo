@@ -264,7 +264,7 @@ jobs:
   # skip_all. The shared read-only graph owns version, publication-input and API checks.
   # Ref: .github/workflows/implementation.md#release-validation.
   validate-versions:
-    uses: folo-rs/cargo-release-plan-action/.github/workflows/check.yml@v0.4.2
+    uses: folo-rs/cargo-release-plan-action/.github/workflows/check.yml@v0.4.4
     with:
       install-method: path
       source-path: .

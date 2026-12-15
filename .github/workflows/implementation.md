@@ -291,7 +291,7 @@ The matrix checks out the resolved `to` commit with full history, while configur
 setup hook and source installation remain invocation-owned. The core tool validates and traverses
 the inclusive first-parent range, preserving the selected project directory in its worktrees.
 
-Folo selects the maintained v3 reusable workflow at `@v3.0.16` and passes
+Folo selects the maintained v3 reusable workflow at `@v3.0.18` and passes
 `install-method: path`, `source-path: .`, shared exclusions, all features and the shared
 repetition count and compiler stability flags. Fixed skip-existing behavior makes each platform
 resumable. `max-commits: '1'` reaches the core as an attempt budget after existing-result

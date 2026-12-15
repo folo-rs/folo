@@ -98,7 +98,7 @@ jobs:
 
   exercise:
     needs: [configuration, storage]
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.16
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.18
     permissions:
       contents: read
       actions: read
@@ -123,7 +123,7 @@ jobs:
     # Exercise the same released backfill revision as production with source-built tools.
     # Ref: implementation.md#reusable-workflow-canary.
     needs: [configuration, storage]
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.18
     permissions:
       contents: read
       actions: read
@@ -145,7 +145,7 @@ jobs:
   rolling-backfill:
     needs: [configuration, storage]
     if: '!inputs.macos-only'
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.18
     permissions:
       contents: read
       actions: read
@@ -170,7 +170,7 @@ jobs:
   no-eligible-backfill:
     needs: configuration
     if: '!inputs.macos-only'
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.18
     permissions:
       contents: read
       actions: read

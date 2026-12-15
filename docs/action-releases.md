@@ -136,7 +136,7 @@ the gate on an untested manifest.
 
 After a new maintained action version merges, refresh Folo's applicable action
 references to the verified release. Exact verified release tags (for example,
-`@v3.0.16` or `@v0.4.2`) and immutable commit SHAs are both permitted. Inspect the
+`@v3.0.18` or `@v0.4.4`) and immutable commit SHAs are both permitted. Inspect the
 merge result and the action's release manifest to confirm the selected version and
 source; do not adopt an unmerged PR head or a floating major tag.
 Update references that must share the action's contracts together, including
