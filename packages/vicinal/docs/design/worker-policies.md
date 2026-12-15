@@ -58,14 +58,21 @@ execution, worker initialization, failure containment and worker lifetime throug
 Binding-time worker reservations and their readiness boundary follow the rules in
 [Eager construction](construction-and-initialization.md#eager-construction).
 
-A policy may retain a `WorkerGroup` handle and inspect its participating worker count with
-`worker_count()` or its combined urgent/regular backlog with `queue_len()`. These are instantaneous
-observations rather than reservations. Selection runs before the incoming task is admitted,
-so `queue_len()` does not include that task. The stand-alone `vicinal_growing_pool` example
-uses this boundary to attempt growth whenever a later task submission observes existing backlog.
-It requires one worker at binding time and leaves existing workers to drain the queue if later
-growth fails. It has no configured maximum. Once a worker enters
-`Worker::run()`, the API keeps it alive until the pool shuts down; policies cannot remove it.
+A policy may retain a `WorkerGroup` handle and inspect its participating worker count with the
+instantaneous `worker_count()` observation. `queue_len()` estimates the group's combined urgent
+and regular backlog across all shards. During
+concurrent activity, the estimate may not correspond to any single instant during the call.
+These observations are not reservations. Selection runs before the incoming task is admitted,
+so `queue_len()` does not include that task. The stand-alone `vicinal_growing_pool` example uses
+this boundary to attempt growth whenever a later task submission observes existing backlog. It
+requires one worker at binding time and leaves existing workers to drain the queue if later
+growth fails. It has no configured maximum. Once a worker enters `Worker::run()`, the API keeps it
+alive until the pool shuts down; policies cannot remove it.
+
+`WorkerGroup::set_idle_spinning(bool)` configures an advisory scheduling hint that is enabled by
+default. It indicates whether idle workers in that group may spin briefly before parking. It does
+not promise a particular spin duration or that every idle wait uses the spin path, and changes take
+effect eventually on subsequent idle waits.
 
 ## Updating worker state
 
@@ -109,6 +116,12 @@ a custom policy may interpret or ignore it. Workers persist until shutdown. Shar
 counts are not multiplied by the number of submitting processors; a system count is also
 independent of the number of submitting regions. Counts must be nonzero but may exceed the
 processor count, supporting blocking workloads.
+
+Built-in policies disable the spin hint for a newly prepared group that is restricted to one
+processor, avoiding contention between a worker and submitters pinned to that processor.
+A shared regional or system group enables the hint when its permitted affinity expands to another
+processor. Eager shared groups begin with the hint enabled when their processor set already has
+multiple processors.
 
 ## Locality boundaries
 

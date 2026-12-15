@@ -512,7 +512,7 @@ fn startup_failure_stops_every_group() {
             block_on(running).unwrap();
 
             for state in pool.inner.groups.initialized() {
-                assert!(state.shutdown_flag.load(Ordering::Acquire));
+                assert!(state.shutdown_flag().load(Ordering::Acquire));
             }
 
             other_region.pin_current_thread_to();

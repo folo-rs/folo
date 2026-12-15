@@ -2,9 +2,11 @@
 //!
 //! These tests verify full pool functionality with real threads.
 
+use std::iter::repeat_with;
+use std::num::NonZero;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::{iter, thread};
+use std::thread;
 
 use events_once::EventPool;
 use futures::executor::block_on;
@@ -13,6 +15,7 @@ use many_cpus::fake::HardwareBuilder;
 use new_zealand::nz;
 use testing::with_watchdog;
 use vicinal::Pool;
+use vicinal::policies::WorkersPerSystem;
 
 testing::init_tracing!();
 
@@ -280,6 +283,146 @@ fn concurrent_spawns_with_fake_hardware() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "uses more than 64 OS threads to verify operation beyond the queue shard count"
+)]
+fn multi_shard_pool_exceeding_shard_count() {
+    with_watchdog(|| {
+        const WORKER_COUNT: NonZero<u32> = NonZero::new(70).unwrap();
+        let worker_count = usize::try_from(WORKER_COUNT.get()).unwrap();
+
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(WORKER_COUNT))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        // One blocked task per worker proves they all participate concurrently; it does not prove
+        // every worker had parked before submission began.
+        let rendezvous = Arc::new(Barrier::new(worker_count));
+        let rendezvous_tasks = repeat_with(|| {
+            scheduler.spawn({
+                let rendezvous = Arc::clone(&rendezvous);
+                move || rendezvous.wait()
+            })
+        })
+        .take(worker_count)
+        .collect::<Vec<_>>();
+        for task in rendezvous_tasks {
+            block_on(task).unwrap();
+        }
+
+        let group = pool
+            .inspect_groups()
+            .next()
+            .expect("the system policy creates one group");
+        assert_eq!(group.worker_count(), worker_count);
+        assert_eq!(
+            group.admitted_tasks(),
+            u64::try_from(worker_count).expect("the test task count fits in the admission metric")
+        );
+    });
+}
+
+/// Keeps concurrent regular and urgent submissions covered under Miri with a small fake-hardware
+/// fixture, independently of the native-only scale tests.
+#[test]
+fn workers_per_system_mixed_priority_concurrent_submissions() {
+    with_watchdog(|| {
+        const PRODUCERS: usize = 2;
+        const TASKS_PER_PRODUCER: usize = 3;
+        const TASK_COUNT: usize = PRODUCERS * TASKS_PER_PRODUCER;
+
+        let hardware =
+            SystemHardware::fake(HardwareBuilder::from_counts(nz!(2_usize), nz!(1_usize)));
+        let pool = Pool::builder()
+            .hardware(hardware)
+            .worker_policy(WorkersPerSystem::new(nz!(2_u32)))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(PRODUCERS));
+
+        let producers = (0..PRODUCERS)
+            .map(|producer| {
+                thread::spawn({
+                    let scheduler = scheduler.clone();
+                    let completed = Arc::clone(&completed);
+                    let start = Arc::clone(&start);
+                    move || {
+                        start.wait();
+                        for sequence in 0..TASKS_PER_PRODUCER {
+                            let completed = Arc::clone(&completed);
+                            let task = move || {
+                                completed.fetch_add(1, Ordering::Relaxed);
+                                sequence
+                            };
+                            let priority_selector = producer.checked_add(sequence).unwrap();
+                            let handle = if priority_selector & 1 == 0 {
+                                scheduler.spawn(task)
+                            } else {
+                                scheduler.spawn_urgent(task)
+                            };
+                            assert_eq!(block_on(handle).unwrap(), sequence);
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for producer in producers {
+            producer.join().unwrap();
+        }
+
+        // Every result wait and producer join has completed, so this final load needs no ordering.
+        assert_eq!(completed.load(Ordering::Relaxed), TASK_COUNT);
+    });
+}
+
+#[test]
+#[cfg(not(miri))]
+fn all_500_workers_complete_a_shared_task_batch() {
+    with_watchdog(|| {
+        const WORKER_COUNT: NonZero<u32> = NonZero::new(500).unwrap();
+        let worker_count = usize::try_from(WORKER_COUNT.get()).unwrap();
+
+        let pool = Pool::builder()
+            .worker_policy(WorkersPerSystem::new(WORKER_COUNT))
+            .build()
+            .unwrap();
+        let scheduler = pool.scheduler();
+
+        // One blocked task per worker proves they all participate concurrently; it does not prove
+        // every worker had parked before submission began.
+        let synchronized = Arc::new(Barrier::new(worker_count));
+        let handles = repeat_with(|| {
+            scheduler.spawn({
+                let synchronized = Arc::clone(&synchronized);
+                move || synchronized.wait()
+            })
+        })
+        .take(worker_count)
+        .collect::<Vec<_>>();
+
+        for handle in handles {
+            _ = block_on(handle).unwrap();
+        }
+
+        let group = pool
+            .inspect_groups()
+            .next()
+            .expect("the system policy creates one group");
+        assert_eq!(group.worker_count(), worker_count);
+        assert_eq!(
+            group.admitted_tasks(),
+            u64::try_from(worker_count).expect("the test task count fits in the admission metric")
+        );
+    });
+}
+
+#[test]
 fn spawn_and_await_panic_with_fake_hardware() {
     with_watchdog(|| {
         let hardware =
@@ -332,7 +475,7 @@ fn assert_concurrent_spawns(pool: &Pool, tasks_per_producer: usize) {
     let completed = Arc::new(AtomicUsize::new(0));
     let start = Arc::new(Barrier::new(PRODUCER_COUNT));
 
-    let thread_handles: Vec<_> = iter::repeat_with(|| {
+    let thread_handles: Vec<_> = repeat_with(|| {
         thread::spawn({
             let scheduler = scheduler.clone();
             let completed = Arc::clone(&completed);

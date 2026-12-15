@@ -55,6 +55,19 @@ exclude_re = [
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace (PoolRuntime::drain_groups|drain_registered_groups|drain_registered_group) with \(\)$',
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::collect_groups_for_drain -> Vec<Arc<WorkerGroupState>> with vec!\[\]$',
 
+    # `shutdown_waits_for_initialization_and_cancels_queued_work` relies on the first shutdown
+    # drain destroying a pending task whose OnDrop sender releases a thread initializer. Returning
+    # None skips that destruction and hangs the test while mutation watchdogs are disabled.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::pop .* with None$',
+    # Returning None leaves the non-empty mask set, so `pop()` retries it forever.
+    # Mutation watchdogs are disabled.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::pop_from_mask .* with None$',
+    # Constant `pick_shard` replacements can select an absent bit in `ParkBlock::try_wake_one`
+    # (looping forever) or panic the popper before it reaches the blocking-lock hook in
+    # `try_pop_blocks_when_all_advertised_shards_are_contended`, stranding the test receiver
+    # while mutation watchdogs are disabled.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace pick_shard -> usize with \d+$',
+
     # Reporting shutdown before startup prevents eager workers from reaching their
     # parked-worker hooks, stranding fixtures such as eager spawn refusal.
     'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::is_shutdown -> bool with true$',

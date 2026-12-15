@@ -64,6 +64,7 @@ benchmarks = [
     "region_local/get_set_pin/",
     # Cross-thread scheduling and completion, including measured OS-thread creation.
     "vicinal/initialization/",
+    "vicinal/policies/",
     "vicinal/spawn/",
     "vicinal/fire_and_forget/",
     "vicinal/region_contention/",

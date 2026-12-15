@@ -7,7 +7,7 @@ use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::iter::FusedIterator;
 
 use crate::worker_policy::{WorkerGroupId, WorkerGroups};
-use crate::{NEVER_POISONED, PoolInner, WorkerGroupState};
+use crate::{PoolInner, WorkerGroupState};
 
 /// Captures the current group membership and streams a fresh sample for each group.
 pub(crate) fn inspect_groups(
@@ -22,10 +22,11 @@ pub(crate) fn inspect_groups(
 
 /// An immutable observation of one captured worker group.
 ///
-/// Numeric values remain fixed after creation, but the sample is not an atomic snapshot across all
-/// fields and groups. The policy owns the description and may change its rendered value
-/// independently; formatting it through [`Self::description`] reads that value when the caller
-/// invokes [`Display`].
+/// Numeric values remain fixed after creation. Under concurrent activity, `regular_queue_len`,
+/// `urgent_queue_len`, and `admitted_tasks` are approximate and may each combine observations from
+/// different instants, while `worker_count` is a separate observation. The policy owns the
+/// description and may change its rendered value independently. Formatting through
+/// [`Self::description`] reads the policy description when the caller invokes [`Display`].
 pub struct GroupSample<'a> {
     id: WorkerGroupId,
     /// Registry-owned state used to format the policy description while the pool remains alive.
@@ -40,10 +41,7 @@ impl<'a> GroupSample<'a> {
     fn capture(groups: &'a WorkerGroups, id: WorkerGroupId) -> Self {
         let state = groups.resolve(id);
         let worker_count = state.worker_count();
-        let queues = state.queues.lock().expect(NEVER_POISONED);
-        let (regular_queue_len, urgent_queue_len) = queues.queue_depths();
-        let admitted_tasks = queues.admitted_tasks();
-        drop(queues);
+        let (regular_queue_len, urgent_queue_len, admitted_tasks) = state.queue_observations();
 
         Self {
             id,
@@ -128,6 +126,7 @@ mod tests {
     use std::collections::HashSet;
     use std::fmt::{Display, Write as _};
     use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::pin::Pin;
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
     use many_cpus::SystemHardware;
@@ -136,8 +135,9 @@ mod tests {
     use static_assertions::{assert_impl_all, assert_not_impl_any};
 
     use super::*;
-    use crate::Pool;
+    use crate::hooks::WorkerEvent;
     use crate::worker_policy::{BindContext, BindError, BoundPolicy, WorkerPolicy};
+    use crate::{Pool, PoolRuntime, VicinalTask, alloc_uninit_task_slot, init_task};
 
     assert_impl_all!(
         GroupSample<'static>: Send,
@@ -179,6 +179,13 @@ mod tests {
         fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
             self.route
         }
+    }
+
+    /// Supplies an inert task for direct multi-shard observations.
+    struct NoopTask;
+
+    impl VicinalTask for NoopTask {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {}
     }
 
     /// Renders current policy state while retaining no preformatted diagnostic text.
@@ -277,6 +284,37 @@ mod tests {
             current.iter().map(GroupSample::id).collect::<HashSet<_>>(),
             HashSet::from([original_id, late.id()])
         );
+    }
+
+    /// Uses a worker-free policy to keep the backlog stable, while direct seeding guarantees
+    /// coverage of multiple shards and both priority classes.
+    #[test]
+    fn inspection_and_queue_len_sum_multiple_shards() {
+        let groups = Arc::new(OnceLock::new());
+        let route = Arc::new(OnceLock::new());
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy {
+                groups: Arc::clone(&groups),
+                route: Arc::clone(&route),
+            })
+            .build()
+            .unwrap();
+        let group = pool.inner.groups.iter().next().unwrap();
+        let state = group.state();
+        state.test_push(0, init_task(alloc_uninit_task_slot(), NoopTask), false);
+        state.test_push(17, init_task(alloc_uninit_task_slot(), NoopTask), true);
+        state.test_push(31, init_task(alloc_uninit_task_slot(), NoopTask), false);
+
+        let sample = pool.inspect_groups().next().unwrap();
+
+        assert_eq!(group.queue_len(), 3);
+        assert_eq!(sample.regular_queue_len(), 2);
+        assert_eq!(sample.urgent_queue_len(), 1);
+        assert_eq!(sample.admitted_tasks(), 3);
     }
 
     #[test]
@@ -459,7 +497,7 @@ mod tests {
     impl std::fmt::Write for LockProbe<'_> {
         fn write_str(&mut self, s: &str) -> FmtResult {
             let state = self.groups.resolve(self.id);
-            if state.queues.try_lock().is_err() {
+            if !state.try_lock_all_shards() {
                 return Err(FmtError);
             }
 

@@ -26,13 +26,47 @@ copying every ID once while holding the append-only registry lock, returning an 
 that vector and borrows the registry. It never snapshots `WorkerGroup` records or handles.
 Iterating streams the captured IDs, resolves one state at a time and returns a `GroupSample` after
 copying its numeric observations. Queue depths and the cumulative admission count come from one
-queue-mutex scope so each group sample observes those related values consistently. The queue lock
-is released before the sample can expose the policy-provided description to caller formatting code.
+lock-free observation pass over all shards. The values are approximate during concurrent
+admission or execution because the pass is not an atomic snapshot across shards. Inspection does
+not acquire queue locks, so the sample can expose the policy-provided description to caller
+formatting code without queue-state synchronization.
 
-Each group stores both priority queues and its cumulative admission count behind one mutex.
-Successful queue insertion increments the counter in that same scope before releasing the lock and
-notifying workers; unsuccessful shutdown rejection does not. Poison-state inspection calls only
-the runtime's observational predicate and cannot transfer or report the retained failure payload.
+Every group eagerly owns 64 shards in one `Box<[CachePadded<QueueShard>]>`. Each shard stores its
+urgent and regular queues behind one mutex. Its atomic queue lengths and cumulative atomic
+admission counter are updated under that mutex and read lock-free for observational inspection.
+Shutdown publishes the group-wide atomic shutdown flag, then acquires and releases every shard's
+mutex as a barrier. This ensures in-flight admissions finish before shutdown draining, while later
+admissions observe shutdown under the shard lock. Atomic 64-bit non-empty masks identify
+work-bearing shards without scanning all queues. Workers use the masks to find work without
+locking empty shards, and `queue_len()` uses them for current backlog lookup. Group inspection
+independently reads the published atomic counters across all shards without taking queue locks.
+That multi-shard pass is approximate during concurrent activity because it is not one atomic
+snapshot.
+
+Sharding spreads lock traffic across independent queues. Dequeue scans use `try_lock` to skip
+contended shards while other advertised shards remain, reducing mutex convoying, and block only for
+the final candidate. Successful insertion updates the shard counters and sets a shard bit only
+while changing an empty deque to non-empty under that shard's mutex. Limiting mask writes to queue
+occupancy transitions reduces shared mask writes. A successful last dequeue clears its shard bit
+under the same mutex; an already-empty deque has no redundant bit clear. Every successful insertion
+then tries to wake a parking worker after releasing the shard lock; an unsuccessful shutdown
+rejection does not. Poison-state inspection calls only the runtime's observational predicate and
+cannot transfer or report the retained failure payload.
+
+Each submitting thread acquires the next shard index once during thread-local initialization,
+wraps it across the 64 shards and reuses that cached index for later submissions. A worker derives
+its home shard from its monotonic worker index with the same wraparound, so worker indexes remain
+distributed when a group has more workers than shards. Urgent and regular work have independent
+rotating scan cursors.
+
+Parking workers register stable identities in expanding 64-slot `ParkBlock` values. The first
+eight blocks provide O(1)-indexed access and cover 512 workers. Higher block indexes continue
+through a linked `next` chain. Each block has one atomic sleeping mask and stores each `Thread`
+handle before publishing its sleeping bit. Admission tries to claim at most one advertised sleeper
+and calls `Thread::unpark` only after a successful claim, without taking a queue or parking lock.
+Broadcasts clear every published block's mask and unpark every claimed worker. Notifiers skip
+indexed blocks that an out-of-order worker registration has not initialized yet. Before parking,
+a worker may consume a bounded spin window when the group's advisory `idle_spinning` hint is enabled.
 
 For binding-time startup, a policy borrows the group to synchronously reserve a
 `vicinal::worker_policy::Worker`, then moves only that reserved value into the policy-owned

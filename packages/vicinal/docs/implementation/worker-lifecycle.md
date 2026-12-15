@@ -1,30 +1,55 @@
 # Queue and worker lifecycle
 
-Normal and urgent queues share one group-local mutex with the cumulative admission count and the
-number of waiting workers. A worker removes an urgent task when one is available, otherwise a
-normal task, and executes it after releasing the mutex. User task code therefore runs without any
-group-state lock held. An enqueue reads the waiting count while holding the queue mutex and wakes
-one waiter only when the count is nonzero. Workers use a condition variable with that same queue
-mutex, checking the queues, shutdown flag and policy revision before sleeping. Shutdown stores its
-flag before locking and unlocking the queue mutex, then wakes all workers; this prevents a worker
-from checking the old flag and entering the wait after the final notification.
+## Task flow
 
 Policy selection happens before queue admission. On a new route the built-in policy serializes
 group creation, publishes its initial policy state and requests the configured threads. It can
-return the group ID without a handshake with those threads: the queues already exist. Established
-routes do not repeat startup. A known submitting processor takes no registry lock and builds
-no affinity mask.
+return the group ID without a handshake with those threads because the queues already exist.
+Established routes do not repeat startup. A known submitting processor takes no registry lock and
+builds no affinity mask.
 
-Admission can finish before a lazily started worker enters `Worker::run()`. Introspection reports
-the admitted task and queue depth in that interval without treating the observation as worker
+Admission can finish before a lazily started worker enters `Worker::run()`. Inspection reports the
+admitted task and queue depth in that interval without treating the observation as worker
 readiness or a reservation. Worker participation remains the separate metric exposed by the
 worker lifecycle handshake.
 
-`Worker::run()` enters pool participation, waits for policy binding to return, runs the optional policy update and the application's
-initializer, emits `WorkerJoined`, then enters the worker loop. Only construction waits for
-binding-time initialization or cancellation, whether or not the caller supplied an eager
-selection. Shutdown waits for participating workers to leave `run()`, not for their policy-owned
-OS threads to exit.
+`Worker::run()` enters pool participation, waits for policy binding to return, runs the optional
+policy update and the application's initializer, emits `WorkerJoined`, then enters the worker
+loop. Only construction waits for binding-time initialization or cancellation, whether or not the
+caller supplied an eager selection. Shutdown waits for participating workers to leave `run()`,
+not for their policy-owned OS threads to exit.
+
+## Queue and parking
+
+Each group eagerly owns regular and urgent queues split into shards. A submitting thread and a
+worker use different shard rotations to distribute contention without changing routing decisions.
+[Ownership and coordination](ownership-and-coordination.md#ownership-and-coordination) defines
+the exact producer assignment and worker scan rotation rules. Workers check for urgent work across
+shards before selecting regular work. A concurrent admission on another shard can race with that
+selection, so this is a preference rather than a global dequeue guarantee. User task code runs
+after the selected shard lock is released.
+
+Queue insertion publishes shard lengths and the cumulative admission count while holding the shard
+lock. Workers use the non-empty masks to find work without locking empty shards, and `queue_len()`
+uses that information for current-backlog lookup. Group inspection instead reads the published
+atomic counters across all shards without taking queue locks. These lock-free group observations
+are approximate under concurrent activity because they do not form one atomic snapshot.
+
+An empty-to-nonempty transition sets the shard's occupancy bit; an append relies on the existing
+bit. Every successful enqueue still attempts to wake a sleeper after releasing the shard lock.
+
+Parking conditionally begins with a bounded spin while a worker rechecks shutdown, policy revision
+and both work bitmasks. The group's advisory `idle_spinning` hint gates that spin. Reserving a
+worker's stable parking slot stores its `Thread` handle and publishes the one-past-the-highest
+block index for notifier scans. Blocks lazily expand without changing existing worker identities.
+On each wait, the worker sets its sleeping bit with `SeqCst` ordering. Before `thread::park()`, it
+performs one final `SeqCst` poll for work, a policy update or shutdown, skipping park when an event
+is present. A notifier that claims the sleeping bit calls `unpark()` to supply the wake token.
+After waking, the worker rechecks exit conditions with `Acquire` ordering. Admission tries to claim
+at most one advertised sleeper and calls `Thread::unpark` only after a successful claim, without
+taking a queue or parking lock. Policy updates and shutdown clear every published block's sleeping
+mask and unpark all claimed workers. Notifiers tolerate out-of-order block initialization by
+skipping unpublished indexed blocks.
 
 ## Worker initialization
 
@@ -155,9 +180,13 @@ Construction waits for failure reporting to finish even if the publisher is a po
 that never ran a worker. Submissions never wait for reporting: a callback can itself submit.
 
 Shutdown closes admission, signals every registered group, drains queues and waits for
-participating workers. Enqueue checks the pool shutdown flag while holding its selected
-queue lock. A group created by a retained scheduler after clean shutdown is terminal and
-cannot start workers or retain work. Poisoned pools reject group creation entirely.
+participating workers. Each group publishes its group-wide shutdown flag, then acquires and
+releases every shard's queue lock as a barrier. This per-shard lock pass lets in-flight queue
+insertions settle before the group broadcasts and drains. Any submission that acquires a shard
+after that pass observes shutdown under the lock and cannot insert. Enqueue checks the runtime and
+group shutdown state while holding its selected
+queue lock. A group created by a retained scheduler after clean shutdown is terminal and cannot
+start workers or retain work. Poisoned pools reject group creation entirely.
 Draining pops tasks under the queue lock and destroys them outside it; reentrant callbacks
 observe the terminal pool state. A cleanup panic can itself be the first cause of poisoning.
 The drain races normally with workers: a worker may dequeue a task before its group observes the

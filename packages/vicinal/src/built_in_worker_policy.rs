@@ -302,11 +302,15 @@ impl BoundBuiltInPolicy {
         locality: GroupId,
         affinity: ProcessorSet,
     ) -> PreparedGroup {
+        let multi_processor = affinity.len() > 1;
         let affinity = Arc::new(RwLock::new(affinity));
         let group = registry.add(BuiltInGroupDescription {
             locality,
             affinity: Arc::clone(&affinity),
         });
+        // Eager and lazy groups begin with the same hint. A single permitted processor must
+        // avoid spinning after parking because that contention delays its local producer.
+        group.set_idle_spinning(multi_processor);
         PreparedGroup {
             group,
             locality,
@@ -410,6 +414,9 @@ impl BoundBuiltInPolicy {
         // snapshot and update request.
         // A competing submitter either observes the member as ready or rebuilds from this
         // snapshot after acquiring the write lock, so it cannot erase an earlier processor.
+        // Expansion now permits more than one processor, so an idle worker can spin without
+        // monopolizing the sole processor available to a local producer.
+        route.group.set_idle_spinning(true);
         route.group.enqueue_update();
         member.store(true, Ordering::Release);
         drop(current);
@@ -664,9 +671,11 @@ mod tests {
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
     use ohno::ErrorExt;
+    use testing::with_watchdog;
 
     use super::*;
     use crate::Pool;
+    use crate::policies::{WorkersPerMemoryRegion, WorkersPerProcessor, WorkersPerSystem};
 
     /// Records formatted text while asserting that description output may take the policy lock.
     struct ReentrantWriter {
@@ -721,6 +730,95 @@ mod tests {
         write!(&mut writer, "{description}").unwrap();
 
         assert_ne!(writer.output, "");
+    }
+
+    #[test]
+    fn processor_groups_disable_idle_spinning() {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            pin_processor(&hardware, 0);
+            let pool = Pool::builder()
+                .hardware(hardware)
+                .worker_policy(WorkersPerProcessor::new(nz!(2)))
+                .build()
+                .unwrap();
+
+            let group = pool.inner.select_group();
+            let group = pool.inner.groups.resolve(group);
+            assert!(!group.is_idle_spinning());
+        });
+    }
+
+    #[test]
+    fn lazy_memory_region_group_enables_idle_spinning_after_expansion() {
+        assert_lazy_shared_group_expands(WorkersPerMemoryRegion::new(nz!(1)));
+    }
+
+    #[test]
+    fn lazy_system_group_enables_idle_spinning_after_expansion() {
+        assert_lazy_shared_group_expands(WorkersPerSystem::new(nz!(1)));
+    }
+
+    /// Verifies lazy affinity expansion and its spin-hint transition for a shared-group policy.
+    fn assert_lazy_shared_group_expands(policy: impl WorkerPolicy + Send) {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            pin_processor(&hardware, 0);
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .worker_policy(policy)
+                .build()
+                .unwrap();
+
+            let first = pool.inner.select_group();
+            assert!(!pool.inner.groups.resolve(first).is_idle_spinning());
+
+            pin_processor(&hardware, 1);
+            let second = pool.inner.select_group();
+            assert_eq!(second, first);
+            assert!(pool.inner.groups.resolve(second).is_idle_spinning());
+        });
+    }
+
+    #[test]
+    fn eager_memory_region_group_enables_idle_spinning_immediately() {
+        assert_eager_shared_group_enables_idle_spinning(WorkersPerMemoryRegion::new(nz!(1)));
+    }
+
+    #[test]
+    fn eager_system_group_enables_idle_spinning_immediately() {
+        assert_eager_shared_group_enables_idle_spinning(WorkersPerSystem::new(nz!(1)));
+    }
+
+    /// Verifies that an eager shared-group policy enables its initial spin hint.
+    fn assert_eager_shared_group_enables_idle_spinning(policy: impl WorkerPolicy + Send) {
+        with_watchdog(|| {
+            let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
+            let pool = Pool::builder()
+                .hardware(hardware.clone())
+                .eager(hardware.all_processors())
+                .worker_policy(policy)
+                .build()
+                .unwrap();
+            assert!(
+                pool.inner
+                    .groups
+                    .iter()
+                    .next()
+                    .expect("eager shared binding creates its group")
+                    .state()
+                    .is_idle_spinning()
+            );
+        });
+    }
+
+    /// Restricts this test thread to one processor in the fake topology.
+    fn pin_processor(hardware: &SystemHardware, id: ProcessorId) {
+        hardware
+            .all_processors()
+            .filter(|processor| processor.id() == id)
+            .expect("the fake topology contains the requested processor")
+            .pin_current_thread_to();
     }
 
     #[derive(Debug)]
