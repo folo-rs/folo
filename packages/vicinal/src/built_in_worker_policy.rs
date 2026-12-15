@@ -308,6 +308,8 @@ impl BoundBuiltInPolicy {
             locality,
             affinity: Arc::clone(&affinity),
         });
+        // Eager and lazy groups begin with the same hint. A single permitted processor must
+        // avoid spinning after parking because that contention delays its local producer.
         group.set_idle_spinning(multi_processor);
         PreparedGroup {
             group,
@@ -412,6 +414,8 @@ impl BoundBuiltInPolicy {
         // snapshot and update request.
         // A competing submitter either observes the member as ready or rebuilds from this
         // snapshot after acquiring the write lock, so it cannot erase an earlier processor.
+        // Expansion now permits more than one processor, so an idle worker can spin without
+        // monopolizing the sole processor available to a local producer.
         route.group.set_idle_spinning(true);
         route.group.enqueue_update();
         member.store(true, Ordering::Release);
@@ -777,39 +781,31 @@ mod tests {
     }
 
     #[test]
-    fn eager_shared_groups_enable_idle_spinning_immediately() {
+    fn eager_memory_region_group_enables_idle_spinning_immediately() {
+        assert_eager_shared_group_enables_idle_spinning(WorkersPerMemoryRegion::new(nz!(1)));
+    }
+
+    #[test]
+    fn eager_system_group_enables_idle_spinning_immediately() {
+        assert_eager_shared_group_enables_idle_spinning(WorkersPerSystem::new(nz!(1)));
+    }
+
+    /// Verifies that an eager shared-group policy enables its initial spin hint.
+    fn assert_eager_shared_group_enables_idle_spinning(policy: impl WorkerPolicy + Send) {
         with_watchdog(|| {
             let hardware = SystemHardware::fake(HardwareBuilder::from_counts(nz!(2), nz!(1)));
-            let regional = Pool::builder()
+            let pool = Pool::builder()
                 .hardware(hardware.clone())
                 .eager(hardware.all_processors())
-                .worker_policy(WorkersPerMemoryRegion::new(nz!(1)))
+                .worker_policy(policy)
                 .build()
                 .unwrap();
             assert!(
-                regional
-                    .inner
+                pool.inner
                     .groups
                     .iter()
                     .next()
-                    .expect("eager regional binding creates its group")
-                    .state()
-                    .is_idle_spinning()
-            );
-
-            let system = Pool::builder()
-                .hardware(hardware.clone())
-                .eager(hardware.all_processors())
-                .worker_policy(WorkersPerSystem::new(nz!(1)))
-                .build()
-                .unwrap();
-            assert!(
-                system
-                    .inner
-                    .groups
-                    .iter()
-                    .next()
-                    .expect("eager system binding creates its group")
+                    .expect("eager shared binding creates its group")
                     .state()
                     .is_idle_spinning()
             );

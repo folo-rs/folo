@@ -1,13 +1,33 @@
 # Queue and worker lifecycle
 
-Each group eagerly stores regular and urgent queues. Storage layout, shard indexing and capacity
-details appear in [Ownership and coordination](ownership-and-coordination.md). Each submitting
-thread acquires the next shard index once during thread-local initialization, wraps it across the
-64 shards and reuses that cached index for later submissions. A worker's home shard follows its
-worker index, so urgent and regular scans rotate independently from that home. Workers check for
-urgent work across shards before selecting regular work. A concurrent admission on another shard
-can race with that selection, so this is a preference rather than a global dequeue guarantee.
-User task code runs after the selected shard lock is released.
+## Task flow
+
+Policy selection happens before queue admission. On a new route the built-in policy serializes
+group creation, publishes its initial policy state and requests the configured threads. It can
+return the group ID without a handshake with those threads because the queues already exist.
+Established routes do not repeat startup. A known submitting processor takes no registry lock and
+builds no affinity mask.
+
+Admission can finish before a lazily started worker enters `Worker::run()`. Inspection reports the
+admitted task and queue depth in that interval without treating the observation as worker
+readiness or a reservation. Worker participation remains the separate metric exposed by the
+worker lifecycle handshake.
+
+`Worker::run()` enters pool participation, waits for policy binding to return, runs the optional
+policy update and the application's initializer, emits `WorkerJoined`, then enters the worker
+loop. Only construction waits for binding-time initialization or cancellation, whether or not the
+caller supplied an eager selection. Shutdown waits for participating workers to leave `run()`,
+not for their policy-owned OS threads to exit.
+
+## Queue and parking
+
+Each group eagerly owns regular and urgent queues split into shards. A submitting thread and a
+worker use different shard rotations to distribute contention without changing routing decisions.
+[Ownership and coordination](ownership-and-coordination.md#ownership-and-coordination) defines
+the exact producer assignment and worker scan rotation rules. Workers check for urgent work across
+shards before selecting regular work. A concurrent admission on another shard can race with that
+selection, so this is a preference rather than a global dequeue guarantee. User task code runs
+after the selected shard lock is released.
 
 Queue insertion publishes shard lengths and the cumulative admission count while holding the shard
 lock. Workers use the non-empty masks to find work without locking empty shards, and `queue_len()`
@@ -30,23 +50,6 @@ at most one advertised sleeper and calls `Thread::unpark` only after a successfu
 taking a queue or parking lock. Policy updates and shutdown clear every published block's sleeping
 mask and unpark all claimed workers. Notifiers tolerate out-of-order block initialization by
 skipping unpublished indexed blocks.
-
-Policy selection happens before queue admission. On a new route the built-in policy serializes
-group creation, publishes its initial policy state and requests the configured threads. It can
-return the group ID without a handshake with those threads: the queues already exist. Established
-routes do not repeat startup. A known submitting processor takes no registry lock and builds
-no affinity mask.
-
-Admission can finish before a lazily started worker enters `Worker::run()`. Introspection reports
-the admitted task and queue depth in that interval without treating the observation as worker
-readiness or a reservation. Worker participation remains the separate metric exposed by the
-worker lifecycle handshake.
-
-`Worker::run()` enters pool participation, waits for policy binding to return, runs the optional
-policy update and the application's initializer, emits `WorkerJoined`, then enters the worker loop.
-Only construction waits for binding-time initialization or cancellation, whether or not the caller
-supplied an eager selection. Shutdown waits for participating workers to leave `run()`, not for
-their policy-owned OS threads to exit.
 
 ## Worker initialization
 

@@ -286,6 +286,8 @@ mod tests {
         );
     }
 
+    /// Uses a worker-free policy to keep the backlog stable, while direct seeding guarantees
+    /// coverage of multiple shards and both priority classes.
     #[test]
     fn inspection_and_queue_len_sum_multiple_shards() {
         let groups = Arc::new(OnceLock::new());

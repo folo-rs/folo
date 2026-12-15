@@ -25,7 +25,7 @@ use vicinal::policies::{WorkersPerMemoryRegion, WorkersPerProcessor, WorkersPerS
 use vicinal::worker_policy::{
     BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
 };
-use vicinal::{JoinHandle as TaskJoinHandle, Pool, Scheduler};
+use vicinal::{Pool, Scheduler};
 
 #[global_allocator]
 static ALLOCATOR: Allocator<DefaultAllocator> = Allocator::new(DefaultAllocator);
@@ -52,6 +52,8 @@ const WORK_STEP_COUNT: usize = 32;
 /// while exercising the balanced workload in `docs/design.md`.
 const BALANCED_TASKS_PER_PROCESSOR: usize = 1_000;
 
+/// Total tasks across all producers in each worker-policy comparison batch.
+///
 /// Keeps the fixed comparison batch large enough to reveal policy overhead without extending
 /// Criterion samples beyond a bounded microbenchmark.
 const POLICY_COMPARISON_TASK_COUNT: usize = 1_000;
@@ -140,21 +142,16 @@ impl BoundPolicy for IdlePoolBoundPolicy {
 
 impl ProducerTeam {
     /// Creates one producer on each selected processor and waits for every producer to warm up.
-    fn new<F>(
+    fn new<F, C>(
         scheduler: Scheduler,
         selected_processors: &ProcessorSet,
-        task_counts: Vec<usize>,
+        task_count: C,
         task_body: F,
     ) -> Self
     where
         F: Fn() + Copy + Send + 'static,
+        C: Fn(usize) -> usize,
     {
-        assert_eq!(
-            task_counts.len(),
-            selected_processors.len(),
-            "every selected processor must have a task count"
-        );
-
         let participants = selected_processors
             .len()
             .checked_add(1)
@@ -166,8 +163,8 @@ impl ProducerTeam {
         let task_counts = Arc::new(
             selected_processors
                 .iter()
-                .map(Processor::id)
-                .zip(task_counts)
+                .enumerate()
+                .map(|(ordinal, processor)| (processor.id(), task_count(ordinal)))
                 .collect::<BTreeMap<_, _>>(),
         );
 
@@ -1126,13 +1123,11 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
     let processors_with_extra_task = POLICY_COMPARISON_TASK_COUNT
         .checked_rem(processor_count)
         .expect("the selected processor set is nonempty");
-    let task_counts: Vec<usize> = (0..processor_count)
-        .map(|index| {
-            tasks_per_processor
-                .checked_add(usize::from(index < processors_with_extra_task))
-                .expect("the task count fits in usize")
-        })
-        .collect();
+    let task_count = |ordinal| {
+        tasks_per_processor
+            .checked_add(usize::from(ordinal < processors_with_extra_task))
+            .expect("the task count fits in usize")
+    };
 
     let mut group = criterion.benchmark_group("vicinal/policies");
     group.throughput(Throughput::Elements(POLICY_COMPARISON_TASK_COUNT as u64));
@@ -1142,7 +1137,7 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
         "workers_per_processor/1",
         hardware,
         &every_processor,
-        &task_counts,
+        task_count,
         || WorkersPerProcessor::new(nz!(1_u32)),
     );
 
@@ -1153,7 +1148,7 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
         "workers_per_processor/2",
         hardware,
         &every_processor,
-        &task_counts,
+        task_count,
         || WorkersPerProcessor::new(nz!(2_u32)),
     );
 
@@ -1162,7 +1157,7 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
         "workers_per_memory_region",
         hardware,
         &every_processor,
-        &task_counts,
+        task_count,
         || WorkersPerMemoryRegion::new(workers_per_region),
     );
 
@@ -1171,7 +1166,7 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
         "workers_per_system",
         hardware,
         &every_processor,
-        &task_counts,
+        task_count,
         || WorkersPerSystem::new(workers_per_system),
     );
 
@@ -1179,15 +1174,16 @@ fn policy_comparison(criterion: &mut Criterion, hardware: &SystemHardware) {
 }
 
 /// Runs the shared workload for one built-in worker policy.
-fn bench_builtin_policy<P>(
+fn bench_builtin_policy<P, C>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     name: &str,
     hardware: &SystemHardware,
     every_processor: &ProcessorSet,
-    task_counts: &[usize],
+    task_count: C,
     policy: impl Fn() -> P,
 ) where
     P: WorkerPolicy,
+    C: Fn(usize) -> usize + Copy,
 {
     group.bench_function(name, |b| {
         let pool = Pool::builder()
@@ -1196,14 +1192,9 @@ fn bench_builtin_policy<P>(
             .eager(every_processor.clone())
             .build()
             .unwrap();
-        let team = ProducerTeam::new(
-            pool.scheduler(),
-            every_processor,
-            task_counts.to_vec(),
-            || {
-                black_box(simulate_work());
-            },
-        );
+        let team = ProducerTeam::new(pool.scheduler(), every_processor, task_count, || {
+            black_box(simulate_work());
+        });
 
         b.iter_custom(|iterations| team.run_iterations(iterations));
     });
@@ -1238,11 +1229,14 @@ fn system_scaling(
                 .eager(selected_processors.clone())
                 .build()
                 .unwrap();
-            let task_counts = vec![BALANCED_TASKS_PER_PROCESSOR; selected_processors.len()];
-            let team =
-                ProducerTeam::new(pool.scheduler(), &selected_processors, task_counts, || {
+            let team = ProducerTeam::new(
+                pool.scheduler(),
+                &selected_processors,
+                |_| BALANCED_TASKS_PER_PROCESSOR,
+                || {
                     black_box(WORK_SEED);
-                });
+                },
+            );
 
             b.iter_custom(|iterations| team.run_iterations(iterations));
         });
@@ -1258,9 +1252,18 @@ fn system_scaling(
 /// pool, but the fixtures do not require workers to park before submission.
 fn system_burst(criterion: &mut Criterion, hardware: &SystemHardware) {
     let mut group = criterion.benchmark_group("vicinal/spawn/system_burst");
+    let run_batch = |scheduler: &Scheduler, handles: &mut Vec<vicinal::JoinHandle<u32>>| {
+        for _ in 0..TASK_BATCH_SIZE {
+            handles.push(scheduler.spawn(|| black_box(simulate_work())));
+        }
+
+        for handle in handles.drain(..) {
+            black_box(block_on(handle).unwrap());
+        }
+    };
 
     group.bench_function("single", |b| {
-        let (_pool, scheduler, _handles) = system_burst_fixture(hardware);
+        let (_pool, scheduler, _handles) = system_burst_fixture(hardware, run_batch);
 
         b.iter(|| {
             let handle = scheduler.spawn(|| black_box(simulate_work()));
@@ -1269,28 +1272,19 @@ fn system_burst(criterion: &mut Criterion, hardware: &SystemHardware) {
     });
 
     group.bench_function("batch_100", |b| {
-        let (_pool, scheduler, mut handles) = system_burst_fixture(hardware);
+        let (_pool, scheduler, mut handles) = system_burst_fixture(hardware, run_batch);
 
-        b.iter(|| {
-            for _ in 0..TASK_BATCH_SIZE {
-                handles.push(scheduler.spawn(|| black_box(simulate_work())));
-            }
-
-            #[expect(
-                clippy::iter_with_drain,
-                reason = "we reuse the batch vector in the next iteration"
-            )]
-            for handle in handles.drain(..) {
-                black_box(block_on(handle).unwrap());
-            }
-        });
+        b.iter(|| run_batch(&scheduler, &mut handles));
     });
 
     group.finish();
 }
 
 /// Creates and warms a shared pool when Criterion selects a system-burst case.
-fn system_burst_fixture(hardware: &SystemHardware) -> (Pool, Scheduler, Vec<TaskJoinHandle<u32>>) {
+fn system_burst_fixture(
+    hardware: &SystemHardware,
+    run_batch: impl Fn(&Scheduler, &mut Vec<vicinal::JoinHandle<u32>>),
+) -> (Pool, Scheduler, Vec<vicinal::JoinHandle<u32>>) {
     let every_processor = hardware.processors();
     let worker_count = NonZero::new(u32::try_from(every_processor.len()).unwrap()).unwrap();
     let pool = Pool::builder()
@@ -1302,17 +1296,7 @@ fn system_burst_fixture(hardware: &SystemHardware) -> (Pool, Scheduler, Vec<Task
     let scheduler = pool.scheduler();
     let mut handles = Vec::with_capacity(TASK_BATCH_SIZE);
 
-    for _ in 0..TASK_BATCH_SIZE {
-        handles.push(scheduler.spawn(|| black_box(simulate_work())));
-    }
-
-    #[expect(
-        clippy::iter_with_drain,
-        reason = "we reuse the batch vector in the measured iterations"
-    )]
-    for handle in handles.drain(..) {
-        black_box(block_on(handle).unwrap());
-    }
+    run_batch(&scheduler, &mut handles);
 
     (pool, scheduler, handles)
 }
@@ -1371,10 +1355,14 @@ fn balanced_scaling(
                 builder.build().unwrap()
             };
             let scheduler = pool.scheduler();
-            let task_counts = vec![BALANCED_TASKS_PER_PROCESSOR; selected_processors.len()];
-            let team = ProducerTeam::new(scheduler, &selected_processors, task_counts, || {
-                black_box(WORK_SEED);
-            });
+            let team = ProducerTeam::new(
+                scheduler,
+                &selected_processors,
+                |_| BALANCED_TASKS_PER_PROCESSOR,
+                || {
+                    black_box(WORK_SEED);
+                },
+            );
 
             b.iter_custom(|iterations| team.run_iterations(iterations));
         });

@@ -3,6 +3,7 @@
 //! These tests verify full pool functionality with real threads.
 
 use std::iter::repeat_with;
+use std::num::NonZero;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -288,24 +289,25 @@ fn concurrent_spawns_with_fake_hardware() {
 )]
 fn multi_shard_pool_exceeding_shard_count() {
     with_watchdog(|| {
-        const WORKER_COUNT: usize = 70;
+        const WORKER_COUNT: NonZero<u32> = NonZero::new(70).unwrap();
+        let worker_count = usize::try_from(WORKER_COUNT.get()).unwrap();
 
         let pool = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(70_u32)))
+            .worker_policy(WorkersPerSystem::new(WORKER_COUNT))
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
 
         // One blocked task per worker proves they all participate concurrently; it does not prove
         // every worker had parked before submission began.
-        let rendezvous = Arc::new(Barrier::new(WORKER_COUNT));
+        let rendezvous = Arc::new(Barrier::new(worker_count));
         let rendezvous_tasks = repeat_with(|| {
             scheduler.spawn({
                 let rendezvous = Arc::clone(&rendezvous);
                 move || rendezvous.wait()
             })
         })
-        .take(WORKER_COUNT)
+        .take(worker_count)
         .collect::<Vec<_>>();
         for task in rendezvous_tasks {
             block_on(task).unwrap();
@@ -315,14 +317,16 @@ fn multi_shard_pool_exceeding_shard_count() {
             .inspect_groups()
             .next()
             .expect("the system policy creates one group");
-        assert_eq!(group.worker_count(), WORKER_COUNT);
+        assert_eq!(group.worker_count(), worker_count);
         assert_eq!(
             group.admitted_tasks(),
-            u64::try_from(WORKER_COUNT).expect("the test task count fits in the admission metric")
+            u64::try_from(worker_count).expect("the test task count fits in the admission metric")
         );
     });
 }
 
+/// Keeps concurrent regular and urgent submissions covered under Miri with a small fake-hardware
+/// fixture, independently of the native-only scale tests.
 #[test]
 fn workers_per_system_mixed_priority_concurrent_submissions() {
     with_watchdog(|| {
@@ -381,24 +385,25 @@ fn workers_per_system_mixed_priority_concurrent_submissions() {
 #[cfg(not(miri))]
 fn all_500_workers_complete_a_shared_task_batch() {
     with_watchdog(|| {
-        const WORKERS: usize = 500;
+        const WORKER_COUNT: NonZero<u32> = NonZero::new(500).unwrap();
+        let worker_count = usize::try_from(WORKER_COUNT.get()).unwrap();
 
         let pool = Pool::builder()
-            .worker_policy(WorkersPerSystem::new(nz!(500_u32)))
+            .worker_policy(WorkersPerSystem::new(WORKER_COUNT))
             .build()
             .unwrap();
         let scheduler = pool.scheduler();
 
         // One blocked task per worker proves they all participate concurrently; it does not prove
         // every worker had parked before submission began.
-        let synchronized = Arc::new(Barrier::new(WORKERS));
+        let synchronized = Arc::new(Barrier::new(worker_count));
         let handles = repeat_with(|| {
             scheduler.spawn({
                 let synchronized = Arc::clone(&synchronized);
                 move || synchronized.wait()
             })
         })
-        .take(WORKERS)
+        .take(worker_count)
         .collect::<Vec<_>>();
 
         for handle in handles {
@@ -409,8 +414,11 @@ fn all_500_workers_complete_a_shared_task_batch() {
             .inspect_groups()
             .next()
             .expect("the system policy creates one group");
-        assert_eq!(group.worker_count(), WORKERS);
-        assert_eq!(group.admitted_tasks(), WORKERS as u64);
+        assert_eq!(group.worker_count(), worker_count);
+        assert_eq!(
+            group.admitted_tasks(),
+            u64::try_from(worker_count).expect("the test task count fits in the admission metric")
+        );
     });
 }
 

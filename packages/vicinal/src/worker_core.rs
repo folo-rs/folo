@@ -290,7 +290,8 @@ mod tests {
     #[test]
     fn empty_queues_with_shutdown_returns_shutdown() {
         let state = WorkerGroupState::new("shutdown");
-        state.shutdown_flag().store(true, Ordering::Release);
+        // The fixture injects shutdown on this thread; it does not test cross-thread publication.
+        state.shutdown_flag().store(true, Ordering::Relaxed);
 
         let core = WorkerCore::new(&state);
 
@@ -590,7 +591,8 @@ mod tests {
 
         let pool = MultiPool::new();
         let state = WorkerGroupState::new("shutdown-before-task");
-        state.shutdown_flag().store(true, Ordering::Release);
+        // The fixture injects shutdown on this thread; it does not test cross-thread publication.
+        state.shutdown_flag().store(true, Ordering::Relaxed);
 
         let task = alloc_task(&pool, CountingTask::new(&COUNTER));
         state.test_push(0, task, false);

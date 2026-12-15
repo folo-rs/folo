@@ -25,6 +25,13 @@ pub(crate) enum AdmissionOutcome {
     RejectedByShutdown,
 }
 
+/// Describes terminal admission checks completed while a shard remains locked.
+enum LockedAdmissionOutcome {
+    Admitted,
+    RejectedByShutdown,
+    RejectedByPoison,
+}
+
 /// Carries a claimed infrastructure failure across nested submission boundaries.
 ///
 /// `None` means another boundary already claimed the pool's original failure, so this submission
@@ -157,14 +164,20 @@ impl PoolInner {
 
             if self.runtime.is_poisoned() {
                 drop(locked);
-                panic!("worker pool is poisoned");
+                return LockedAdmissionOutcome::RejectedByPoison;
             }
-            // SeqCst observes shutdown before the queue insertion decision and orders the
-            // subsequent poison recheck with terminal publication.
+            // Checking both terminal flags while holding the shard pairs with
+            // `signal_shutdown`'s per-shard barrier. An admission that acquired a shard first
+            // finishes here; later insertion observes terminal publication under the same lock.
             if self.runtime.is_shutdown() || state.shutdown_flag().load(Ordering::SeqCst) {
                 drop(locked);
-                assert!(!self.runtime.is_poisoned(), "worker pool is poisoned");
-                return AdmissionOutcome::RejectedByShutdown;
+                // Recheck poison only after releasing the shard guard. This distinguishes failure
+                // from clean shutdown, including when runtime shutdown bypassed the group flag.
+                return if self.runtime.is_poisoned() {
+                    LockedAdmissionOutcome::RejectedByPoison
+                } else {
+                    LockedAdmissionOutcome::RejectedByShutdown
+                };
             }
 
             let mut prepared = task
@@ -176,6 +189,10 @@ impl PoolInner {
             if TRACK_ADMISSION {
                 prepared.as_pin_mut().mark_admitted();
             }
+            #[cfg(test)]
+            if let Some(before_push) = state.before_locked_push.get() {
+                before_push(shard_index);
+            }
             locked.push(prepared, urgent);
             drop(locked);
 
@@ -184,11 +201,25 @@ impl PoolInner {
             if let Some(after_admission) = state.after_admission.get() {
                 after_admission();
             }
-            AdmissionOutcome::Admitted
+            LockedAdmissionOutcome::Admitted
         }));
 
         let outcome = match outcome {
-            Ok(outcome) => outcome,
+            Ok(LockedAdmissionOutcome::Admitted) => AdmissionOutcome::Admitted,
+            Ok(LockedAdmissionOutcome::RejectedByShutdown) => AdmissionOutcome::RejectedByShutdown,
+            Ok(LockedAdmissionOutcome::RejectedByPoison) => {
+                // Claim the retained cause without manufacturing and reporting a new panic for
+                // ordinary rejection from an already-poisoned runtime.
+                let poison_payload = self.runtime.take_failure();
+                let cancellation = catch_unwind(AssertUnwindSafe(|| {
+                    cancel_rejected_task(&self.runtime, task.take());
+                }));
+                if let Err(payload) = cancellation {
+                    let cleanup_payload = self.runtime.fail_for_submission(payload);
+                    return Err(SubmissionFailure::new(poison_payload.or(cleanup_payload)));
+                }
+                return Err(SubmissionFailure::new(poison_payload));
+            }
             Err(payload) => {
                 let payload = self.runtime.fail_for_submission(payload);
                 cancel_rejected_task(&self.runtime, task.take());
@@ -284,5 +315,287 @@ impl PoolInner {
                 .expect("successful startup is the first branch that consumes this task"),
             urgent,
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Sender, TryRecvError, channel};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use many_cpus::SystemHardware;
+    use many_cpus::fake::HardwareBuilder;
+    use new_zealand::nz;
+    use testing::with_watchdog;
+
+    use super::{AdmissionOutcome, SubmissionFailure};
+    use crate::hooks::WorkerEvent;
+    use crate::worker_group::SHARD_COUNT;
+    use crate::worker_policy::{
+        BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+    };
+    use crate::{
+        ErasedTaskHandle, Pool, PoolRuntime, VicinalTask, alloc_uninit_task_slot, init_task,
+    };
+
+    /// Supplies a group without workers so shutdown owns queued task cleanup.
+    #[derive(Debug)]
+    struct NoWorkerPolicy;
+
+    impl WorkerPolicy for NoWorkerPolicy {
+        fn bind(self, context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+            Ok(NoWorkerBoundPolicy {
+                group: context.groups().add("").id(),
+            })
+        }
+    }
+
+    /// Keeps every task in one group for deterministic queue observation.
+    #[derive(Debug)]
+    struct NoWorkerBoundPolicy {
+        group: WorkerGroupId,
+    }
+
+    impl BoundPolicy for NoWorkerBoundPolicy {
+        fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+            self.group
+        }
+    }
+
+    /// Counts cancellation and destruction of a task accepted before shutdown.
+    struct CountingTask {
+        cancelled: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl VicinalTask for CountingTask {
+        fn call(self: Pin<&mut Self>, _worker: WorkerEvent<'_>, _runtime: &PoolRuntime) {
+            panic!("shutdown must cancel the task before any worker can run it");
+        }
+
+        fn cancel(self: Pin<&mut Self>, _runtime: &PoolRuntime) {
+            self.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for CountingTask {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Releases a deterministic gate even if the coordinating thread unwinds.
+    struct ReleaseOnDrop {
+        sender: Option<Sender<()>>,
+    }
+
+    impl ReleaseOnDrop {
+        fn new(sender: Sender<()>) -> Self {
+            Self {
+                sender: Some(sender),
+            }
+        }
+
+        fn release(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                sender.send(()).unwrap();
+            }
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                _ = sender.send(());
+            }
+        }
+    }
+
+    /// Creates a task whose terminal dispositions are observable by this fixture.
+    fn counting_task(cancelled: Arc<AtomicUsize>, dropped: Arc<AtomicUsize>) -> ErasedTaskHandle {
+        init_task(
+            alloc_uninit_task_slot(),
+            CountingTask { cancelled, dropped },
+        )
+    }
+
+    /// Coordinates the admission and shutdown fixture through one observable event stream.
+    enum ShutdownAdmissionEvent {
+        AdmissionHeld(usize),
+        AdmissionDone(Result<AdmissionOutcome, SubmissionFailure>),
+        ShutdownBlockedOnShard(usize),
+        ShutdownDone,
+    }
+
+    /// Reports early thread exit so the coordinator never waits for an absent fixture event.
+    struct ReportThreadExitOnDrop {
+        sender: Sender<ShutdownAdmissionEvent>,
+        event: Option<ShutdownAdmissionEvent>,
+    }
+
+    impl ReportThreadExitOnDrop {
+        fn admission(sender: Sender<ShutdownAdmissionEvent>) -> Self {
+            Self {
+                sender,
+                event: Some(ShutdownAdmissionEvent::AdmissionDone(Err(
+                    SubmissionFailure::new(None),
+                ))),
+            }
+        }
+
+        fn shutdown(sender: Sender<ShutdownAdmissionEvent>) -> Self {
+            Self {
+                sender,
+                event: Some(ShutdownAdmissionEvent::ShutdownDone),
+            }
+        }
+
+        fn completed(&mut self) {
+            _ = self.event.take();
+        }
+    }
+
+    impl Drop for ReportThreadExitOnDrop {
+        fn drop(&mut self) {
+            if let Some(event) = self.event.take() {
+                _ = self.sender.send(event);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(test, mutants::skip)]
+    fn shutdown_waits_for_admission_holding_accepted_task_shard() {
+        with_watchdog(|| {
+            const HELD_SHARD: usize = 1;
+
+            let pool = Pool::builder()
+                .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                    nz!(1),
+                    nz!(1),
+                )))
+                .worker_policy(NoWorkerPolicy)
+                .build()
+                .unwrap();
+            let inner = Arc::clone(&pool.inner);
+            let group = pool.inner.groups.iter().next().unwrap();
+            let state = group.state();
+            let (event_sender, events) = channel();
+            let (admission_release_sender, admission_release) = channel();
+            let admission_release = Mutex::new(admission_release);
+            assert!(
+                state
+                    .before_locked_push
+                    .set(Box::new({
+                        let event_sender = event_sender.clone();
+                        move |shard_index| {
+                            event_sender
+                                .send(ShutdownAdmissionEvent::AdmissionHeld(shard_index))
+                                .unwrap();
+                            admission_release.lock().unwrap().recv().unwrap();
+                        }
+                    }))
+                    .is_ok()
+            );
+            assert!(
+                state
+                    .on_shutdown_shard_barrier_contended
+                    .set(Box::new({
+                        let event_sender = event_sender.clone();
+                        move |shard_index| {
+                            _ = event_sender
+                                .send(ShutdownAdmissionEvent::ShutdownBlockedOnShard(shard_index));
+                        }
+                    }))
+                    .is_ok()
+            );
+            let cancelled = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicUsize::new(0));
+
+            thread::scope(|scope| {
+                let mut release_admission = ReleaseOnDrop::new(admission_release_sender);
+                scope.spawn({
+                    let inner = Arc::clone(&inner);
+                    let cancelled = Arc::clone(&cancelled);
+                    let dropped = Arc::clone(&dropped);
+                    let event_sender = event_sender.clone();
+                    move || {
+                        state.set_test_producer_shard(HELD_SHARD);
+                        let mut report_exit =
+                            ReportThreadExitOnDrop::admission(event_sender.clone());
+                        let outcome = inner.enqueue_result::<false>(
+                            state,
+                            counting_task(cancelled, dropped),
+                            false,
+                        );
+                        event_sender
+                            .send(ShutdownAdmissionEvent::AdmissionDone(outcome))
+                            .unwrap();
+                        report_exit.completed();
+                    }
+                });
+
+                let ShutdownAdmissionEvent::AdmissionHeld(shard_index) = events.recv().unwrap()
+                else {
+                    panic!("admission thread exited before holding its shard");
+                };
+                assert_eq!(shard_index, HELD_SHARD);
+                assert_ne!(shard_index, 0);
+                assert!(shard_index < SHARD_COUNT);
+                scope.spawn({
+                    let inner = Arc::clone(&inner);
+                    let event_sender = event_sender.clone();
+                    move || {
+                        let mut report_exit =
+                            ReportThreadExitOnDrop::shutdown(event_sender.clone());
+                        inner.shutdown_and_wait_for_workers();
+                        event_sender
+                            .send(ShutdownAdmissionEvent::ShutdownDone)
+                            .unwrap();
+                        report_exit.completed();
+                    }
+                });
+
+                let ShutdownAdmissionEvent::ShutdownBlockedOnShard(blocked_shard) =
+                    events.recv().unwrap()
+                else {
+                    panic!("shutdown thread exited before blocking on the held shard");
+                };
+                assert_eq!(blocked_shard, shard_index);
+                assert!(inner.runtime.is_shutdown());
+                assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+
+                release_admission.release();
+                let mut admission_done = false;
+                let mut shutdown_done = false;
+                while !admission_done || !shutdown_done {
+                    match events.recv().unwrap() {
+                        ShutdownAdmissionEvent::AdmissionDone(Ok(AdmissionOutcome::Admitted)) => {
+                            admission_done = true;
+                        }
+                        ShutdownAdmissionEvent::AdmissionDone(_) => {
+                            panic!("admission did not complete successfully")
+                        }
+                        ShutdownAdmissionEvent::ShutdownBlockedOnShard(_) => {
+                            panic!("shutdown reported unexpected shard contention")
+                        }
+                        ShutdownAdmissionEvent::ShutdownDone => {
+                            shutdown_done = true;
+                        }
+                        ShutdownAdmissionEvent::AdmissionHeld(_) => {
+                            panic!("admission reported its held state more than once")
+                        }
+                    }
+                }
+            });
+
+            assert_eq!(cancelled.load(Ordering::Acquire), 1);
+            assert_eq!(dropped.load(Ordering::Acquire), 1);
+            assert!(state.test_queue_is_empty());
+        });
     }
 }
