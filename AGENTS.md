@@ -69,7 +69,7 @@ directly:
 * **Make version decisions reviewable in the PR.** Run `increment-versions` without a
   separate approval gate; human review of the complete PR is the approval step.
   Keep a **Version/release plan** section current with every expanded-plan package/group,
-  previous and proposed versions, change levels, and substantive reasons, including
+  previous and new versions, semantic change levels, and comments, including
   dependent/group movements; explicitly state when there are no released-content or
   version changes.
   Follow [docs/git-workflow.md](docs/git-workflow.md#versionrelease-plan-section) and

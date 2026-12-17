@@ -188,8 +188,9 @@ the full admitted group and explain any member resolved separately or excluded,
 using non-closing links for unresolved work. Keep closing references synchronized
 with the actual repair scope; membership alone does not justify closure.
 Maintain the full **Version/release plan**: every affected package/group, previous
-and proposed versions, change levels and reasons, including dependent/group
-movements; explicitly state when released content and versions do not change.
+and new versions, semantic change levels and comments, including dependent/group
+movements, following `increment-versions`; explicitly state when released content
+and versions do not change.
 Do not replace this with an attestation, registry entry or managed-repair marker.
 
 For a stacked repair, create the PR from this session against its verified parent
