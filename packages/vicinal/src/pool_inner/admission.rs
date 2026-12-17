@@ -321,25 +321,32 @@ impl PoolInner {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::panic::Location;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, TryRecvError, channel};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    use futures::FutureExt;
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
     use new_zealand::nz;
     use testing::with_watchdog;
 
-    use super::{AdmissionOutcome, SubmissionFailure};
-    use crate::hooks::WorkerEvent;
+    use super::{AdmissionOutcome, SubmissionFailure, cancel_rejected_task};
+    use crate::hooks::{
+        PoolHooksConfig, TaskAllocation, TaskCompletion, TaskInfo, TaskObserver,
+        TaskObserverFactory, TaskPriority, TypedTaskObserverFactory, WorkerEvent,
+    };
+    use crate::metrics::CLOCK;
     use crate::worker_group::SHARD_COUNT;
     use crate::worker_policy::{
         BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
     };
     use crate::{
-        ErasedTaskHandle, Pool, PoolRuntime, VicinalTask, alloc_uninit_task_slot, init_task,
+        ErasedTaskHandle, JoinHandle, JoinedReservation, Pool, PoolRuntime, VicinalTask,
+        alloc_uninit_task_slot, init_task, rent_result_channel,
     };
 
     /// Supplies a group without workers so shutdown owns queued task cleanup.
@@ -597,5 +604,61 @@ mod tests {
             assert_eq!(dropped.load(Ordering::Acquire), 1);
             assert!(state.test_queue_is_empty());
         });
+    }
+
+    #[test]
+    fn rejected_observer_panic_preserves_cancellation_and_poisons_runtime() {
+        struct PanickingObserver;
+
+        impl TaskObserver for PanickingObserver {
+            type Guard<'a> = ();
+
+            fn started(&mut self, _worker: WorkerEvent<'_>) -> Self::Guard<'_> {}
+
+            fn completed(self, completion: TaskCompletion) {
+                assert_eq!(completion, TaskCompletion::NotAdmitted);
+                panic!("terminal observer panic");
+            }
+        }
+
+        let runtime = PoolRuntime::new(1, "rejected".to_owned(), None, PoolHooksConfig::default());
+        let groups = WorkerGroups::new(Arc::clone(&runtime));
+        let group_id = groups.add("").id();
+        let (sender, receiver) = rent_result_channel();
+        let mut body = Some(|| 31);
+        let mut reservation = JoinedReservation::new(
+            &mut body,
+            sender,
+            CLOCK.with_borrow_mut(fast_time::Clock::now),
+        );
+        let factory = TypedTaskObserverFactory::new(|_: TaskInfo<'_>| PanickingObserver);
+        let observer = factory.create_and_allocate(
+            TaskInfo::new(
+                "rejected",
+                group_id,
+                TaskPriority::Regular,
+                Location::caller(),
+                0,
+            ),
+            &mut reservation,
+        );
+        reservation.initialize(observer);
+
+        cancel_rejected_task(&runtime, Some(reservation.into_handle()));
+
+        let error = JoinHandle::new(receiver)
+            .now_or_never()
+            .expect("rejected cancellation delivers synchronously")
+            .unwrap_err();
+        assert!(error.is_cancel());
+        assert_eq!(error.into_body().unwrap()(), 31);
+        assert!(runtime.is_poisoned());
+        assert!(
+            runtime
+                .take_failure()
+                .expect("observer panic remains the retained poison")
+                .downcast_ref::<&str>()
+                .is_some()
+        );
     }
 }

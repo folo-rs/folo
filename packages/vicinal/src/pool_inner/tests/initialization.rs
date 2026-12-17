@@ -202,8 +202,8 @@ fn admission_is_observable_after_worker_completion_before_submission_returns() {
             submission_finished.send(()).unwrap();
         });
 
-        admission_pause.recv().unwrap();
         task_completion.recv().unwrap();
+        admission_pause.recv().unwrap();
         let submission_state = submission_completion.try_recv();
         let sample = pool.inspect_groups().next();
 

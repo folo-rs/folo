@@ -1492,7 +1492,9 @@ impl WorkerGroupState {
 
         while regular_mask != 0 {
             let index = regular_mask.trailing_zeros() as usize;
+            let previous = regular_mask;
             regular_mask &= regular_mask.wrapping_sub(1);
+            debug_assert!(regular_mask < previous);
             len = len
                 .checked_add(self.shard(index).regular_len.load(Ordering::Acquire))
                 .expect("queue allocations coexist in one addressable process space");
@@ -1500,7 +1502,9 @@ impl WorkerGroupState {
 
         while urgent_mask != 0 {
             let index = urgent_mask.trailing_zeros() as usize;
+            let previous = urgent_mask;
             urgent_mask &= urgent_mask.wrapping_sub(1);
+            debug_assert!(urgent_mask < previous);
             len = len
                 .checked_add(self.shard(index).urgent_len.load(Ordering::Acquire))
                 .expect("queue allocations coexist in one addressable process space");
@@ -1833,13 +1837,15 @@ mod tests {
     use std::cell::Cell;
     use std::fmt::{Display, Formatter, Result as FmtResult};
     use std::marker::PhantomPinned;
-    use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any};
+    use std::panic::{
+        AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, panic_any, resume_unwind,
+    };
     use std::pin::Pin;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Barrier, Condvar, Mutex};
-    use std::thread::{scope as thread_scope, yield_now};
+    use std::thread::{Thread, current, panicking, scope as thread_scope, yield_now};
 
     use many_cpus::SystemHardware;
     use many_cpus::fake::HardwareBuilder;
@@ -2425,6 +2431,36 @@ mod tests {
     }
 
     #[test]
+    fn regular_scan_advances_after_replenishing_dequeued_shard() {
+        let state = WorkerGroupState::new("replenished-shard-scan-progress");
+        state.test_push(0, test_task(), false);
+        state.test_push(1, test_task(), false);
+        let mut cursor = ShardScanCursor::new(0);
+
+        drop(state.pop(&mut cursor).unwrap());
+        state.test_push(0, test_task(), false);
+        drop(state.pop(&mut cursor).unwrap());
+
+        // Cursor advancement must prefer shard one before returning to the replenished shard.
+        assert!(
+            state
+                .test_shard_queues(1)
+                .lock()
+                .expect(NEVER_POISONED)
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .test_shard_queues(0)
+                .lock()
+                .expect(NEVER_POISONED)
+                .regular
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn urgent_replenishment_does_not_stall_regular_scan_progress() {
         let state = WorkerGroupState::new("mixed-priority-scan-progress");
 
@@ -2653,7 +2689,7 @@ mod tests {
             let (completed_sender, completed) = channel();
             let start = Arc::new(Barrier::new(3));
 
-            thread_scope(|scope| {
+            let (observed, masked_indices) = thread_scope(|scope| {
                 for _ in 0..WORKERS {
                     scope.spawn({
                         let state = Arc::clone(&state);
@@ -2697,27 +2733,28 @@ mod tests {
 
                 let mut observed: [u32; WORKERS] = from_fn(|_| indices.recv().unwrap());
                 observed.sort_unstable();
-                let high_index = u32::try_from(HIGH_SHARD)
-                    .expect("the fixed shard count fits in a worker index");
-                assert_eq!(
-                    observed,
-                    [
-                        high_index,
-                        high_index + 1,
-                        u32::try_from(SHARD_COUNT).unwrap(),
-                        u32::try_from(SHARD_COUNT + 1).unwrap(),
-                    ]
-                );
                 let masked_indices =
                     observed.map(|value| ShardScanCursor::new(value as usize).urgent);
-                assert_eq!(masked_indices, [HIGH_SHARD, SHARD_MASK, 0, 1]);
                 start.wait();
 
                 for _ in 0..TASKS {
                     completed.recv().unwrap();
                 }
                 state.signal_shutdown();
+                (observed, masked_indices)
             });
+            let high_index =
+                u32::try_from(HIGH_SHARD).expect("the fixed shard count fits in a worker index");
+            assert_eq!(
+                observed,
+                [
+                    high_index,
+                    high_index + 1,
+                    u32::try_from(SHARD_COUNT).unwrap(),
+                    u32::try_from(SHARD_COUNT + 1).unwrap(),
+                ]
+            );
+            assert_eq!(masked_indices, [HIGH_SHARD, SHARD_MASK, 0, 1]);
 
             assert!(state.test_queue_is_empty());
         });
@@ -2726,6 +2763,44 @@ mod tests {
     #[test]
     #[cfg_attr(test, mutants::skip)]
     fn cross_block_registration_wake_and_shutdown() {
+        /// Aborts the task rendezvous and wakes every worker during controller unwinding.
+        struct ControllerPanicGuard<'a> {
+            state: &'a WorkerGroupState,
+            task_barrier: &'a Arc<(Mutex<(usize, bool)>, Condvar)>,
+            workers: &'a [Thread],
+        }
+
+        impl Drop for ControllerPanicGuard<'_> {
+            fn drop(&mut self) {
+                if panicking() {
+                    let (lock, cvar) = &**self.task_barrier;
+                    lock.lock().expect(NEVER_POISONED).1 = true;
+                    cvar.notify_all();
+                    self.state.signal_shutdown();
+                    for worker in self.workers {
+                        worker.unpark();
+                    }
+                }
+            }
+        }
+
+        /// Releases the task rendezvous and wakes siblings if a worker unwinds.
+        struct PanicShutdownGuard<'a> {
+            state: &'a WorkerGroupState,
+            task_barrier: &'a Arc<(Mutex<(usize, bool)>, Condvar)>,
+        }
+
+        impl Drop for PanicShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if panicking() {
+                    let (lock, cvar) = &**self.task_barrier;
+                    lock.lock().expect(NEVER_POISONED).1 = true;
+                    cvar.notify_all();
+                    self.state.signal_shutdown();
+                }
+            }
+        }
+
         with_watchdog(|| {
             const WORKERS: usize = 4;
 
@@ -2745,10 +2820,10 @@ mod tests {
                     .set(Box::new(move || sleeping_sender.send(()).unwrap()))
                     .is_ok()
             );
-            let task_barrier = Arc::new(Barrier::new(WORKERS));
             let (completed_sender, completed) = channel();
             let (updated_sender, updated) = channel();
             let (shutdown_sender, shutdown) = channel();
+            let task_barrier = Arc::new((Mutex::new((0_usize, false)), Condvar::new()));
 
             thread_scope(|scope| {
                 for worker in 0..WORKERS {
@@ -2759,9 +2834,14 @@ mod tests {
                         let completed_sender = completed_sender.clone();
                         let updated_sender = updated_sender.clone();
                         let shutdown_sender = shutdown_sender.clone();
+                        let task_barrier = Arc::clone(&task_barrier);
                         move || {
+                            let _shutdown_on_panic = PanicShutdownGuard {
+                                state: &state,
+                                task_barrier: &task_barrier,
+                            };
                             let slot = state.register_park_slot();
-                            slot_sender.send(slot.bit).unwrap();
+                            slot_sender.send((slot.bit, current())).unwrap();
                             let mut cursor = ShardScanCursor::new(worker);
                             loop {
                                 let outcome = slot.park_until_event(0);
@@ -2782,8 +2862,23 @@ mod tests {
                         }
                     });
                 }
+                drop(slot_sender);
+                drop(completed_sender);
+                drop(updated_sender);
+                drop(shutdown_sender);
 
-                let mut bits: [u64; WORKERS] = from_fn(|_| slots.recv().unwrap());
+                let mut bits = Vec::with_capacity(WORKERS);
+                let mut workers = Vec::with_capacity(WORKERS);
+                for _ in 0..WORKERS {
+                    let (bit, thread) = slots.recv().expect("each worker reports its registration");
+                    bits.push(bit);
+                    workers.push(thread);
+                }
+                let _controller_panic_guard = ControllerPanicGuard {
+                    state: &state,
+                    task_barrier: &task_barrier,
+                    workers: &workers,
+                };
                 bits.sort_unstable();
                 assert_eq!(bits, [1, 2, 1 << 62, 1 << 63]);
                 assert_eq!(state.park_blocks.published_blocks.load(Ordering::SeqCst), 2);
@@ -2802,7 +2897,17 @@ mod tests {
                             state.test_push(
                                 shard,
                                 callback_task(move || {
-                                    task_barrier.wait();
+                                    let (lock, cvar) = &*task_barrier;
+                                    let mut rendezvous = lock.lock().expect(NEVER_POISONED);
+                                    rendezvous.0 += 1;
+                                    if rendezvous.0 == WORKERS {
+                                        cvar.notify_all();
+                                    } else {
+                                        while rendezvous.0 < WORKERS && !rendezvous.1 {
+                                            rendezvous =
+                                                cvar.wait(rendezvous).expect(NEVER_POISONED);
+                                        }
+                                    }
                                 }),
                                 shard & 1 != 0,
                             );
@@ -3229,6 +3334,10 @@ mod tests {
                 group.set_idle_spinning(true);
                 assert!(state.is_idle_spinning());
                 group.enqueue_update();
+                if state.update_revision().load(Ordering::Acquire) == 0 {
+                    state.signal_shutdown();
+                    panic!("enqueue_update did not publish a policy-update revision");
+                }
                 updated.recv().unwrap();
                 sleeping.recv().unwrap();
 
@@ -3476,7 +3585,8 @@ mod tests {
                     );
                     let after_first_sleepers =
                         block.map(|block| block.sleeping_mask.load(Ordering::SeqCst).count_ones());
-                    let after_first_queue_len = state.queue_len();
+                    let after_first_queue_len =
+                        catch_unwind(AssertUnwindSafe(|| state.queue_len()));
 
                     // Second admission from the same producer appends to the already non-empty
                     // shard and must still claim the remaining sleeping worker bit.
@@ -3503,6 +3613,10 @@ mod tests {
                         after_second_mask,
                     )
                 });
+            let after_first_queue_len = match after_first_queue_len {
+                Ok(len) => len,
+                Err(payload) => resume_unwind(payload),
+            };
 
             assert_eq!(initial_sleepers, Some(2));
             assert_eq!(after_first_sleepers, Some(1));

@@ -110,7 +110,61 @@ exclude_re = [
     # Failure publication and draining release queued captures that unblock participating
     # workers. Omitting this boundary strands those workers before cleanup can complete.
     # As with the drain exclusions above, keep all non-no-op mutations enabled.
-    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail_for_submission -> Option<Box<dyn Any \+ Send>> with None$',
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::fail_for_submission -> Option<Box<dyn Any \+ ?Send>> with None$',
+
+    # Leaving Publishing without finalizing it strands construction/failure-publication waiters.
+    "packages/vicinal/src/pool_runtime\\.rs:\\d+:\\d+: replace <impl Drop for FinishFailurePublicationGuard<'_>>::drop with \\(\\)$",
+
+    # Multiple failure and policy fixtures wait on hook/external channels driven by fire-and-forget
+    # tasks; turning submission into a no-op strands those waiters with watchdogs disabled.
+    'packages/vicinal/src/scheduler\.rs:\d+:\d+: replace Scheduler::spawn_and_forget with \(\)$',
+    'packages/vicinal/src/scheduler\.rs:\d+:\d+: replace Scheduler::spawn_internal_and_forget -> Result<\(\), SubmissionFailure> with Ok\(\(\)\)$',
+
+    # Reporting successful execution as Shutdown loses the consumer for subsequent queued work.
+    "packages/vicinal/src/worker_core\\.rs:\\d+:\\d+: delete ! in WorkerCore<'_>::run_dequeued_with_worker$",
+
+    # Wrong prefix routing hides sleepers from notifier probes or panics before registration acknowledgement.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace < with (==|>|<=) in ParkBlocks::get_or_init_block$',
+
+    # Shutdown broadcast cannot reach already parked continuation workers; their scoped join waits forever.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace ParkBlocks::continuation_blocks -> impl Iterator<Item =&ParkBlock> with ::std::iter::empty\(\)$',
+
+    # Retaining a contended/empty shard or forcing `has_other_candidates` trips a worker-side
+    # assertion under contention, which does not release controllers waiting for callback
+    # completions before they initiate shutdown.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: delete ! in WorkerGroupState::pop_from_mask$',
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace (&= with \|=|<< with >>|!= with ==|& with (\||\^)) in WorkerGroupState::pop_from_mask$',
+
+    # An unrelated false flag defeats before-task cancellation; cancellation-dependent waiters can strand.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::shutdown_flag -> &AtomicBool with Box::leak\(Box::new\(Default::default\(\)\)\)$',
+
+    # A zero sleeping bit hides nonzero-offset sleepers from enqueue and shutdown wakeups.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace << with >> in WorkerGroupState::register_park_slot$',
+
+    # Equivalent: performance-only fast-path guards; the underlying optional hook registration
+    # still controls whether any callback runs. Keep `-> false` enabled.
+    'packages/vicinal/src/pool_runtime\.rs:\d+:\d+: replace PoolRuntime::has_lifecycle_hook -> bool with true$',
+    'packages/vicinal/src/hooks/registry\.rs:\d+:\d+: replace PoolHooks::has_lifecycle -> bool with true$',
+
+    # Equivalent: unsigned `unpushed_tasks >= 0` makes the exit push unconditional; pending
+    # observations are still published, with only an extra empty push when zero. Keep `drop`, `<`, `==` enabled.
+    'packages/vicinal/src/pool_inner/worker_loop\.rs:\d+:\d+: replace > with >= in <impl Drop for WorkerMetricsExitPush>::drop$',
+
+    # Equivalent: consuming `self` drops the sole field (`task`, or runs `Drop` which takes and
+    # invokes the same completion/cancellation) before returning; observable behavior is identical.
+    'packages/vicinal/src/task\.rs:\d+:\d+: replace <impl ObservedBody for ObservedForgetBody<F>>::cancel with \(\)$',
+    'packages/vicinal/src/task\.rs:\d+:\d+: replace PendingTerminal<B>::finish with \(\)$',
+    'packages/vicinal/src/task\.rs:\d+:\d+: replace PendingCancellation<B>::cancel with \(\)$',
+    "packages/vicinal/src/task\\.rs:\\d+:\\d+: replace ObservedTaskCleanup<'a, B>::disarm with \\(\\)$",
+
+    # Equivalent: both `|=` and `&=` still evaluate the RHS (`fail` / `discard_update`), and
+    # `WorkerExitGuard::drop` dispatches both `handling_failure` branches to `PoolRuntime::fail`
+    # while ignoring the return value.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace \|= with &= in WorkerGroup::run_worker$',
+
+    # Equivalent: shard cursor rotation and producer-shard selection are contention-distribution
+    # hints; `pick_shard` masks against occupancy and preserves priority and eligibility.
+    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::producer_shard -> usize with 1$',
 
     # Skipping lazy worker startup leaves published routes without workers, stranding
     # lazy-initialization tests with mutation watchdogs disabled.

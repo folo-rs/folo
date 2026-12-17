@@ -7,6 +7,8 @@
 //! during continuous work, and when it exits.
 
 use std::cell::RefCell;
+#[cfg(test)]
+use std::thread::LocalKey;
 
 use fast_time::Clock;
 use nm::{Event, Magnitude, MetricsPusher, Push};
@@ -59,4 +61,43 @@ thread_local! {
 /// phase cannot publish any remaining observations, but publication must not introduce a panic.
 pub(crate) fn push_worker_metrics() {
     _ = WORKER_METRICS_PUSHER.try_with(MetricsPusher::push);
+}
+
+/// Gives unit tests access to the worker's pusher without widening production visibility.
+#[cfg(test)]
+pub(crate) fn test_worker_metrics_pusher() -> &'static LocalKey<MetricsPusher> {
+    &WORKER_METRICS_PUSHER
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use nm::{Event, Push, Report};
+
+    use super::*;
+
+    thread_local! {
+        /// Supplies one uniquely named observation that this test publishes.
+        static TEST_PUSH_EVENT: Event<Push> = Event::builder()
+            .name("vicinal_push_worker_metrics_test")
+            .pusher_local(&WORKER_METRICS_PUSHER)
+            .build();
+    }
+
+    #[test]
+    fn push_worker_metrics_publishes_pending_observations() {
+        const SAMPLE: i64 = 1;
+
+        TEST_PUSH_EVENT.with(|event| event.observe(SAMPLE));
+
+        push_worker_metrics();
+
+        // Push publication promises that the observed event is visible in the next report.
+        let count = Report::collect()
+            .events()
+            .find(|metrics| metrics.name().as_ref() == "vicinal_push_worker_metrics_test")
+            .expect("the worker metrics push publishes the observed event")
+            .count();
+        assert_eq!(count, 1);
+    }
 }

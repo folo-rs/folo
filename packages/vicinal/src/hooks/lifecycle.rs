@@ -140,4 +140,21 @@ mod tests {
     assert_impl_all!(PoolEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(GroupEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(WorkerEvent<'_>: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+
+    #[test]
+    fn event_pool_names_preserve_distinctive_names() {
+        let pool_name = "alpha-pool";
+        let runtime = crate::PoolRuntime::new(
+            1,
+            pool_name.to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_groups::WorkerGroups::new(runtime);
+        let group_id = groups.add("").id();
+
+        assert_eq!(PoolEvent::new(pool_name).pool_name(), pool_name);
+        assert_eq!(GroupEvent::new(pool_name, group_id).pool_name(), pool_name);
+        assert_eq!(WorkerEvent::new(pool_name, group_id).pool_name(), pool_name);
+    }
 }

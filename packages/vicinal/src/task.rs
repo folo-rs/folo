@@ -669,3 +669,448 @@ impl<F: FnOnce() + Send + 'static> TaskAllocation for ForgetReservation<'_, F> {
         ));
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::mem::size_of;
+    use std::panic::{AssertUnwindSafe, Location, catch_unwind, panic_any};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use futures::FutureExt;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    use super::*;
+    use crate::JoinHandle;
+    use crate::hooks::{
+        TaskCompletion, TaskInfo, TaskObserver, TaskPriority, TypedTaskObserverFactory,
+        erase_observer_for_test,
+    };
+    use crate::worker_groups::WorkerGroups;
+    use crate::worker_policy::WorkerGroupId;
+
+    /// Supplies a live worker identity and runtime for in-process task cleanup.
+    struct RuntimeFixture {
+        runtime: Arc<PoolRuntime>,
+        _groups: WorkerGroups,
+        group_id: WorkerGroupId,
+    }
+
+    impl RuntimeFixture {
+        fn new(pool_name: &str) -> Self {
+            let runtime = PoolRuntime::new(
+                1,
+                pool_name.to_owned(),
+                None,
+                crate::hooks::PoolHooksConfig::default(),
+            );
+            let groups = WorkerGroups::new(Arc::clone(&runtime));
+            let group_id = groups.add("").id();
+            Self {
+                runtime,
+                _groups: groups,
+                group_id,
+            }
+        }
+
+        fn worker<'a>(&self, pool_name: &'a str) -> WorkerEvent<'a> {
+            WorkerEvent::new(pool_name, self.group_id)
+        }
+    }
+
+    /// Records the observer contract without relying on production logging or global state.
+    struct RecordingObserver {
+        completions: Arc<Mutex<Vec<TaskCompletion>>>,
+        starts: Arc<Mutex<Vec<String>>>,
+        guard_panics: bool,
+    }
+
+    impl TaskObserver for RecordingObserver {
+        type Guard<'a> = RecordingGuard;
+
+        fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+            self.starts
+                .lock()
+                .unwrap()
+                .push(worker.pool_name().to_owned());
+            RecordingGuard {
+                guard_drops: Arc::new(AtomicUsize::new(0)),
+                panics: self.guard_panics,
+            }
+        }
+
+        fn completed(self, completion: TaskCompletion) {
+            self.completions.lock().unwrap().push(completion);
+        }
+    }
+
+    /// Exercises guard lifetime and an optional panic after the task body returns.
+    struct RecordingGuard {
+        guard_drops: Arc<AtomicUsize>,
+        panics: bool,
+    }
+
+    impl Drop for RecordingGuard {
+        fn drop(&mut self) {
+            self.guard_drops.fetch_add(1, Ordering::Relaxed);
+            assert!(!self.panics, "observer guard panic");
+        }
+    }
+
+    /// Stores the number of error-level tracing events in one subscriber scope.
+    struct ErrorEventCounter(Arc<AtomicUsize>);
+
+    impl Subscriber for ErrorEventCounter {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.level() == &Level::ERROR
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if event.metadata().level() == &Level::ERROR {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    fn observed_joined<F, R>(
+        body: F,
+        observer: RecordingObserver,
+    ) -> (ErasedTaskHandle, JoinHandle<R>)
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (sender, receiver) = rent_result_channel();
+        let task = ObservedTask {
+            body: Some(ObservedJoinedBody { task: body, sender }),
+            spawn_time: CLOCK.with_borrow_mut(Clock::now),
+            observer: Some(erase_observer_for_test(observer)),
+            pending_terminal: None,
+            admitted: false,
+        };
+        (
+            init_task(alloc_uninit_task_slot(), task),
+            JoinHandle::new(receiver),
+        )
+    }
+
+    fn recording_observer(completions: Arc<Mutex<Vec<TaskCompletion>>>) -> RecordingObserver {
+        RecordingObserver {
+            completions,
+            starts: Arc::new(Mutex::new(Vec::new())),
+            guard_panics: false,
+        }
+    }
+
+    #[test]
+    fn task_dispatch_preserves_pool_name_and_joined_reservation_executes() {
+        let fixture = RuntimeFixture::new("dispatch-pool");
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let factory = TypedTaskObserverFactory::new({
+            let completions = Arc::clone(&completions);
+            let starts = Arc::clone(&starts);
+            move |info: TaskInfo<'_>| {
+                assert_eq!(info.pool_name(), "dispatch-pool");
+                RecordingObserver {
+                    completions: Arc::clone(&completions),
+                    starts: Arc::clone(&starts),
+                    guard_panics: false,
+                }
+            }
+        });
+        let dispatch = TaskDispatch::new(
+            Arc::from("dispatch-pool"),
+            AssertUnwindSafe(Arc::new(factory)),
+        );
+        let (sender, receiver) = rent_result_channel();
+        let mut body = Some(|| 42_u64);
+        let mut reservation =
+            JoinedReservation::new(&mut body, sender, CLOCK.with_borrow_mut(Clock::now));
+        let observer = dispatch.factory().create_and_allocate(
+            TaskInfo::new(
+                dispatch.pool_name(),
+                fixture.group_id,
+                TaskPriority::Regular,
+                Location::caller(),
+                size_of::<u64>(),
+            ),
+            &mut reservation,
+        );
+        reservation.initialize(observer);
+        let mut task = reservation.into_handle();
+
+        task.as_pin_mut()
+            .call(fixture.worker("dispatch-pool"), &fixture.runtime);
+        assert_eq!(
+            JoinHandle::new(receiver)
+                .now_or_never()
+                .expect("completed task is already ready")
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::Returned]
+        );
+        assert_eq!(starts.lock().unwrap().as_slice(), ["dispatch-pool"]);
+    }
+
+    #[test]
+    fn observed_joined_finish_delivers_return_and_panic() {
+        let fixture = RuntimeFixture::new("joined-finish");
+        for panics in [false, true] {
+            let completions = Arc::new(Mutex::new(Vec::new()));
+            let (mut task, handle) = observed_joined(
+                move || {
+                    if panics {
+                        panic_any("body panic");
+                    }
+                    42
+                },
+                recording_observer(Arc::clone(&completions)),
+            );
+
+            task.as_pin_mut()
+                .call(fixture.worker("joined-finish"), &fixture.runtime);
+            let result = handle
+                .now_or_never()
+                .expect("completed task is already ready");
+
+            if panics {
+                assert!(result.unwrap_err().is_panic());
+                assert_eq!(
+                    completions.lock().unwrap().as_slice(),
+                    &[TaskCompletion::Panicked]
+                );
+            } else {
+                assert_eq!(result.unwrap(), 42);
+                assert_eq!(
+                    completions.lock().unwrap().as_slice(),
+                    &[TaskCompletion::Returned]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joined_cancellation_recovers_original_body() {
+        let fixture = RuntimeFixture::new("joined-cancel");
+        let captures = Arc::new(AtomicUsize::new(0));
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let body_capture = Arc::clone(&captures);
+        let (mut task, handle) = observed_joined(
+            move || {
+                body_capture.fetch_add(1, Ordering::Relaxed);
+                23
+            },
+            recording_observer(Arc::clone(&completions)),
+        );
+        task.as_pin_mut().cancel(&fixture.runtime);
+        assert_eq!(
+            completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::NotAdmitted]
+        );
+
+        let error = handle
+            .now_or_never()
+            .expect("cancelled task is already ready")
+            .unwrap_err();
+        assert!(error.is_cancel());
+        assert_eq!(error.into_body().unwrap()(), 23);
+        assert_eq!(captures.load(Ordering::Relaxed), 1);
+        drop(task);
+    }
+
+    #[test]
+    fn observed_forget_finish_reports_panics_as_error_events() {
+        let (outcome, completion) = ObservedForgetBody {
+            task: || panic!("forget panic"),
+        }
+        .run();
+        let errors = Arc::new(AtomicUsize::new(0));
+
+        with_default(ErrorEventCounter(Arc::clone(&errors)), || {
+            ObservedForgetBody::<fn()>::finish(completion);
+        });
+
+        assert_eq!(outcome, TaskCompletion::Panicked);
+        assert!(errors.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn dropping_pending_terminal_delivers_result() {
+        let (sender, receiver) = rent_result_channel();
+        let task: fn() -> i32 = || 51;
+        let body = ObservedJoinedBody { task, sender };
+        let (outcome, completion) = body.run();
+        let pending: PendingTerminal<ObservedJoinedBody<fn() -> i32, i32>> =
+            PendingTerminal::new(completion, outcome);
+
+        drop(pending);
+
+        assert_eq!(
+            JoinHandle::new(receiver)
+                .now_or_never()
+                .expect("terminal drop delivers synchronously")
+                .unwrap(),
+            51
+        );
+    }
+
+    #[test]
+    fn dropping_pending_cancellation_delivers_recoverable_body() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = rent_result_channel();
+        let capture = Arc::clone(&ran);
+        let body = ObservedJoinedBody {
+            task: move || {
+                capture.fetch_add(1, Ordering::Relaxed);
+                17
+            },
+            sender,
+        };
+
+        drop(PendingCancellation { body: Some(body) });
+
+        let error = JoinHandle::new(receiver)
+            .now_or_never()
+            .expect("cancellation drop delivers synchronously")
+            .unwrap_err();
+        assert!(error.is_cancel());
+        assert_eq!(error.into_body().unwrap()(), 17);
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn explicit_task_cancellation_finishes_before_allocation_drop() {
+        let fixture = RuntimeFixture::new("explicit-cancel");
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let (mut task, handle) =
+            observed_joined(|| 3, recording_observer(Arc::clone(&completions)));
+
+        task.as_pin_mut().cancel(&fixture.runtime);
+
+        assert_eq!(
+            completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::NotAdmitted]
+        );
+        assert!(
+            handle
+                .now_or_never()
+                .expect("explicit cancellation delivers synchronously")
+                .unwrap_err()
+                .is_cancel()
+        );
+        assert!(!fixture.runtime.is_poisoned());
+        drop(task);
+    }
+
+    #[test]
+    fn admission_marker_selects_cancelled_observation() {
+        let fixture = RuntimeFixture::new("admission");
+        let admitted_completions = Arc::new(Mutex::new(Vec::new()));
+        let rejected_completions = Arc::new(Mutex::new(Vec::new()));
+        let (mut admitted, admitted_handle) =
+            observed_joined(|| 1, recording_observer(Arc::clone(&admitted_completions)));
+        let (mut rejected, rejected_handle) =
+            observed_joined(|| 2, recording_observer(Arc::clone(&rejected_completions)));
+
+        admitted.as_pin_mut().mark_admitted();
+        admitted.as_pin_mut().cancel(&fixture.runtime);
+        rejected.as_pin_mut().cancel(&fixture.runtime);
+
+        assert_eq!(
+            admitted_completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::Cancelled]
+        );
+        assert_eq!(
+            rejected_completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::NotAdmitted]
+        );
+        assert!(
+            admitted_handle
+                .now_or_never()
+                .expect("admitted cancellation delivers synchronously")
+                .unwrap_err()
+                .is_cancel()
+        );
+        assert!(
+            rejected_handle
+                .now_or_never()
+                .expect("unadmitted cancellation delivers synchronously")
+                .unwrap_err()
+                .is_cancel()
+        );
+    }
+
+    #[test]
+    fn dropping_prepared_task_completes_observation_and_cancellation() {
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let (task, handle) = observed_joined(|| 29, recording_observer(Arc::clone(&completions)));
+
+        drop(task);
+
+        assert_eq!(
+            completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::NotAdmitted]
+        );
+        let error = handle
+            .now_or_never()
+            .expect("prepared task drop delivers synchronously")
+            .unwrap_err();
+        assert!(error.is_cancel());
+        assert_eq!(error.into_body().unwrap()(), 29);
+    }
+
+    #[test]
+    fn guard_panic_cannot_skip_terminal_result_or_observation() {
+        let fixture = RuntimeFixture::new("guard-panic");
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let (mut task, handle) = observed_joined(
+            || 37,
+            RecordingObserver {
+                completions: Arc::clone(&completions),
+                starts: Arc::new(Mutex::new(Vec::new())),
+                guard_panics: true,
+            },
+        );
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                task.as_pin_mut()
+                    .call(fixture.worker("guard-panic"), &fixture.runtime);
+            }))
+            .is_err()
+        );
+
+        assert_eq!(
+            completions.lock().unwrap().as_slice(),
+            &[TaskCompletion::Returned]
+        );
+        assert_eq!(
+            handle
+                .now_or_never()
+                .expect("guard unwind delivers the terminal result")
+                .unwrap(),
+            37
+        );
+        assert!(!fixture.runtime.is_poisoned());
+        drop(task);
+    }
+}

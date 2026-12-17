@@ -333,7 +333,7 @@ fn observer_factory_can_reentrantly_submit_on_same_thread() {
                         scheduler
                             .lock()
                             .unwrap()
-                            .clone()
+                            .take()
                             .expect("scheduler is installed before submission")
                             .spawn_and_forget({
                                 let bodies = Arc::clone(&bodies);
