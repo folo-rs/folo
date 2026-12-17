@@ -71,7 +71,7 @@ jobs:
       # Ref: .github/workflows/implementation.md#merge-queue-validation.
       - name: Install release tool
         id: tool
-        uses: folo-rs/cargo-release-plan-action@v0.4.2
+        uses: folo-rs/cargo-release-plan-action@v0.4.4
         with:
           command: version
           install-method: path

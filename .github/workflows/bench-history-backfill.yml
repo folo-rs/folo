@@ -32,7 +32,7 @@ jobs:
   backfill:
     # The production identity trusts this repository's main branch, not forks or feature dispatches.
     if: github.repository == 'folo-rs/folo' && github.ref == 'refs/heads/main'
-    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.16
+    uses: folo-rs/cargo-bench-history-action/.github/workflows/backfill.yml@v3.0.18
     permissions:
       contents: read
       actions: read

@@ -815,7 +815,7 @@ The action repo publishes these consumption layers:
         actions: read       # cross-attempt artifact download (§4.6)
         id-token: write     # Entra OIDC, if using cloud storage
         issues: write       # rolling issue + failure alert
-      uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.16
+      uses: folo-rs/cargo-bench-history-action/.github/workflows/history.yml@v3.0.18
       with:
         platforms: ubuntu-latest, windows-latest
         azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -911,7 +911,7 @@ These platform constraints shape the split, and none is worked around:
   `v3` floating tag, so both layers version in lockstep with one release. Inside the
   reusable workflows the root action is referenced through the **self-repository syntax**
   (`$/`), which resolves at the exact commit the workflow is running from — a hardcoded
-  `@v3` there would let a workflow pinned to `v3.0.16` silently invoke a newer action.
+  `@v3` there would let a workflow pinned to `v3.0.18` silently invoke a newer action.
 * **`workflow_call` inputs are scalars.** Only `string`, `number`, and `boolean` exist, so
   list-shaped inputs (the platform matrix, package scopes) are passed as
   **comma-separated strings** and split inside the reusable workflow. JSON-in-a-string is the
@@ -1788,7 +1788,7 @@ The monorepo's Azure-backend test jobs cover the backend's authentication branch
 
 ## 10. Dogfooding — Folo's own workflows
 
-Folo's deployed history, PR and backfill workflows consume the verified `v3.0.16` release.
+Folo's deployed history, PR and backfill workflows consume the verified `v3.0.18` release.
 This section describes those deployments; the general input contract above is v3.
 **`install-method: path`** and **`source-path: .`** build the required tools from the invocation
 checkout, so unreleased monorepo changes are exercised without waiting for tool publication.
