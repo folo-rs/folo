@@ -12,6 +12,8 @@ mod task;
 
 pub(crate) use lifecycle::LifecycleHook;
 pub use lifecycle::{GroupEvent, LifecycleEvent, PoolEvent, WorkerEvent};
+#[cfg(test)]
+pub(crate) use observer::erase_observer_for_test;
 pub(crate) use observer::{
     ErasedTaskObserverHandle, TaskAllocation, TaskObserverFactory, TaskObserverHook,
     TypedTaskObserverFactory,

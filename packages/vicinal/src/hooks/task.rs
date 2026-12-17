@@ -88,6 +88,7 @@ impl<'a> TaskInfo<'a> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fmt::Debug;
+    use std::mem::size_of;
     use std::panic::{RefUnwindSafe, UnwindSafe};
 
     use static_assertions::assert_impl_all;
@@ -99,4 +100,29 @@ mod tests {
         TaskInfo<'static>:
             Copy, Clone, Debug, Eq, PartialEq, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe
     );
+
+    #[test]
+    fn task_info_preserves_pool_name_and_body_size() {
+        let runtime = crate::PoolRuntime::new(
+            1,
+            "metadata-pool".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_groups::WorkerGroups::new(runtime);
+        let group_id = groups.add("").id();
+
+        for body_size in [0, size_of::<u64>()] {
+            let info = TaskInfo::new(
+                "metadata-pool",
+                group_id,
+                TaskPriority::Regular,
+                Location::caller(),
+                body_size,
+            );
+
+            assert_eq!(info.pool_name(), "metadata-pool");
+            assert_eq!(info.body_size(), body_size);
+        }
+    }
 }

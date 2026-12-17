@@ -764,11 +764,19 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::thread::spawn;
 
+    use many_cpus::SystemHardware;
+    use many_cpus::fake::HardwareBuilder;
+    use new_zealand::nz;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
     use tracing::{Event, Metadata, Subscriber};
 
     use super::*;
+    use crate::hooks::{LifecycleEvent, LifecycleHook};
+    use crate::worker_policy::{
+        BindContext, BindError, BoundPolicy, WorkerGroupId, WorkerGroups, WorkerPolicy,
+    };
+    use crate::{Pool, Scheduler};
 
     /// Verifies failure state before a tracing callback attempts to re-enter runtime access.
     struct InspectingSubscriber {
@@ -952,5 +960,168 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(runtime);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stop_reason_distinguishes_clean_shutdown_from_failure() {
+        let fresh = PoolRuntime::new(1, "fresh".to_owned(), None, PoolHooksConfig::default());
+        assert!(!fresh.stopped_for_failure());
+
+        let clean = PoolRuntime::new(2, "clean".to_owned(), None, PoolHooksConfig::default());
+        clean.stop_workers();
+        assert!(clean.fail(Box::new("late failure")));
+        assert!(!clean.stopped_for_failure());
+
+        let failed = PoolRuntime::new(3, "failed".to_owned(), None, PoolHooksConfig::default());
+        assert!(failed.fail(Box::new("primary")));
+        assert!(failed.stopped_for_failure());
+    }
+
+    #[test]
+    fn selected_failure_is_retained_only_until_claimed() {
+        let clean = PoolRuntime::new(1, "clean".to_owned(), None, PoolHooksConfig::default());
+        clean.stop_workers();
+        assert!(!clean.has_retained_selected_failure());
+
+        let failed = PoolRuntime::new(2, "failed".to_owned(), None, PoolHooksConfig::default());
+        assert!(failed.fail(Box::new("primary")));
+        assert!(failed.has_retained_selected_failure());
+        assert_eq!(
+            failed.take_failure().unwrap().downcast_ref::<&str>(),
+            Some(&"primary")
+        );
+        assert!(!failed.has_retained_selected_failure());
+    }
+
+    #[test]
+    fn cleanup_hook_failure_keeps_first_payload() {
+        let runtime = PoolRuntime::new(1, "test".to_owned(), None, PoolHooksConfig::default());
+
+        assert!(runtime.fail_cleanup_hook(Box::new("first")));
+        assert!(runtime.is_poisoned());
+        assert!(!runtime.fail_cleanup_hook(Box::new("second")));
+        assert_eq!(
+            runtime.take_failure().unwrap().downcast_ref::<&str>(),
+            Some(&"first")
+        );
+    }
+
+    #[test]
+    fn reserved_callback_failure_finishes_poison_notification() {
+        let poison_notifications = Arc::new(AtomicUsize::new(0));
+        let lifecycle: LifecycleHook = AssertUnwindSafe(Arc::new({
+            let poison_notifications = Arc::clone(&poison_notifications);
+            move |event| {
+                if let LifecycleEvent::PoolPoisoned(_) = event {
+                    poison_notifications.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+        let runtime = PoolRuntime::new(
+            1,
+            "reserved".to_owned(),
+            None,
+            PoolHooksConfig {
+                lifecycle: Some(lifecycle),
+                task: None,
+            },
+        );
+        let reserved = runtime
+            .reserve_callback_failure(Box::new("observer failure"))
+            .unwrap();
+
+        reserved.finish(Some(Box::new("cleanup failure")));
+
+        assert_eq!(poison_notifications.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            runtime.take_failure().unwrap().downcast_ref::<&str>(),
+            Some(&"observer failure")
+        );
+    }
+
+    #[test]
+    fn dropped_callback_reservation_finishes_failure_publication() {
+        for claim_during_publication in [false, true] {
+            let runtime =
+                PoolRuntime::new(1, "reserved".to_owned(), None, PoolHooksConfig::default());
+            let reserved = runtime
+                .reserve_callback_failure(Box::new("primary"))
+                .unwrap();
+            if claim_during_publication {
+                assert_eq!(
+                    runtime.take_failure().unwrap().downcast_ref::<&str>(),
+                    Some(&"primary")
+                );
+            }
+
+            drop(reserved);
+
+            if claim_during_publication {
+                assert!(matches!(
+                    *runtime.failure.lock().expect(NEVER_POISONED),
+                    FailureState::Unavailable
+                ));
+            } else {
+                assert!(matches!(
+                    *runtime.failure.lock().expect(NEVER_POISONED),
+                    FailureState::Retained(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn pool_drop_notifies_stopped_before_releasing_scheduler() {
+        #[derive(Debug)]
+        struct NoWorkerPolicy;
+
+        impl WorkerPolicy for NoWorkerPolicy {
+            fn bind(self, _context: BindContext<'_>) -> Result<impl BoundPolicy, BindError> {
+                Ok(self)
+            }
+        }
+
+        impl BoundPolicy for NoWorkerPolicy {
+            fn select_group(&self, _groups: &WorkerGroups) -> WorkerGroupId {
+                unreachable!("no tasks can route through the empty policy")
+            }
+        }
+
+        struct Capture(Arc<AtomicUsize>);
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let capture_drops = Arc::new(AtomicUsize::new(0));
+        let capture = Capture(Arc::clone(&capture_drops));
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .worker_policy(NoWorkerPolicy)
+            .on_lifecycle({
+                let stopped = Arc::clone(&stopped);
+                move |event| {
+                    _ = &capture;
+                    if let LifecycleEvent::PoolStopped(_) = event {
+                        stopped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let scheduler: Scheduler = pool.scheduler();
+
+        drop(pool);
+
+        assert_eq!(stopped.load(Ordering::Relaxed), 1);
+        assert_eq!(capture_drops.load(Ordering::Relaxed), 1);
+        drop(scheduler);
+        assert_eq!(capture_drops.load(Ordering::Relaxed), 1);
     }
 }

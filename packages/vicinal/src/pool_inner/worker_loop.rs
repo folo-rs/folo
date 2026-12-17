@@ -192,8 +192,18 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use nm::{Event, Push, Report};
+
     use super::*;
     use crate::{ErasedTaskHandle, VicinalTask, init_task};
+
+    thread_local! {
+        /// Supplies one uniquely named observation that exit cleanup must publish.
+        static TEST_EXIT_PUSH_EVENT: Event<Push> = Event::builder()
+            .name("vicinal_worker_metrics_exit_push_test")
+            .pusher_local(metrics::test_worker_metrics_pusher())
+            .build();
+    }
 
     /// Observes whether the final pending update ran before this dequeued task started.
     struct ObserveUpdate {
@@ -314,5 +324,22 @@ mod tests {
         assert_eq!(calls.load(Ordering::Acquire), 1);
         assert_eq!(observed.load(Ordering::Acquire), 0);
         assert!(runtime.is_shutdown());
+    }
+
+    #[test]
+    fn worker_metrics_exit_push_publishes_pending_observations() {
+        const SAMPLE: i64 = 1;
+
+        TEST_EXIT_PUSH_EVENT.with(|event| event.observe(SAMPLE));
+
+        drop(WorkerMetricsExitPush { unpushed_tasks: 1 });
+
+        // Worker exit cleanup promises to publish all pending observations.
+        let count = Report::collect()
+            .events()
+            .find(|metrics| metrics.name().as_ref() == "vicinal_worker_metrics_exit_push_test")
+            .expect("the worker exit push publishes the observed event")
+            .count();
+        assert_eq!(count, 1);
     }
 }

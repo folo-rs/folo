@@ -820,6 +820,70 @@ mod tests {
     }
 
     #[test]
+    fn registry_backed_nested_frames_merge_into_same_owner() {
+        let group_added_count = Arc::new(AtomicU64::new(0));
+        let pool = Pool::builder()
+            .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
+                nz!(1),
+                nz!(1),
+            )))
+            .on_lifecycle({
+                let group_added_count = Arc::clone(&group_added_count);
+                move |event| {
+                    if let LifecycleEvent::GroupAdded(_) = event {
+                        group_added_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let group = pool.inner.groups.add("registry-backed");
+        group_added_count.store(0, Ordering::Relaxed);
+        let registry = &pool.inner.groups.inner;
+        let thread_id = thread::current().id();
+        registry.deferred_group_added.lock().unwrap().insert(
+            thread_id,
+            vec![
+                DeferredGroupAddedFrame {
+                    owner: registry.owner,
+                    pending: Vec::new(),
+                },
+                DeferredGroupAddedFrame {
+                    owner: registry.owner,
+                    pending: vec![DeferredGroupAdded {
+                        runtime: Arc::clone(&registry.runtime),
+                        hook: registry.runtime.retain_group_added_hook().unwrap(),
+                        id: group.id(),
+                    }],
+                },
+            ],
+        );
+        let outer = DeferredGroupAddedGuard {
+            registry,
+            owner: registry.owner,
+            thread_id,
+            storage: DeferredGroupAddedStorage::Registry,
+            finished: false,
+            _not_send: PhantomData,
+        };
+        let inner = DeferredGroupAddedGuard {
+            registry,
+            owner: registry.owner,
+            thread_id,
+            storage: DeferredGroupAddedStorage::Registry,
+            finished: false,
+            _not_send: PhantomData,
+        };
+
+        inner.finish();
+
+        assert_eq!(group_added_count.load(Ordering::Relaxed), 0);
+
+        outer.finish();
+        assert_eq!(group_added_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn nested_selection_notifies_an_independent_pool_without_releasing_outer_pool() {
         let outer_count = Arc::new(AtomicU64::new(0));
         let outer_pool = Pool::builder()

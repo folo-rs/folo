@@ -175,14 +175,95 @@ where
 
 pub(crate) type TaskObserverHook = AssertUnwindSafe<Arc<dyn TaskObserverFactory>>;
 
+/// Erases a test observer into the same pooled pinned representation used by production dispatch.
+#[cfg(test)]
+pub(crate) fn erase_observer_for_test<O: TaskObserver>(observer: O) -> ErasedTaskObserverHandle {
+    let mut observer_slot = with_task_pool(MultiPool::alloc_uninit_box::<ObserverSlot<O>>);
+    {
+        let slot = observer_slot.as_pin_mut();
+        // SAFETY: The uniquely owned slot is freshly reserved and initialized before first use.
+        let slot = unsafe { Pin::get_unchecked_mut(slot) };
+        slot.write(ObserverSlot::new(observer));
+    }
+    // SAFETY: The immediately preceding write initializes this exact slot.
+    let observer = unsafe { observer_slot.assume_init() };
+    PoolBox::unsize(observer, coerce!(dyn ErasedTaskObserver))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::panic::{RefUnwindSafe, UnwindSafe};
+    use std::sync::{Arc, Mutex};
 
     use static_assertions::assert_impl_all;
 
     use super::*;
 
     assert_impl_all!(TaskCompletion: Copy, Send, Sync, Unpin, UnwindSafe, RefUnwindSafe);
+
+    #[test]
+    fn optional_observer_delegates_start_guard_and_completion() {
+        struct RecordingObserver {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        struct RecordingGuard {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl TaskObserver for RecordingObserver {
+            type Guard<'a> = RecordingGuard;
+
+            fn started(&mut self, worker: WorkerEvent<'_>) -> Self::Guard<'_> {
+                assert_eq!(worker.pool_name(), "optional-pool");
+                self.events.lock().unwrap().push("started");
+                RecordingGuard {
+                    events: Arc::clone(&self.events),
+                }
+            }
+
+            fn completed(self, completion: TaskCompletion) {
+                assert_eq!(completion, TaskCompletion::Returned);
+                self.events.lock().unwrap().push("completed");
+            }
+        }
+
+        impl Drop for RecordingGuard {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("guard dropped");
+            }
+        }
+
+        let runtime = crate::PoolRuntime::new(
+            1,
+            "optional-pool".to_owned(),
+            None,
+            crate::hooks::PoolHooksConfig::default(),
+        );
+        let groups = crate::worker_groups::WorkerGroups::new(runtime);
+        let worker = WorkerEvent::new("optional-pool", groups.add("").id());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut observer = Some(RecordingObserver {
+            events: Arc::clone(&events),
+        });
+
+        let guard = observer.started(worker);
+        assert_eq!(*events.lock().unwrap(), ["started"]);
+        drop(guard);
+        assert_eq!(*events.lock().unwrap(), ["started", "guard dropped"]);
+        observer.completed(TaskCompletion::Returned);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["started", "guard dropped", "completed"]
+        );
+
+        let mut absent: Option<RecordingObserver> = None;
+        assert!(absent.started(worker).is_none());
+        absent.completed(TaskCompletion::Returned);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["started", "guard dropped", "completed"]
+        );
+    }
 }
