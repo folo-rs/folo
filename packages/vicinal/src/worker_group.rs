@@ -909,7 +909,7 @@ pub(crate) const SHARD_COUNT: usize = 64;
 /// Masks a producer or worker index to the fixed power-of-two shard range.
 pub(crate) const SHARD_MASK: usize = SHARD_COUNT - 1;
 // Bitwise masking must cover every shard in `0..SHARD_COUNT` without exceeding it.
-const _: () = assert!(SHARD_MASK.wrapping_add(1) == SHARD_COUNT);
+const _: () = assert!(SHARD_COUNT.is_power_of_two() && SHARD_MASK.wrapping_add(1) == SHARD_COUNT);
 /// Bounds the fast-path parking latency on native workers before they consume an OS wait.
 ///
 /// This conservative heuristic budget catches immediate cross-processor handoffs without
