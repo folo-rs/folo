@@ -216,21 +216,46 @@ Include effects supplied through dependencies and re-exports even when the publi
 package has no source patch. Apply the same re-export and macro assessment as in stage 4.
 
 Prepare the PR's **Version/release plan** from the union of resolved-plan targets
-and pending releases in the final report. Give one row per complete group or
-ungrouped package: anchor version, proposed version, semantic impact
-and substantive reason. Explain dependent/group movements and retained versions.
-Mark non-publishable packages **version alignment only, not published** without
+and pending releases in the final report. Use this fixed Markdown table:
+
+| Package (family) | Previous version | New version | Change level | Comment |
+| --- | --- | --- | --- | --- |
+| `widget`, `widget_impl`, `widget-fixtures` | `1.4.0` | `1.5.0` | `nonbreaking` | **Nonbreaking:** Add a compatible public operation to `widget`.<br><br>**Additional:** Correct diagnostic text and align the implementation and fixture packages with the group. `widget-fixtures` is **version alignment only, not published**. |
+| `widget-cli` | `2.0.0` | `2.0.1` | `patch` | Retain the pending release for a dependency requirement update without a stronger semantic change. |
+
+Use one row per complete version group that has a semantic change, naming every
+member reached by the expanded plan, or one row per ungrouped package with a
+semantic change. Put the anchor version in **Previous version**. When group
+members have different previous versions, make each individual movement clear.
+Put the resulting version in **New version**. Keep non-publishable members of a
+group with a semantic change in that row and mark them **version alignment only,
+not published**.
+
+Every table row represents a group or ungrouped package with a semantic change.
+**Change level** contains strictly `breaking`, `nonbreaking` or `patch`, with no
+exceptions. Put substantive rationale in **Comment**, including dependent and
+group movements and retained pending versions. Mark non-publishable packages
+**version alignment only, not published** without inventing a published
+predecessor.
+
+List purely mechanical version-alignment movements with no semantic change
+directly below the table. This includes a non-publishable-only alignment and a
+group realigned solely to match an existing member version. Give the package
+names, previous and new versions, and the explanation for each movement. Mark
+non-publishable packages **version alignment only, not published** without
 inventing a published predecessor. State explicitly when nothing is to release.
 
 When a rationale covers changes of different semantic levels, separate the changes
 that require the final level from the remaining changes. Label the first paragraph
 **Breaking:**, **Nonbreaking:** or **Patch:** to match the final level, and the
 second **Additional:**. Use `<br><br>` between paragraphs in a Markdown table cell.
-No split is needed when all changes have the same level. For example:
+No split is needed when all changes have the same level.
 
-> **Breaking:** Public defining package `tick` releases incompatible type identities exposed by
-> `observed`.<br><br>**Additional:** Private macro cleanup and sink optimizations preserve existing
-> contracts. Published workspace requirements must name the new `observed_macros_impl` version.
+Do not mention SemVer bump levels or increment terminology (`major`, `minor`,
+`major increment`, `minor increment` or `patch increment`) anywhere in this table,
+including column headers and comments. Only the semantic change level belongs in
+the table; the numeric version movement is already clear from **Previous version**
+and **New version**.
 
 ## First-publication handoff
 

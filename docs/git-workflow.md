@@ -111,18 +111,34 @@ Every pull request description must contain a clearly identified
 **Version/release plan** section.
 
 Base the section on the final expanded plan and current release evidence, not
-just the packages directly edited. Use one row per version group and per
-ungrouped package, naming every member reached by the expanded plan. Show each
-package's previous version at its release anchor, its proposed version, the
-substantive change level, and the reason. When members have different previous
-versions, make their individual movements clear.
+just the packages directly edited. Use a fixed table with these exact
+headers: **Package (family)**, **Previous version**, **New version**, **Change
+level**, and **Comment**. Use one row per complete version group that has a
+semantic change, naming every member reached by the expanded plan, or per
+ungrouped package with a semantic change. Show the anchor version in **Previous
+version** and the resulting version in **New version**. When members have
+different previous versions, make their individual movements clear.
 
 Explain necessary dependent and group movements, including packages moving only
 to keep a group aligned, public-dependency compatibility propagation, and
 dependency requirement rewrites. Include pending increments already present in
 the PR rather than describing only the latest application of the skill. State
-the reason for a level above the SemVer floor; identify mechanical realignment
-without inventing a consumer-facing change.
+the substantive rationale in **Comment**. Keep non-publishable members of a
+group with a semantic change in that group's row and mark them **version
+alignment only, not published**. Every table row represents a group or ungrouped
+package with a semantic change, so **Change level** contains strictly `breaking`,
+`nonbreaking` or `patch`, with no exceptions. Do not mention SemVer bump levels
+or increment terminology (`major`, `minor`, `major increment`, `minor increment`
+or `patch increment`) anywhere in the table, including column headers and
+comments. The numeric version movement is already clear from **Previous version**
+and **New version**.
+
+List purely mechanical version-alignment movements with no semantic change
+directly below the table. This includes a non-publishable-only alignment and a
+group realigned solely to match an existing member version. Give the package
+names, previous and new versions, and the explanation for each movement. Mark
+non-publishable packages **version alignment only, not published** without
+inventing a published predecessor.
 
 When a row covers changes of different semantic levels, put the changes requiring
 the final level first, labelled **Breaking:**, **Nonbreaking:** or **Patch:**,

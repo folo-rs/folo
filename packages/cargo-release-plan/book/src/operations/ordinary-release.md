@@ -20,10 +20,10 @@ assemble the release table yourself.
 Review the source changes and the skill's generated **Version/release plan**
 together. For a compatible operation added to `widget`, the table might contain:
 
-| Package or group | Previous version | Proposed version | Reason |
-| --- | --- | --- | --- |
-| `widget`, `widget_impl`, `widget-fixtures` | `1.4.0` | `1.5.0` | Compatible public operation; implementation and fixture helper align with the group. The helper is not published. |
-| `widget-cli` | `2.0.0` | `2.0.1` | Dependency update without a stronger CLI change; its existing pending patch increment is sufficient. |
+| Package (family) | Previous version | New version | Change level | Comment |
+| --- | --- | --- | --- | --- |
+| `widget`, `widget_impl`, `widget-fixtures` | `1.4.0` | `1.5.0` | `nonbreaking` | Compatible public operation; implementation and fixture helper align with the group. `widget-fixtures` is **version alignment only, not published**. |
+| `widget-cli` | `2.0.0` | `2.0.1` | `patch` | Dependency update without a stronger CLI change; the existing pending release remains sufficient. |
 
 The review question is whether those reasons accurately describe the change.
 For example, removing or changing an existing operation's promised behavior may
