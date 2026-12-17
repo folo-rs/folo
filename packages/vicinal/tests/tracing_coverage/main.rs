@@ -12,6 +12,7 @@ fn formats_lifecycle_and_failure_events() {
         lifecycle::exercise(&capture);
         failures::worker_failure(&capture);
         failures::wrapped_hook_cleanup(&capture);
+        failures::observed_fire_and_forget_panic(&capture);
         failures::owner_destruction(&capture);
     });
 }

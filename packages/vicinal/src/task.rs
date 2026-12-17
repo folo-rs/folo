@@ -679,9 +679,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use futures::FutureExt;
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::subscriber::with_default;
-    use tracing::{Event, Level, Metadata, Subscriber};
 
     use super::*;
     use crate::JoinHandle;
@@ -758,33 +755,6 @@ mod tests {
             self.guard_drops.fetch_add(1, Ordering::Relaxed);
             assert!(!self.panics, "observer guard panic");
         }
-    }
-
-    /// Stores the number of error-level tracing events in one subscriber scope.
-    struct ErrorEventCounter(Arc<AtomicUsize>);
-
-    impl Subscriber for ErrorEventCounter {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.level() == &Level::ERROR
-        }
-
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            if event.metadata().level() == &Level::ERROR {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        fn enter(&self, _span: &Id) {}
-
-        fn exit(&self, _span: &Id) {}
     }
 
     fn observed_joined<F, R>(
@@ -938,19 +908,15 @@ mod tests {
     }
 
     #[test]
-    fn observed_forget_finish_reports_panics_as_error_events() {
+    fn observed_forget_finish_handles_panics() {
         let (outcome, completion) = ObservedForgetBody {
             task: || panic!("forget panic"),
         }
         .run();
-        let errors = Arc::new(AtomicUsize::new(0));
 
-        with_default(ErrorEventCounter(Arc::clone(&errors)), || {
-            ObservedForgetBody::<fn()>::finish(completion);
-        });
+        ObservedForgetBody::<fn()>::finish(completion);
 
         assert_eq!(outcome, TaskCompletion::Panicked);
-        assert!(errors.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

@@ -157,14 +157,15 @@ exclude_re = [
     'packages/vicinal/src/task\.rs:\d+:\d+: replace PendingCancellation<B>::cancel with \(\)$',
     "packages/vicinal/src/task\\.rs:\\d+:\\d+: replace ObservedTaskCleanup<'a, B>::disarm with \\(\\)$",
 
+    # Equivalent: `finish` only emits an `error!` diagnostic and the panic payload is dropped
+    # either way. Process-isolated tracing coverage verifies the formatted output with
+    # `TracingCapture`, because `--lib` tests use the shared `testing::init_tracing!()` subscriber.
+    'packages/vicinal/src/task\.rs:\d+:\d+: replace <impl ObservedBody for ObservedForgetBody<F>>::finish with \(\)$',
+
     # Equivalent: both `|=` and `&=` still evaluate the RHS (`fail` / `discard_update`), and
     # `WorkerExitGuard::drop` dispatches both `handling_failure` branches to `PoolRuntime::fail`
     # while ignoring the return value.
     'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace \|= with &= in WorkerGroup::run_worker$',
-
-    # Equivalent: shard cursor rotation and producer-shard selection are contention-distribution
-    # hints; `pick_shard` masks against occupancy and preserves priority and eligibility.
-    'packages/vicinal/src/worker_group\.rs:\d+:\d+: replace WorkerGroupState::producer_shard -> usize with 1$',
 
     # Skipping lazy worker startup leaves published routes without workers, stranding
     # lazy-initialization tests with mutation watchdogs disabled.

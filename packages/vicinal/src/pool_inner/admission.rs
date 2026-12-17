@@ -478,7 +478,8 @@ mod tests {
     #[cfg_attr(test, mutants::skip)]
     fn shutdown_waits_for_admission_holding_accepted_task_shard() {
         with_watchdog(|| {
-            const HELD_SHARD: usize = 1;
+            // Avoids both default indices so `producer_shard` mutations returning 0 or 1 fail.
+            const HELD_SHARD: usize = 2;
 
             let pool = Pool::builder()
                 .hardware(SystemHardware::fake(HardwareBuilder::from_counts(
