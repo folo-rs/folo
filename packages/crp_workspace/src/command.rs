@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
-use ohno::{AppError, OhnoCore};
+use ohno::{AppError, ErrorExt as _, OhnoCore};
 
 use crate::{CommandFailedError, CommandIoError};
 
@@ -27,6 +27,13 @@ impl CommandError {
     #[must_use]
     pub fn is_nonzero_exit(&self) -> bool {
         self.nonzero_exit
+    }
+
+    /// Captured stderr when the command exited unsuccessfully, or `None` on I/O failure.
+    #[must_use]
+    pub fn stderr(&self) -> Option<&str> {
+        self.find_source::<CommandFailedError>()
+            .map(CommandFailedError::stderr)
     }
 }
 
@@ -288,7 +295,6 @@ mod tests {
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::process::ExitStatus;
 
-    use ohno::ErrorExt as _;
     use static_assertions::assert_impl_all;
 
     use super::*;
@@ -332,6 +338,27 @@ mod tests {
             error.find_source::<CommandFailedError>().unwrap().stderr(),
             "rejected input"
         );
+    }
+
+    #[test]
+    fn command_error_exposes_stderr_from_failed_command() {
+        let error = CommandError::from(CommandFailedError::new(
+            "cargo",
+            status(1),
+            "captured diagnostic",
+        ));
+
+        assert_eq!(error.stderr(), Some("captured diagnostic"));
+    }
+
+    #[test]
+    fn command_error_has_no_stderr_after_io_failure() {
+        let error = CommandError::from(CommandIoError::caused_by(
+            "cargo",
+            io::Error::other("spawn"),
+        ));
+
+        assert_eq!(error.stderr(), None);
     }
 
     #[test]

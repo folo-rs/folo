@@ -32,6 +32,7 @@ instructions.
 # Prerequisites
 
 Git, the selected Cargo/Rust toolchain and `cargo-release-plan` must be available.
+Offline preparation requires a populated local Cargo registry index cache.
 `cargo-semver-checks` is required only when at least one selected comparison is
 not explicitly excluded; let `check-compatibility` enforce that prerequisite.
 Do not install or upgrade tools without

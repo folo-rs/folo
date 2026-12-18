@@ -140,6 +140,22 @@ if (-not [string]::IsNullOrWhiteSpace("{{TARGET_COMMIT}}")) {
     @TargetArguments --output "{{WORK_DIR}}" --verbose
 ```
 
+If offline Cargo resolution fails because a fresh environment or registry mirror
+has no populated local registry index cache, populate it once:
+
+```powershell
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+& cargo fetch --locked --manifest-path "{{MANIFEST}}"
+```
+
+If `Cargo.lock` is missing or out of date, run the same command without `--locked`
+instead.
+
+Then rerun the complete `prepare` command above. `MANIFEST` uses the workspace
+placeholder defined in this command reference.
+
 Read `report.json`, its `diffs` patches and `prepared.json` before checking compatibility.
 Keep `$ComparisonArguments` empty for strict checking. If exact baseline evidence
 supports an exception, follow the skill's reviewed-exclusion guidance before

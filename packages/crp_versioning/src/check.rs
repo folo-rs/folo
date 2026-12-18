@@ -574,7 +574,8 @@ fn cargo_package_list(workspace_root: &Path, package: &str) -> Result<Vec<String
             package,
         ],
         workspace_root,
-    )?;
+    )
+    .map_err(crate::map_offline_cargo_error)?;
     Ok(parse_package_list(&stdout))
 }
 

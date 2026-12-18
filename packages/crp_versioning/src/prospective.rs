@@ -218,7 +218,7 @@ impl Prospective {
             |args, root| {
                 run_capture_os("cargo", args.iter().copied(), root)
                     .map(|_| ())
-                    .map_err(Into::into)
+                    .map_err(crate::map_offline_cargo_error)
             },
         )
     }

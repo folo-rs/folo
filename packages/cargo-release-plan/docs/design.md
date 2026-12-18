@@ -353,6 +353,10 @@ survive.
 
 Dependency resolution is explicit preparation, not part of classification or
 application. The intended offline workspace refresh precedes semantic assessment.
+This offline resolution relies on a populated local Cargo registry index cache,
+which callers can establish with `cargo fetch --locked`, or with `cargo fetch` when
+`Cargo.lock` is missing or out of date. When that cache is cold or incomplete, the
+command reports the prerequisite and does not perform a network fetch itself.
 Prospective version and requirement changes are resolved before application as well:
 resolving unchanged manifests alone cannot predict their effects.
 

@@ -93,7 +93,10 @@ cargo release-plan preview --prepared <prepared.json> --plan <plan.json> --outpu
 `prepare` supplies a consistent lockfile and evidence for that source, using
 `cargo update --offline --workspace`; it can modify the lockfile. `preview`
 produces the complete version and dependency changes in a retained workspace
-before recording the exact result to apply.
+before recording the exact result to apply. Both commands require a populated local
+Cargo registry index cache for their offline resolution. In a fresh environment or
+with an uncached registry mirror, run `cargo fetch --locked` first. If `Cargo.lock` is
+missing or out of date, use `cargo fetch` instead.
 
 `analysis-order`, `semver-targets` and `propose` operate only on supplied
 artifacts. A report argument can be a JSON file or a directory containing
@@ -290,7 +293,7 @@ explanatory selection and validation information to stderr.
 | Publishing identity probe | GitHub Actions OIDC identity and crates.io exchange/revocation access; no Cargo workspace or upload. |
 | Artifact-only planning | Supported report/decision artifacts; no checkout or network. |
 | Ordinary assessment | Git history, work tree and Cargo metadata; offline and no resolution. |
-| Preparation/preview | Cargo and available offline resolution inputs; can change the relevant lockfile. |
+| Preparation/preview | Cargo and a populated registry index cache for offline resolution; can change the relevant lockfile. |
 | External API checking | Compatible checker/compiler and comparison inputs; can compile and retrieve registry sources. |
 | Publication preflight | Registry reads; plan-scoped checks fail closed, workspace discovery is advisory. |
 | Publication preparation | Clean merged source, Git/Cargo, configuration and release-branch access; private repositories require GitHub authentication. |

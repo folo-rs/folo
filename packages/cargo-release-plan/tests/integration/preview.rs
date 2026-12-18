@@ -1,8 +1,10 @@
 //! Offline preparation, fixed-point release effects, and captured application.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 use cargo_release_plan::{RunInput, RunOutcome, run};
 use serde_json::{Value, json};
@@ -89,6 +91,49 @@ fn apply(fixture: &Fixture, plan: PathBuf) {
 fn binary(fixture: &Fixture, name: &str, extra: &str) {
     write_package(fixture, name, "0.1.0", extra);
     fixture.write(&format!("packages/{name}/src/main.rs"), "fn main() {}\n");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns local Git and offline Cargo")]
+fn prepare_reports_how_to_populate_a_cold_cargo_index_cache() {
+    let fixture = Fixture::new("");
+    write_package(
+        &fixture,
+        "demo",
+        "0.1.0",
+        "\n[dependencies]\nserde = \"1.0.0\"\n",
+    );
+    fixture.commit("registry dependency");
+    let cargo_home = tempfile::tempdir().unwrap();
+    let cargo = PathBuf::from(env::var_os("CARGO").unwrap());
+    // The isolated Cargo home prevents a rustup multiplexer from locating toolchain
+    // configuration, so expose Cargo's direct test-runner executable through PATH.
+    let path = env::join_paths(
+        std::iter::once(cargo.parent().unwrap().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-release-plan"))
+        .current_dir(fixture.path())
+        .env("CARGO_HOME", cargo_home.path())
+        .env("PATH", path)
+        .args([
+            "prepare",
+            "--release-history",
+            "HEAD",
+            "--output",
+            "prepared",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cargo fetch --locked"), "{stderr}");
+    assert!(stderr.contains("exited with status"), "{stderr}");
+    assert!(stderr.contains("serde"), "{stderr}");
+    assert!(stderr.contains("--offline"), "{stderr}");
 }
 
 #[test]
