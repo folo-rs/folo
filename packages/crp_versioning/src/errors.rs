@@ -705,20 +705,16 @@ note: offline mode (via `--offline`) is enabled";
     }
 
     fn assert_maps_cold_cache_error(stderr: &str) {
-        assert!(is_cold_offline_cargo_cache(stderr));
-
         let error = map_offline_cargo_error(command_failure(stderr));
 
         assert!(error.find_source::<OfflineCargoCacheError>().is_some());
         let source = error.find_source::<CommandError>().unwrap();
         assert_eq!(source.stderr(), Some(stderr));
+        assert!(source.is_nonzero_exit());
         assert!(error.to_string().contains("cargo fetch --locked"));
-        assert!(format!("{error:?}").contains("exited with status"));
     }
 
     fn assert_maps_ordinary_command_error(stderr: &str) {
-        assert!(!is_cold_offline_cargo_cache(stderr));
-
         let error = map_offline_cargo_error(command_failure(stderr));
 
         assert!(error.find_source::<OfflineCargoCacheError>().is_none());

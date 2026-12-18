@@ -1,12 +1,14 @@
 //! Offline preparation, fixed-point release effects, and captured application.
 
 use std::collections::BTreeMap;
+use std::iter::once;
 use std::path::PathBuf;
 use std::process::Command;
 use std::{env, fs};
 
 use cargo_release_plan::{RunInput, RunOutcome, run};
 use serde_json::{Value, json};
+use tempfile::tempdir;
 
 use crate::fixture::{Fixture, write_package};
 use crate::harness::check;
@@ -103,12 +105,12 @@ fn prepare_reports_how_to_populate_a_cold_cargo_index_cache() {
         "\n[dependencies]\nserde = \"1.0.0\"\n",
     );
     fixture.commit("registry dependency");
-    let cargo_home = tempfile::tempdir().unwrap();
+    let cargo_home = tempdir().unwrap();
     let cargo = PathBuf::from(env::var_os("CARGO").unwrap());
     // The isolated Cargo home prevents a rustup multiplexer from locating toolchain
     // configuration, so expose Cargo's direct test-runner executable through PATH.
     let path = env::join_paths(
-        std::iter::once(cargo.parent().unwrap().to_path_buf())
+        once(cargo.parent().unwrap().to_path_buf())
             .chain(env::split_paths(&env::var_os("PATH").unwrap())),
     )
     .unwrap();
@@ -130,6 +132,13 @@ fn prepare_reports_how_to_populate_a_cold_cargo_index_cache() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cargo fetch --locked"), "{stderr}");
+    assert!(
+        stderr.contains("or `cargo fetch` if Cargo.lock is missing or out of date"),
+        "{stderr}"
+    );
+    // The recovery hint augments Cargo's command failure and offline dependency diagnostic.
+    // Ref: packages/cargo-release-plan/docs/implementation.md,
+    // "Prepared and prospective resolution".
     assert!(stderr.contains("exited with status"), "{stderr}");
     assert!(stderr.contains("serde"), "{stderr}");
     assert!(stderr.contains("--offline"), "{stderr}");

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crp_diag::Verbose;
-use crp_workspace::command::run_capture;
+use crp_workspace::command::{CommandError, run_capture};
 use crp_workspace::git::os_path;
 use crp_workspace::manifest::requirement_names_version;
 use crp_workspace::metadata::{ExactDependency, VersionTarget};
@@ -17,7 +17,7 @@ use crate::classify::{
     ChangedItem, Classification, PackageClass, PackageStatus, Snapshots, classify_with_snapshots,
 };
 use crate::groups::GroupVerdict;
-use crate::{quote_path, short_commit};
+use crate::{map_offline_cargo_error, quote_path, short_commit};
 
 /// Output format for `cargo release-plan check`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -471,11 +471,21 @@ fn remedy(release_history: &str) -> String {
 // Cross-checks against `cargo package --list`; not practical to mutate in unit tests.
 #[cfg_attr(test, mutants::skip)]
 fn verify_packaging_rules(classification: &Classification) -> String {
+    verify_packaging_rules_with(classification, cargo_package_list)
+}
+
+// Cross-checks `cargo package --list` against the work tree; not practical to mutate in unit tests.
+#[cfg_attr(test, mutants::skip)]
+fn verify_packaging_rules_with(
+    classification: &Classification,
+    mut runner: impl FnMut(&Path, &str) -> Result<String, CommandError>,
+) -> String {
     let mut warnings = String::new();
     for package in &classification.work_tree.packages {
-        let listed = match cargo_package_list(
+        let listed = match cargo_package_list_with(
             &classification.work_tree.workspace_root,
             &package.manifest.name,
+            &mut runner,
         ) {
             Ok(listed) => listed,
             Err(error) => {
@@ -561,8 +571,8 @@ fn is_packaging_artifact(path: &str) -> bool {
 
 // Spawns `cargo package --list`; catching mutations would compile every fixture.
 #[cfg_attr(test, mutants::skip)]
-fn cargo_package_list(workspace_root: &Path, package: &str) -> Result<Vec<String>, AppError> {
-    let stdout = run_capture(
+fn cargo_package_list(workspace_root: &Path, package: &str) -> Result<String, CommandError> {
+    run_capture(
         "cargo",
         &[
             "package",
@@ -575,7 +585,17 @@ fn cargo_package_list(workspace_root: &Path, package: &str) -> Result<Vec<String
         ],
         workspace_root,
     )
-    .map_err(crate::map_offline_cargo_error)?;
+}
+
+fn cargo_package_list_with(
+    workspace_root: &Path,
+    package: &str,
+    mut runner: impl FnMut(&Path, &str) -> Result<String, CommandError>,
+) -> Result<Vec<String>, AppError> {
+    // Packaging uses the same cold-cache contract as preparation and prospective resolution.
+    // Ref: packages/cargo-release-plan/docs/implementation.md,
+    // "Prepared and prospective resolution".
+    let stdout = runner(workspace_root, package).map_err(map_offline_cargo_error)?;
     Ok(parse_package_list(&stdout))
 }
 
@@ -592,11 +612,15 @@ fn parse_package_list(stdout: &str) -> Vec<String> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::path::PathBuf;
 
-    use crp_workspace::metadata::{DepKind, ReportedDep};
+    use crp_workspace::inherited::InheritedKeys;
+    use crp_workspace::manifest::{InstallationDependencies, PackageManifest, TargetDiscovery};
+    use crp_workspace::metadata::{DepKind, ReportedDep, WorkPackage};
+    use crp_workspace::packaging::PackagingRules;
+    use crp_workspace::testing::command_failure;
     use static_assertions::assert_impl_all;
 
     use super::*;
@@ -607,6 +631,34 @@ mod tests {
 
     /// Stands in for whichever revision a run classified against.
     const RELEASE_HISTORY: &str = "origin/main";
+
+    /// Builds the publishable workspace observation needed by packaging-probe tests.
+    fn work_package(name: &str) -> WorkPackage {
+        WorkPackage {
+            manifest: PackageManifest {
+                name: name.to_owned(),
+                version: Version::new(1, 0, 1),
+                directory: name.to_owned(),
+                packaging: PackagingRules::default(),
+                inherited: InheritedKeys::default(),
+                publish: true,
+                path_dependencies: Vec::new(),
+                inherited_path_dependencies: Vec::new(),
+                installation_dependencies: InstallationDependencies::default(),
+                resource_paths: Vec::new(),
+                inherited_resource_paths: Vec::new(),
+                auto_readme: false,
+                targets: TargetDiscovery::default(),
+            },
+            manifest_path: PathBuf::from(name).join("Cargo.toml"),
+            dependencies: Vec::new(),
+            public_origins: Vec::new(),
+            consumer_contract: true,
+            proc_macro: false,
+            has_lockfile_target: false,
+            resources: BTreeMap::new(),
+        }
+    }
 
     #[test]
     fn reused_classifications_apply_the_same_gating_rules_as_fresh_checks() {
@@ -678,6 +730,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packaging_probe_warning_preserves_a_passing_verdict() {
+        let mut data = classification(vec![package("api", PackageStatus::PendingRelease, "")]);
+        data.work_tree.packages.push(work_package("api"));
+
+        let (passed, _, warnings) = check_workspace(
+            || Ok(data),
+            CheckFormat::Text,
+            true,
+            |classification| {
+                verify_packaging_rules_with(classification, |root, package| {
+                    assert_eq!(root, Path::new("workspace"));
+                    assert_eq!(package, "api");
+                    Err(command_failure(
+                        "error: no matching package named `serde` found\n\
+                         location searched: crates.io index\n\
+                         note: offline mode (via `--offline`) is enabled",
+                    ))
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(passed);
+        assert!(warnings.contains("warning: packaging probe failed for"));
+        assert!(warnings.contains("cargo fetch --locked"));
     }
 
     #[test]

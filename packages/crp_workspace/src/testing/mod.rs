@@ -1,4 +1,4 @@
-//! Shared integration fixtures and native-I/O scheduling.
+//! Shared test fixtures, synthetic command observations and native-I/O scheduling.
 
 pub use command::*;
 pub use repository::*;

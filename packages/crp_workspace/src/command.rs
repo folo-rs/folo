@@ -29,7 +29,10 @@ impl CommandError {
         self.nonzero_exit
     }
 
-    /// Captured stderr when the command exited unsuccessfully, or `None` on I/O failure.
+    /// Captured stderr from an unsuccessful command, or `None` on an I/O failure.
+    ///
+    /// The output is lossily decoded as UTF-8, trimmed of leading and trailing whitespace, and
+    /// may be empty.
     #[must_use]
     pub fn stderr(&self) -> Option<&str> {
         self.find_source::<CommandFailedError>()
@@ -298,6 +301,7 @@ mod tests {
     use static_assertions::assert_impl_all;
 
     use super::*;
+    use crate::testing::command_io_failure;
 
     assert_impl_all!(CommandError: Send, Sync, Debug, Error, UnwindSafe, RefUnwindSafe);
 
@@ -334,6 +338,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.is_nonzero_exit());
+        assert_eq!(error.stderr(), Some("rejected input"));
         assert_eq!(
             error.find_source::<CommandFailedError>().unwrap().stderr(),
             "rejected input"
@@ -341,22 +346,8 @@ mod tests {
     }
 
     #[test]
-    fn command_error_exposes_stderr_from_failed_command() {
-        let error = CommandError::from(CommandFailedError::new(
-            "cargo",
-            status(1),
-            "captured diagnostic",
-        ));
-
-        assert_eq!(error.stderr(), Some("captured diagnostic"));
-    }
-
-    #[test]
     fn command_error_has_no_stderr_after_io_failure() {
-        let error = CommandError::from(CommandIoError::caused_by(
-            "cargo",
-            io::Error::other("spawn"),
-        ));
+        let error = command_io_failure();
 
         assert_eq!(error.stderr(), None);
     }
