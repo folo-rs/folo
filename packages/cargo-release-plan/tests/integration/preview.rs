@@ -1,10 +1,9 @@
 //! Offline preparation, fixed-point release effects, and captured application.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::{env, fs};
 
 use cargo_release_plan::{RunInput, RunOutcome, run};
 use serde_json::{Value, json};
