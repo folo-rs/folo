@@ -15,7 +15,7 @@ use crp_workspace::metadata::{cargo_manifest_path, load_tracked_work_tree};
 use ohno::AppError;
 
 use crate::resolved::{Artifact, Inputs, UnsupportedInput, canonical, relative};
-use crate::{ReadFileError, WriteFileError, quote_path};
+use crate::{ReadFileError, WriteFileError, map_offline_cargo_error, quote_path};
 
 /// Owns a clone until it is discarded or retained for final compatibility evidence.
 #[derive(Debug)]
@@ -216,9 +216,12 @@ impl Prospective {
             self.manifest.parent().expect("a manifest has a parent"),
             verbose,
             |args, root| {
+                // Offline resolution preserves the original Cargo failure and augments cold-cache
+                // diagnostics. Ref: packages/cargo-release-plan/docs/implementation.md,
+                // "Prepared and prospective resolution".
                 run_capture_os("cargo", args.iter().copied(), root)
                     .map(|_| ())
-                    .map_err(Into::into)
+                    .map_err(map_offline_cargo_error)
             },
         )
     }

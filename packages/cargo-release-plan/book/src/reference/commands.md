@@ -75,7 +75,8 @@ explicitly and stops at the version-increment PR.
 Divergences are warnings rather than changes to the check result. This probe performs
 Cargo package preparation and resolution, and allows dirty trees; investigate
 clean-tree divergence rather than treating it as proof that the ordinary check
-performed the same work.
+performed the same work. When the workspace resolves dependencies from a Cargo registry,
+the probe requires its configured registry index to be available offline.
 
 ## Prepare, choose and preview
 
@@ -93,7 +94,13 @@ cargo release-plan preview --prepared <prepared.json> --plan <plan.json> --outpu
 `prepare` supplies a consistent lockfile and evidence for that source, using
 `cargo update --offline --workspace`; it can modify the lockfile. `preview`
 produces the complete version and dependency changes in a retained workspace
-before recording the exact result to apply.
+before recording the exact result to apply. Both commands require all configured
+offline resolution inputs. When the workspace resolves dependencies from a Cargo
+registry, they also require a populated local registry index cache; path-only and
+vendored workspaces do not. In a fresh environment or with an uncached registry mirror,
+run `cargo fetch --locked` first. If `Cargo.lock` is missing or out of date, use
+`cargo fetch` instead. If an unlocked fetch creates or modifies `Cargo.lock`, rerun
+`prepare` before retrying `preview` because `Cargo.lock` is a captured source input.
 
 `analysis-order`, `semver-targets` and `propose` operate only on supplied
 artifacts. A report argument can be a JSON file or a directory containing
@@ -290,7 +297,7 @@ explanatory selection and validation information to stderr.
 | Publishing identity probe | GitHub Actions OIDC identity and crates.io exchange/revocation access; no Cargo workspace or upload. |
 | Artifact-only planning | Supported report/decision artifacts; no checkout or network. |
 | Ordinary assessment | Git history, work tree and Cargo metadata; offline and no resolution. |
-| Preparation/preview | Cargo and available offline resolution inputs; can change the relevant lockfile. |
+| Preparation/preview | Cargo and all configured offline inputs; registry-resolving workspaces also need a populated registry index cache; can change the relevant lockfile. |
 | External API checking | Compatible checker/compiler and comparison inputs; can compile and retrieve registry sources. |
 | Publication preflight | Registry reads; plan-scoped checks fail closed, workspace discovery is advisory. |
 | Publication preparation | Clean merged source, Git/Cargo, configuration and release-branch access; private repositories require GitHub authentication. |

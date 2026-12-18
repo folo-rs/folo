@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
-use ohno::{AppError, OhnoCore};
+use ohno::{AppError, ErrorExt as _, OhnoCore};
 
 use crate::{CommandFailedError, CommandIoError};
 
@@ -27,6 +27,16 @@ impl CommandError {
     #[must_use]
     pub fn is_nonzero_exit(&self) -> bool {
         self.nonzero_exit
+    }
+
+    /// Captured stderr from an unsuccessful command, or `None` on an I/O failure.
+    ///
+    /// The output is lossily decoded as UTF-8, trimmed of leading and trailing whitespace, and
+    /// may be empty.
+    #[must_use]
+    pub fn stderr(&self) -> Option<&str> {
+        self.find_source::<CommandFailedError>()
+            .map(CommandFailedError::stderr)
     }
 }
 
@@ -288,10 +298,10 @@ mod tests {
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::process::ExitStatus;
 
-    use ohno::ErrorExt as _;
     use static_assertions::assert_impl_all;
 
     use super::*;
+    use crate::testing::command_io_failure;
 
     assert_impl_all!(CommandError: Send, Sync, Debug, Error, UnwindSafe, RefUnwindSafe);
 
@@ -328,10 +338,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.is_nonzero_exit());
+        assert_eq!(error.stderr(), Some("rejected input"));
         assert_eq!(
             error.find_source::<CommandFailedError>().unwrap().stderr(),
             "rejected input"
         );
+    }
+
+    #[test]
+    fn command_error_has_no_stderr_after_io_failure() {
+        let error = command_io_failure();
+
+        assert_eq!(error.stderr(), None);
     }
 
     #[test]

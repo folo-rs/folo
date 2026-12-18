@@ -6,7 +6,58 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
 
 use crp_diag::Quotable as _;
+use crp_workspace::command::CommandError;
+use ohno::AppError;
 use semver::Version;
+
+/// A Cargo command could not resolve offline because its registry index cache is incomplete.
+#[ohno::error]
+#[display(
+    "Offline Cargo resolution failed because the local registry index cache appears cold or \
+     incomplete; run `cargo fetch --locked` (or `cargo fetch` if Cargo.lock is missing or out \
+     of date) against the workspace to populate the local Cargo cache, then retry"
+)]
+pub(crate) struct OfflineCargoCacheError;
+
+impl UnwindSafe for OfflineCargoCacheError {}
+impl RefUnwindSafe for OfflineCargoCacheError {}
+
+/// Adds an actionable diagnosis when Cargo failed because its offline registry index is cold.
+pub(crate) fn map_offline_cargo_error(error: CommandError) -> AppError {
+    if error.stderr().is_some_and(is_cold_offline_cargo_cache) {
+        OfflineCargoCacheError::caused_by(error).into()
+    } else {
+        error.into()
+    }
+}
+
+/// Recognizes Cargo diagnostics that identify an unavailable registry index in offline mode.
+fn is_cold_offline_cargo_cache(stderr: &str) -> bool {
+    if stderr.contains("attempting to make an HTTP request, but --offline was specified")
+        || (stderr.contains("cannot update the ")
+            && stderr.contains(" index because --offline was passed"))
+    {
+        return true;
+    }
+
+    let reports_offline_mode = stderr.contains("offline mode (via `--offline`)")
+        || stderr.contains("using offline mode (--offline)");
+    let searches_registry_index = stderr.lines().any(|line| {
+        let Some(location) = line
+            .trim()
+            .strip_prefix("location searched:")
+            .map(str::trim)
+        else {
+            return false;
+        };
+        location == "crates.io index"
+            || location.starts_with("registry ")
+            || (location.starts_with('`') && location.contains("` index"))
+    });
+
+    reports_offline_mode && searches_registry_index
+}
+
 /// A file could not be read.
 #[ohno::error]
 #[display("Failed to read '{}'", path.quoted())]
@@ -507,9 +558,11 @@ mod tests {
     use std::path::Path;
     use std::{error, io};
 
+    use crp_workspace::testing::{command_failure, command_io_failure};
     use static_assertions::assert_impl_all;
 
     use super::*;
+    assert_impl_all!(OfflineCargoCacheError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(ReadFileError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(WriteFileError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(ParsePlanError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
@@ -536,6 +589,138 @@ mod tests {
     assert_impl_all!(NonRegularSymlinkTargetError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(SymlinkedAncestorError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
     assert_impl_all!(NonCanonicalSymlinkTargetError: Send, Sync, Debug, error::Error, UnwindSafe, RefUnwindSafe);
+
+    #[test]
+    fn recognizes_custom_registry_mirror_missing_from_cold_offline_cache() {
+        let stderr = "\
+error: no matching package named `serde` found
+location searched: `ms_packagefeeproxy_io` index (which is replacing registry `crates-io`)
+required by package `demo v0.1.0`
+note: offline mode (via `--offline`) is enabled";
+
+        assert_maps_cold_cache_error(stderr);
+    }
+
+    #[test]
+    fn recognizes_crates_io_version_selection_with_cold_offline_cache() {
+        let stderr = "\
+error: failed to select a version for the requirement `serde = \"=9.9.9\"`
+candidate versions found which did not match: 1.0.0
+location searched: crates.io index
+required by package `demo v0.1.0`
+note: offline mode (via `--offline`) is enabled";
+
+        assert_maps_cold_cache_error(stderr);
+    }
+
+    #[test]
+    fn recognizes_direct_offline_http_refusal() {
+        assert_maps_cold_cache_error(
+            "error: attempting to make an HTTP request, but --offline was specified",
+        );
+    }
+
+    #[test]
+    fn recognizes_direct_offline_index_update_refusal() {
+        assert_maps_cold_cache_error(
+            "error: failed to download package: cannot update the crates.io index because --offline was passed",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_manifest_syntax_errors() {
+        assert_maps_ordinary_command_error(
+            "error: failed to parse manifest at `/workspace/Cargo.toml`\n\
+             Caused by:\n\
+             TOML parse error at line 4, column 1",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_missing_local_path_dependencies() {
+        assert_maps_ordinary_command_error(
+            "error: failed to load source for dependency `helper`\n\
+             Caused by:\n\
+             Unable to update /workspace/helper\n\
+             Caused by:\n\
+             failed to read `/workspace/helper/Cargo.toml`",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_local_path_named_index() {
+        assert_maps_ordinary_command_error(
+            "error: failed to select a version for the requirement `helper = \"2.0.0\"`\n\
+             candidate versions found which did not match: 1.0.0\n\
+             note: offline mode (via `--offline`) is enabled\n\
+             location searched: /workspace/index/member",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_local_path_containing_index() {
+        assert_maps_ordinary_command_error(
+            "error: failed to select a version for the requirement `helper = \"2.0.0\"`\n\
+             location searched: /workspace/my index/member\n\
+             note: offline mode (via `--offline`) is enabled",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_local_path_containing_registry() {
+        assert_maps_ordinary_command_error(
+            "error: failed to select a version for the requirement `helper = \"2.0.0\"`\n\
+             location searched: /workspace/registry /member\n\
+             note: offline mode (via `--offline`) is enabled",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_registry_index_search_without_offline_mode() {
+        assert_maps_ordinary_command_error(
+            "error: no matching package named `serde` found\n\
+             location searched: crates.io index",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_partial_offline_index_refusal() {
+        assert_maps_ordinary_command_error("error: cannot update the crates.io index");
+    }
+
+    #[test]
+    fn does_not_misclassify_generic_non_offline_errors() {
+        assert_maps_ordinary_command_error(
+            "error: failed to compile `demo`, intermediate artifacts are missing",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_command_io_errors_without_stderr() {
+        let error = map_offline_cargo_error(command_io_failure());
+
+        assert!(error.find_source::<OfflineCargoCacheError>().is_none());
+        assert!(error.find_source::<CommandError>().is_some());
+        assert!(error.find_source::<io::Error>().is_some());
+    }
+
+    fn assert_maps_cold_cache_error(stderr: &str) {
+        let error = map_offline_cargo_error(command_failure(stderr));
+
+        assert!(error.find_source::<OfflineCargoCacheError>().is_some());
+        let source = error.find_source::<CommandError>().unwrap();
+        assert_eq!(source.stderr(), Some(stderr));
+        assert!(source.is_nonzero_exit());
+        assert!(error.to_string().contains("cargo fetch --locked"));
+    }
+
+    fn assert_maps_ordinary_command_error(stderr: &str) {
+        let error = map_offline_cargo_error(command_failure(stderr));
+
+        assert!(error.find_source::<OfflineCargoCacheError>().is_none());
+        let source = error.find_source::<CommandError>().unwrap();
+        assert_eq!(source.stderr(), Some(stderr));
+    }
 
     #[test]
     fn shallow_history_error_names_package() {

@@ -988,6 +988,12 @@ when the lockfile also contains a registry package of the same name. Offline
 resolution may reselect transitive edges among versions already locked; it is not
 limited to replacing workspace package identities.
 
+Offline Cargo invocations used by preparation, prospective preview resolution and
+packaging verification recognize diagnostics that show a cold or incomplete
+registry index cache. They report the `cargo fetch --locked` prerequisite while
+retaining the original command failure as the source of the semantic error, so the
+Cargo stderr and exit status remain available in the diagnostic chain.
+
 The prepared artifact contains only the post-refresh input snapshot. It cannot
 carry an alternative file overlay: both semantic grading and prospective cloning
 must start from the live state that preparation captured. Fingerprints encode a
