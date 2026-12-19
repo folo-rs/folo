@@ -79,12 +79,12 @@ bound proposals from another prepared context. Resolved plans include both the c
 and captured inputs; verification and application enforce their agreement.
 The shared report/plan/prepared schema is defined by `plan::SCHEMA_VERSION`;
 semantic decision documents keep their separate `DECISION_SCHEMA_VERSION`.
-`ReportFile::anticipated_parent_anchor` exposes the existing anchor commit and version
-for packages whose predecessor is the final parent snapshot.
+`ReportFile::anchor` exposes the selected historical or anticipated-parent
+anchor commit and version for every anchored package.
 The classifier validates that a distinct target descends from the
 release history, so its commit cannot also be an anchor in that actual history.
-External compatibility execution uses this immutable source as its comparison root;
-a registry release is not a substitute for an anticipated, still-unpublished predecessor.
+External compatibility execution uses this immutable source as its comparison root
+for historical and anticipated predecessors; it does not substitute a registry release.
 
 ## Shared operation and tests
 

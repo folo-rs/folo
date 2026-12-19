@@ -180,43 +180,46 @@ verification without producing publication-target JSON.
 After checking the selected inputs, compatibility retains only their original repository
 root alongside the acquired workspace and selected checker manifest. Captured paths and
 resolved file contents are released before checker execution. The original root still
-selects the compiler-cache namespace and anticipated-parent worktree, including for
-checks of a retained candidate.
+selects the compiler-cache namespace and all Git baseline worktrees, including for checks
+of a retained candidate.
 
 Each compatibility invocation builds its report and target selection from admitted
 source with current provenance. An adjacent report never supplies admission or targets.
 
 Compatibility owns explicit comparison exceptions from the CLI. It validates the selected
 package, baseline version and reason without changing target selection, offline classification
-or semantic-decision vocabulary. Exceptions retain baseline acquisition and input admission;
-only nonexcluded packages require checker identity, compiler cache, canary and execution.
-Registry comparisons retain `--baseline-version`; anticipated-parent comparisons retain
-`--baseline-root`. Evidence distinguishes caller-reviewed exclusions from checker output and
-automatic capability exclusions. Operational failures never become explicit exceptions.
+or semantic-decision vocabulary. Exceptions validate the report's anchor version and retain
+input admission; only unexcluded anchored packages require checker identity, compiler cache,
+canary, execution and a baseline worktree. Every comparison uses `--baseline-root`.
+Evidence distinguishes caller-reviewed exclusions from checker output and automatic capability
+exclusions. Operational failures never become explicit exceptions.
 
 The supported checker performs default full Cargo metadata on its current workspace,
 then resolves and builds separate placeholder projects. Compatibility first admits that
 same default resolution with `cargo metadata --locked`, under the checker environment.
 This prevents an absent or stale assessed lockfile from being installed by the checker's
-metadata invocation. It does not freeze registry observations or the checker's own
-placeholder resolutions. The identical-source canary owns a separate temporary fixture.
-All-excluded runs skip this checker-specific preflight while retaining selected-input
-and exact-baseline admission.
+metadata invocation. It does not force dependencies offline or freeze the checker's
+dependency-source observations or placeholder resolutions. The identical-source canary
+owns a separate temporary fixture.
+All-excluded runs skip this checker-specific preflight and worktree creation while retaining
+selected-input and exact-anchor-version admission.
 Read-only stages rely on the stable-input command contract rather than repeating
 source fingerprints around each subprocess. Original admission accepts captured initial
 or completely applied state; candidate admission checks captured final state and supplies
 the classification's acquired workspace for that unchanged interval.
 
-The checker receives all features and one explicit published baseline version per
-consumer contract. A small identical-source library canary validates its ability
-to run. A short workspace-identity-keyed target directory avoids generated Windows path
+The checker receives all features and one detached Git baseline root per anchor
+commit. `--baseline-root` points to the current workspace prefix inside that worktree,
+so Cargo resolves packages by name rather than by their current directory. A small
+identical-source library canary validates its ability to run. A short
+workspace-identity-keyed target directory avoids generated Windows path
 length problems while retaining compatible compiler artifacts across assessment
 passes, without affecting other Cargo commands. Checker findings and
 execution errors remain distinct; a completed comparison supplies a semantic
 floor, not the author's compatibility judgment. Empty supported-target sets do not invoke
-external tooling or query registry versions. Unsupported macro records are seeded
+external tooling or create baseline worktrees. Unsupported macro records are seeded
 before checker acquisition and survive failures in supported comparisons. Only supported
-targets drive parent-worktree creation, checker preflight and baseline queries.
+targets with an anchor drive baseline creation and checker preflight.
 
 Checker lookup separates PATH order, file eligibility and observation-error decisions
 from native metadata and canonicalization. Credential-removal decisions consume observed
@@ -228,20 +231,25 @@ checker invocation assertions rather than library mutation runs.
 New decisions belong outside the excluded acquisition adapters so they retain
 in-process mutation coverage.
 
-Each baseline comes from one registry-history observation. Incomplete evidence is
-persisted before checker errors propagate. Simultaneous comparison, diagnostic
-delivery and persistence failures retain their independent diagnostics.
+Baseline versions come from the admitted report, and baseline source comes from detached
+Git worktrees keyed by full commit SHA. Targets sharing a commit share one worktree.
+Unanchored targets record `no-baseline`; excluded and unanchored targets create no
+worktree. The container registers each successfully created worktree before verification
+and drains every owned worktree during cleanup even when one cleanup fails, preserving all
+cleanup errors beside the operation failure. `check-compatibility` performs no registry
+baseline lookup and does not query Cargo feeds for workspace crates. Rustdoc compilation
+still resolves normal Cargo dependencies from the local cache or configured Cargo sources.
+Incomplete evidence is persisted before checker errors propagate. Simultaneous comparison,
+diagnostic delivery and persistence failures retain their independent diagnostics.
 
 The identical-source canary requires a recognized unchanged summary from the
 same checker protocol used for real comparisons. Updating the configured checker
 pin requires reviewing its exit-status and summary output against the parser;
 unknown output remains an operational failure rather than a compatible result.
 
-For an anticipated parent release, the report identifies packages whose comparison
-anchor is the parent's final commit. Their API comparison uses that source rather
-than an older registry version. The checker owns a detached parent worktree for the
-comparison, admits its source after creation and preserves cleanup failures in its outcome.
-Historical anchors retain the registry comparison path.
+The report identifies every package's release-history or anticipated-parent anchor.
+Compatibility admits each immutable source after worktree creation and preserves cleanup
+failures in its outcome. There is no separate historical registry path.
 
 Registry preflight reuses exact registry observations and resolved-plan inspection.
 The plan-scoped form fails closed for unavailable or never-published targets;

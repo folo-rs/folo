@@ -1,6 +1,6 @@
 //! Explicit external API evidence, kept separate from offline classification and semantic decisions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -12,13 +12,11 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::{env, fs, io};
 
-use crp_diag::{DiagnosticSink, Quotable as _, Stderr, Verbose, quote_path};
-use crp_publication::PublicationOutput;
-use crp_publication::publication::registry::RegistryClient;
+use crp_diag::{DiagnosticSink, Quotable as _, Stderr, Verbose};
 use crp_versioning::classify::{Snapshots, classify_acquired};
 use crp_versioning::inspect_plan::read_resolved_preview_with_snapshots;
 use crp_versioning::preview::Prepared;
-use crp_versioning::report::{read_report, write_report};
+use crp_versioning::report::{ReportFile, read_report, write_report};
 use crp_versioning::resolved::{Inputs, read_json};
 use crp_versioning::semver_targets::{SemverTargets, semver_targets};
 use crp_workspace::artifact_path::write_new;
@@ -29,26 +27,6 @@ use semver::Version;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-
-fn comparison_baseline(
-    name: &str,
-    parent: Option<(&str, &Path)>,
-    registry: impl FnOnce(&str) -> Result<Option<Version>, AppError>,
-    verbose: Verbose<'_>,
-) -> Result<Option<Version>, AppError> {
-    if let Some((version, root)) = parent {
-        verbose.note(|| format!(
-            "{name} uses anticipated parent {version} from '{}'; its final source, not a published registry version, defines this comparison.",
-            quote_path(&root.to_string_lossy()),
-        ));
-        Ok(Some(Version::parse(version)?))
-    } else {
-        verbose.note(|| {
-            format!("{name} retains registry baseline selection from actual release history.")
-        });
-        registry(name)
-    }
-}
 
 /// Completed comparisons and their semantic floors, not an automatic semantic assessment.
 #[derive(Debug, Serialize)]
@@ -62,7 +40,7 @@ struct CompatibilityOutcome {
 }
 
 impl CompatibilityOutcome {
-    /// Records known exclusions before any checker or baseline acquisition can fail.
+    /// Seeds package evidence that is always unavailable for checker-based comparison.
     fn new(report: PathBuf, targets: &SemverTargets) -> Self {
         Self {
             schema_version: COMPATIBILITY_SCHEMA_VERSION,
@@ -85,6 +63,35 @@ impl CompatibilityOutcome {
         }
     }
 
+    /// Records admitted exclusions and absent baselines, returning only targets to compare.
+    fn record_known(
+        &mut self,
+        anchors: &BTreeMap<String, ComparisonAnchor>,
+        exclusions: &BTreeMap<String, Exclusion>,
+    ) -> BTreeSet<String> {
+        anchors
+            .iter()
+            .filter_map(|(name, anchor)| {
+                if let Some(exclusion) = exclusions.get(name) {
+                    let mut comparison =
+                        Comparison::unavailable(name.clone(), NotComparedReason::ExplicitExclusion);
+                    comparison.baseline_version = anchor.version.as_ref().map(ToString::to_string);
+                    comparison.exclusion_reason = Some(exclusion.reason.clone());
+                    self.packages.push(comparison);
+                    None
+                } else if anchor.version.is_none() {
+                    self.packages.push(Comparison::unavailable(
+                        name.clone(),
+                        NotComparedReason::NoBaseline,
+                    ));
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            })
+            .collect()
+    }
+
     fn identify(&mut self, result: &Output) -> Result<(), AppError> {
         if !result.status.success() {
             return Err(CheckerFailed::new("identify itself", result.status.code()).into());
@@ -99,7 +106,7 @@ impl CompatibilityOutcome {
         &mut self,
         targets: impl IntoIterator<Item = String>,
         mut baseline: impl FnMut(&str) -> Result<Option<Version>, AppError>,
-        mut compare: impl FnMut(&str, &Version) -> Result<BaselineComparison, AppError>,
+        mut compare: impl FnMut(&str, &Version) -> Result<Output, AppError>,
         output: &mut CheckerOutput<impl Write, impl Write>,
         verbose: Verbose<'_>,
     ) -> Result<(), AppError> {
@@ -123,12 +130,16 @@ impl CompatibilityOutcome {
         &mut self,
         name: &str,
         baseline: Option<Version>,
-        compare: impl FnOnce(&Version) -> Result<BaselineComparison, AppError>,
+        compare: impl FnOnce(&Version) -> Result<Output, AppError>,
         output: &mut CheckerOutput<impl Write, impl Write>,
         verbose: Verbose<'_>,
     ) -> Result<(), AppError> {
         let Some(baseline) = baseline else {
-            verbose.note(||format!("{name} has no available published comparison version; no compatibility conclusion is inferred."));
+            verbose.note(|| {
+                format!(
+                    "{name} has no Git comparison anchor; no compatibility conclusion is inferred."
+                )
+            });
             self.packages.push(Comparison::unavailable(
                 name.to_owned(),
                 NotComparedReason::NoBaseline,
@@ -141,23 +152,7 @@ impl CompatibilityOutcome {
                  unexcluded comparisons use all features."
             )
         });
-        let result = match compare(&baseline)? {
-            BaselineComparison::Compared(result) => result,
-            BaselineComparison::Excluded(reason) => {
-                verbose.note(|| {
-                    format!(
-                        "{name} baseline {baseline} is explicitly excluded because {reason}. \
-                     No comparison or semantic floor is inferred; assess the complete contract."
-                    )
-                });
-                let mut unavailable =
-                    Comparison::unavailable(name.to_owned(), NotComparedReason::ExplicitExclusion);
-                unavailable.baseline_version = Some(baseline.to_string());
-                unavailable.exclusion_reason = Some(reason);
-                self.packages.push(unavailable);
-                return Ok(());
-            }
-        };
+        let result = compare(&baseline)?;
         let text = output.record(&result)?;
         let floor = interpret(result.status.code(), &text)?;
         self.findings |= result.status.code() == Some(100);
@@ -266,13 +261,7 @@ enum NotComparedReason {
 /// Revisions must update the canonical increment-versions skill's schema admission.
 pub(crate) const COMPATIBILITY_SCHEMA_VERSION: u32 = 4;
 
-/// An explicit exception cannot masquerade as checker output.
-enum BaselineComparison {
-    Excluded(String),
-    Compared(Output),
-}
-
-/// A validated request; exact-baseline admission still occurs after baseline acquisition.
+/// A validated request; exact-anchor admission still occurs during report binding.
 #[derive(Debug)]
 struct Exclusion {
     baseline: Version,
@@ -466,11 +455,6 @@ pub(crate) fn check_with_target(
     verbose: bool,
 ) -> Result<(bool, String), AppError> {
     let deferred = Arc::new(DeferredDiagnostics::new(Arc::new(Stderr)));
-    let diagnostics = PublicationOutput::new(
-        env!("CARGO_PKG_VERSION"),
-        verbose,
-        Arc::<DeferredDiagnostics>::clone(&deferred),
-    );
     let result = check_with_output(
         manifest,
         prepared,
@@ -480,7 +464,7 @@ pub(crate) fn check_with_target(
         output,
         deny_findings,
         exclude_comparison,
-        &diagnostics,
+        Verbose::new(verbose, deferred.as_ref()),
     );
     finish_delivery(result, deferred.take_failure())
 }
@@ -501,9 +485,8 @@ fn check_with_output(
     output: &Path,
     deny_findings: bool,
     exclude_comparison: &[String],
-    diagnostics: &PublicationOutput,
+    verbose: Verbose<'_>,
 ) -> Result<(bool, String), AppError> {
-    let verbose = diagnostics.notes();
     if output.try_exists()? {
         return Err(CompatibilityDestinationExists::new(output).into());
     }
@@ -545,39 +528,29 @@ fn check_with_output(
     let exclusions = exclusions(exclude_comparison, &targets)?;
     let mut outcome = CompatibilityOutcome::new(report, &targets);
     let targets = targets.comparable;
-    let needs_checker = targets.iter().any(|name| !exclusions.contains_key(name));
-    if !targets.is_empty() && !needs_checker {
+    let all_excluded = targets.iter().all(|name| exclusions.contains_key(name));
+    if !targets.is_empty() && all_excluded {
         "not invoked: exclusions requested for all selected comparisons"
             .clone_into(&mut outcome.checker);
     }
     let log = output.join("semver-checks.log");
     let log = fs::File::create(log).map_err(CheckerLogFailed::caused_by)?;
     let mut checker_output = CheckerOutput::new(log, io::stderr());
-    let mut parent_source = None;
+    let mut baseline_sources = BaselineSources::default();
     let result = (|| {
-        let parent_root = if let Some(anchor) = targets
+        let anchors = comparison_anchors(&targets, &source_report, &exclusions)?;
+        let comparison_targets = outcome.record_known(&anchors, &exclusions);
+        let required_commits: BTreeSet<_> = comparison_targets
             .iter()
-            .find_map(|name| source_report.anticipated_parent_anchor(name))
-        {
-            // A caller can name a moved member. Use Cargo's workspace root, as classification
-            // does, and share the single captured parent snapshot across selected contracts.
-            let source =
-                parent_source.insert(ParentSource::create(&original_root, &anchor.commit)?);
-            source.verify()?;
-            Some(source.root.join(&workspace_prefix))
-        } else {
-            None
-        };
-        let parent_baseline = |name: &str| {
-            source_report.anticipated_parent_anchor(name).map(|anchor| {
-                (
-                    anchor.version.as_str(),
-                    parent_root
-                        .as_deref()
-                        .expect("selected parent anchors acquired their shared source"),
-                )
-            })
-        };
+            .filter_map(|name| anchors.get(name))
+            .filter_map(|anchor| anchor.commit.as_deref())
+            .collect();
+        let needs_checker = !required_commits.is_empty();
+        if !targets.is_empty() && !all_excluded && !needs_checker {
+            "not invoked: no baselines available for selected comparisons"
+                .clone_into(&mut outcome.checker);
+        }
+        baseline_sources.acquire(&original_root, required_commits)?;
         // Resolve once outside the assessed Cargo configuration. An alias in that configuration
         // must not select a different checker for identity, canary or comparison.
         let checker = if !needs_checker {
@@ -594,52 +567,36 @@ fn check_with_output(
             canary(checker, cache, &mut checker_output)?;
             admit_checker_resolution(&manifest, cache, &mut checker_output)?;
         }
-        let registry = targets
-            .iter()
-            .any(|name| parent_baseline(name).is_none())
-            .then(|| RegistryClient::new(diagnostics.clone()))
-            .transpose()?;
         outcome.assess(
-            targets,
+            comparison_targets,
             |name| {
-                let baseline = comparison_baseline(
-                    name,
-                    parent_baseline(name),
-                    |name| {
-                        registry
-                            .as_ref()
-                            .expect("historical targets acquired the registry client")
-                            .comparison_baseline(name)
-                    },
-                    verbose,
-                )?;
-                if let Some(exclusion) = exclusions.get(name) {
-                    exclusion.admit(name, baseline.as_ref())?;
-                }
-                Ok(baseline)
+                Ok(anchors
+                    .get(name)
+                    .expect("every selected target has resolved anchor evidence")
+                    .version
+                    .clone())
             },
-            |name, baseline| {
-                if let Some(exclusion) = exclusions.get(name) {
-                    return Ok(BaselineComparison::Excluded(exclusion.reason.clone()));
-                }
+            |name, _baseline| {
                 let (checker, cache) = checker
                     .as_ref()
                     .expect("nonexcluded targets resolved the checker");
-                let command = match parent_baseline(name) {
-                    Some((_, root)) => source_comparison_command(checker, &manifest, name, root),
-                    None => comparison_command(checker, &manifest, name, baseline),
-                };
-                execute_checker(command, cache).map(BaselineComparison::Compared)
+                let commit = anchors
+                    .get(name)
+                    .and_then(|anchor| anchor.commit.as_deref())
+                    .expect("an unexcluded comparison has an acquired Git anchor");
+                let root = baseline_sources.workspace_root(commit, Path::new(&workspace_prefix));
+                let command = comparison_command(checker, &manifest, name, &root);
+                execute_checker(command, cache)
             },
             &mut checker_output,
             verbose,
         )
     })();
-    let cleanup = parent_source.as_mut().map_or(Ok(()), ParentSource::finish);
+    let cleanup = baseline_sources.finish();
     if cleanup.is_err() {
         outcome.completed = false;
     }
-    let result = finish_parent_source(result, cleanup);
+    let result = finish_baseline_sources(result, cleanup);
     outcome
         .packages
         .sort_by(|left, right| left.name.cmp(&right.name));
@@ -653,23 +610,7 @@ fn check_with_output(
     Ok(outcome.conclusion(output, deny_findings))
 }
 
-fn comparison_command(checker: &Path, manifest: &Path, name: &str, baseline: &Version) -> Command {
-    checker_command(
-        checker,
-        manifest,
-        &[
-            "--all-features",
-            "--manifest-path",
-            &manifest.to_string_lossy(),
-            "--baseline-version",
-            &baseline.to_string(),
-            "-p",
-            name,
-        ],
-    )
-}
-
-fn source_comparison_command(
+fn comparison_command(
     checker: &Path,
     manifest: &Path,
     name: &str,
@@ -690,22 +631,61 @@ fn source_comparison_command(
     )
 }
 
-/// Owns one immutable parent snapshot only for the duration of its required API comparisons.
-struct ParentSource {
+/// Resolves the immutable Git evidence needed to compare one selected package.
+struct ComparisonAnchor {
+    /// Full SHA whose worktree supplies the baseline source.
+    commit: Option<String>,
+    /// Parsed version recorded at the anchor.
+    version: Option<Version>,
+}
+
+/// Admits report anchors and exclusion identities before any worktree is created.
+fn comparison_anchors(
+    targets: &BTreeSet<String>,
+    report: &ReportFile,
+    exclusions: &BTreeMap<String, Exclusion>,
+) -> Result<BTreeMap<String, ComparisonAnchor>, AppError> {
+    targets
+        .iter()
+        .map(|name| {
+            let anchor = report.anchor(name);
+            let version = anchor
+                .map(|anchor| Version::parse(&anchor.version))
+                .transpose()?;
+            if let Some(exclusion) = exclusions.get(name) {
+                exclusion.admit(name, version.as_ref())?;
+            }
+            Ok((
+                name.clone(),
+                ComparisonAnchor {
+                    commit: anchor.map(|anchor| anchor.commit.clone()),
+                    version,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Owns one immutable Git snapshot for all comparisons that share its commit.
+struct BaselineSource {
+    /// Keeps the temporary enclosure alive until Git and filesystem cleanup both finish.
     directory: Option<TempDir>,
+    /// Repository that registered the detached worktree.
     repository: PathBuf,
+    /// Registered worktree root, which owns cleanup even for nested workspaces.
     root: PathBuf,
+    /// Immutable identity accepted during source verification.
     commit: String,
 }
 
-impl ParentSource {
+impl BaselineSource {
     #[cfg_attr(test, mutants::skip)] // Real Git worktree acquisition and cleanup use integration tests.
     fn create(repository: &Path, commit: &str) -> Result<Self, AppError> {
         let directory = tempfile::Builder::new()
-            .prefix("crp-semver-parent-")
+            .prefix("crp-semver-baseline-")
             .tempdir()
             .map_err(|error| {
-                ParentSourceFailed::caused_by(commit.to_owned(), "create source directory", error)
+                BaselineSourceFailed::caused_by(commit.to_owned(), "create source directory", error)
             })?;
         let mut source = Self {
             root: directory.path().join("source"),
@@ -726,13 +706,13 @@ impl ParentSource {
                 repository,
             )
             .map_err(|error| {
-                ParentSourceFailed::caused_by(commit.to_owned(), "create source worktree", error)
+                BaselineSourceFailed::caused_by(commit.to_owned(), "create source worktree", error)
             })?;
             // Resolve Git's registered spelling while the worktree exists. A short-name or
             // symlink alias cannot necessarily be resolved after failed removal closes TempDir.
             GitRepo::discover(&source.root)
                 .map_err(|error| {
-                    ParentSourceFailed::caused_by(
+                    BaselineSourceFailed::caused_by(
                         commit.to_owned(),
                         "resolve registered source worktree",
                         error,
@@ -743,7 +723,7 @@ impl ParentSource {
             Ok(())
         })();
         if let Err(error) = created {
-            return finish_parent_source(Err(error), source.finish());
+            return finish_baseline_sources(Err(error), source.finish());
         }
         Ok(source)
     }
@@ -752,7 +732,7 @@ impl ParentSource {
     fn verify(&self) -> Result<(), AppError> {
         let actual = GitRepo::discover(&self.root)?.rev_parse("HEAD^{commit}")?;
         if actual != self.commit {
-            return Err(ParentSourceFailed::new(
+            return Err(BaselineSourceFailed::new(
                 self.commit.clone(),
                 "retain immutable source HEAD",
             )
@@ -760,7 +740,7 @@ impl ParentSource {
         }
         run_capture("git", &["diff", "--exit-code", "HEAD", "--"], &self.root).map_err(
             |error| {
-                ParentSourceFailed::caused_by(
+                BaselineSourceFailed::caused_by(
                     self.commit.clone(),
                     "retain unchanged source files",
                     error,
@@ -786,15 +766,15 @@ impl ParentSource {
             &self.repository,
         )
         .map(|_| ())
-        .map_err(|error| ParentSourceCleanupFailed::caused_by(&self.root, error).into());
+        .map_err(|error| BaselineSourceCleanupFailed::caused_by(&self.root, error).into());
         let closed = directory
             .close()
-            .map_err(|error| ParentSourceCleanupFailed::caused_by(&self.root, error).into());
-        finish_parent_source(removed, closed)
+            .map_err(|error| BaselineSourceCleanupFailed::caused_by(&self.root, error).into());
+        finish_baseline_sources(removed, closed)
     }
 }
 
-impl Drop for ParentSource {
+impl Drop for BaselineSource {
     #[cfg_attr(test, mutants::skip)] // Unwind fallback; normal execution explicitly finalizes.
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
@@ -804,7 +784,84 @@ impl Drop for ParentSource {
     }
 }
 
-fn finish_parent_source<T>(
+/// Owns the detached worktrees acquired for the invocation's unique anchor commits.
+struct BaselineSources<T = BaselineSource> {
+    /// Deduplicates anchors by commit and retains successful sources until explicit cleanup.
+    sources: BTreeMap<String, T>,
+}
+
+impl<T> Default for BaselineSources<T> {
+    fn default() -> Self {
+        Self {
+            sources: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> BaselineSources<T> {
+    /// Registers each created source before verification and leaves it owned on failure.
+    fn acquire_with(
+        &mut self,
+        commits: impl IntoIterator<Item = impl AsRef<str>>,
+        mut create: impl FnMut(&str) -> Result<T, AppError>,
+        mut verify: impl FnMut(&T) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        for commit in commits {
+            let commit = commit.as_ref();
+            if self.sources.contains_key(commit) {
+                continue;
+            }
+            let source = create(commit)?;
+            self.sources.insert(commit.to_owned(), source);
+            verify(
+                self.sources
+                    .get(commit)
+                    .expect("the created source was registered before verification"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Attempts cleanup for every registered source, retaining earlier failures.
+    fn finish_with(
+        &mut self,
+        mut finish: impl FnMut(&mut T) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let mut result = Ok(());
+        for mut source in std::mem::take(&mut self.sources).into_values() {
+            result = finish_baseline_sources(result, finish(&mut source));
+        }
+        result
+    }
+}
+
+impl BaselineSources {
+    /// Creates and verifies one detached source for each distinct required commit.
+    fn acquire(&mut self, repository: &Path, commits: BTreeSet<&str>) -> Result<(), AppError> {
+        self.acquire_with(
+            commits,
+            |commit| BaselineSource::create(repository, commit),
+            BaselineSource::verify,
+        )
+    }
+
+    /// Resolves the workspace root within an acquired baseline worktree.
+    fn workspace_root(&self, commit: &str, workspace_prefix: &Path) -> PathBuf {
+        self.sources
+            .get(commit)
+            .expect("comparison anchors acquire a source for their commit")
+            .root
+            .join(workspace_prefix)
+    }
+
+    /// Explicitly cleans all acquired worktrees before the type is dropped.
+    fn finish(&mut self) -> Result<(), AppError> {
+        self.finish_with(BaselineSource::finish)
+    }
+}
+
+/// Retains cleanup failure without replacing an independent operation failure.
+fn finish_baseline_sources<T>(
     operation: Result<T, AppError>,
     cleanup: Result<(), AppError>,
 ) -> Result<T, AppError> {
@@ -812,7 +869,7 @@ fn finish_parent_source<T>(
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
         (Err(operation), Err(cleanup)) => {
-            Err(ParentCleanupAlsoFailed::caused_by(cleanup, operation).into())
+            Err(BaselineCleanupAlsoFailed::caused_by(cleanup, operation).into())
         }
     }
 }
@@ -1123,32 +1180,32 @@ struct CompatibilityWriteError {
     path: PathBuf,
 }
 
-/// Identifies the fixed parent snapshot whose acquisition failed.
+/// Identifies the fixed Git snapshot whose acquisition failed.
 #[ohno::error]
-#[display("cannot {operation} for anticipated parent {commit}")]
-struct ParentSourceFailed {
+#[display("cannot {operation} for comparison baseline {commit}")]
+struct BaselineSourceFailed {
     commit: String,
     operation: &'static str,
 }
 
 /// Retains the failed owned source cleanup operation and its original cause.
 #[ohno::error]
-#[display("cannot clean up compatibility parent source '{}'", path.quoted())]
-struct ParentSourceCleanupFailed {
+#[display("cannot clean up compatibility baseline source '{}'", path.quoted())]
+struct BaselineSourceCleanupFailed {
     path: PathBuf,
 }
 
 /// A cleanup failure cannot erase an independent checker/acquisition failure.
 #[ohno::error]
-#[display("anticipated-parent source cleanup also failed: {cleanup}")]
-struct ParentCleanupAlsoFailed {
+#[display("baseline source cleanup also failed: {cleanup}")]
+struct BaselineCleanupAlsoFailed {
     cleanup: AppError,
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::io::Error;
@@ -1261,8 +1318,8 @@ mod tests {
         }
     }
 
-    fn comparison_output(code: u8, stdout: &[u8], stderr: &[u8]) -> BaselineComparison {
-        BaselineComparison::Compared(checker_output(code, stdout, stderr))
+    fn comparison_output(code: u8, stdout: &[u8], stderr: &[u8]) -> Output {
+        checker_output(code, stdout, stderr)
     }
 
     #[test]
@@ -1314,23 +1371,32 @@ mod tests {
     #[test]
     fn explicit_exclusion_retains_version_and_reason_without_claiming_a_comparison_or_floor() {
         let mut outcome = outcome();
-        let mut log = Vec::new();
+        let anchors = BTreeMap::from([(
+            "cli".to_owned(),
+            ComparisonAnchor {
+                commit: Some("anchor".to_owned()),
+                version: Some(Version::new(0, 5, 0)),
+            },
+        )]);
+        let exclusions = BTreeMap::from([(
+            "cli".to_owned(),
+            Exclusion {
+                baseline: Version::new(0, 5, 0),
+                reason: "predecessor has no library".to_owned(),
+            },
+        )]);
+        let comparison_targets = outcome.record_known(&anchors, &exclusions);
         outcome
             .assess(
-                ["cli".to_owned()],
-                |_| Ok(Some(Version::new(0, 5, 0))),
-                |_, _| {
-                    Ok(BaselineComparison::Excluded(
-                        "predecessor has no library".to_owned(),
-                    ))
-                },
-                &mut CheckerOutput::new(&mut log, io::sink()),
+                comparison_targets,
+                |_| panic!("an excluded package cannot require a comparison"),
+                |_, _| panic!("an excluded package cannot be compared"),
+                &mut CheckerOutput::new(Vec::new(), io::sink()),
                 Verbose::new(true, &crp_diag::Discard),
             )
             .unwrap();
         assert!(outcome.completed);
         assert!(!outcome.findings);
-        assert_eq!(log, Vec::<u8>::new());
         assert_eq!(
             serde_json::to_value(&outcome.packages).unwrap(),
             json!([{
@@ -1348,16 +1414,34 @@ mod tests {
     fn explicit_exclusion_does_not_hide_another_packages_checker_failure() {
         let mut outcome = outcome();
         let mut log = Vec::new();
-        let result = outcome.assess(
-            ["excluded".to_owned(), "library".to_owned()],
-            |_| Ok(Some(Version::new(1, 0, 0))),
-            |name, _| {
-                Ok(if name == "excluded" {
-                    BaselineComparison::Excluded("reviewed missing predecessor API".to_owned())
-                } else {
-                    comparison_output(101, b"", b"build failed")
-                })
+        let anchors = BTreeMap::from([
+            (
+                "excluded".to_owned(),
+                ComparisonAnchor {
+                    commit: Some("excluded-anchor".to_owned()),
+                    version: Some(Version::new(1, 0, 0)),
+                },
+            ),
+            (
+                "library".to_owned(),
+                ComparisonAnchor {
+                    commit: Some("library-anchor".to_owned()),
+                    version: Some(Version::new(1, 0, 0)),
+                },
+            ),
+        ]);
+        let exclusions = BTreeMap::from([(
+            "excluded".to_owned(),
+            Exclusion {
+                baseline: Version::new(1, 0, 0),
+                reason: "reviewed missing predecessor API".to_owned(),
             },
+        )]);
+        let comparison_targets = outcome.record_known(&anchors, &exclusions);
+        let result = outcome.assess(
+            comparison_targets,
+            |_| Ok(Some(Version::new(1, 0, 0))),
+            |_, _| Ok(comparison_output(101, b"", b"build failed")),
             &mut CheckerOutput::new(&mut log, io::sink()),
             Verbose::new(false, &crp_diag::Discard),
         );
@@ -1692,13 +1776,8 @@ mod tests {
         let deferred = Arc::new(DeferredDiagnostics::new(Arc::<ClosedDiagnostics>::clone(
             &destination,
         )));
-        let diagnostics = PublicationOutput::new(
-            "fixture-version",
-            true,
-            Arc::<DeferredDiagnostics>::clone(&deferred),
-        );
-        diagnostics.line(format_args!("registry retry"));
-        diagnostics.notes().note(|| "later comparison".to_owned());
+        let diagnostics = Verbose::new(true, deferred.as_ref());
+        diagnostics.note(|| "later comparison".to_owned());
         assert_eq!(destination.0.load(Ordering::Relaxed), 1);
         let persisted = Cell::new(false);
         let result = outcome().finish(Err(ComparisonFailure::new().into()), |_| {
@@ -2105,38 +2184,13 @@ mod tests {
     fn checker_arguments_bind_package_baseline_features_and_source() {
         let manifest = Path::new("candidate").join("Cargo.toml");
         let checker = Path::new("installed-checker");
-        let command = comparison_command(checker, &manifest, "library", &Version::new(1, 2, 3));
+        let baseline = Path::new("anchor").join("nested-workspace");
+        let command = comparison_command(checker, &manifest, "library", &baseline);
         assert_eq!(command.get_program(), checker);
         assert_eq!(command.get_current_dir(), Some(Path::new("candidate")));
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(
             args,
-            [
-                OsStr::new("semver-checks"),
-                OsStr::new("--all-features"),
-                OsStr::new("--manifest-path"),
-                manifest.as_os_str(),
-                OsStr::new("--baseline-version"),
-                OsStr::new("1.2.3"),
-                OsStr::new("-p"),
-                OsStr::new("library"),
-            ]
-        );
-        assert_eq!(
-            checker_command(checker, Path::new(""), &["--version"]).get_current_dir(),
-            Some(Path::new("."))
-        );
-    }
-
-    #[test]
-    fn anticipated_parent_comparison_uses_source_instead_of_a_registry_version() {
-        let manifest = Path::new("candidate").join("Cargo.toml");
-        let baseline = Path::new("parent").join("nested-workspace");
-        let command =
-            source_comparison_command(Path::new("checker"), &manifest, "library", &baseline);
-        assert_eq!(command.get_current_dir(), Some(Path::new("candidate")));
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
             [
                 OsStr::new("semver-checks"),
                 OsStr::new("--all-features"),
@@ -2148,58 +2202,134 @@ mod tests {
                 OsStr::new("library"),
             ]
         );
-    }
-
-    #[test]
-    fn anticipated_anchor_bypasses_registry_baseline_selection() {
-        let verbose = Verbose::new(false, &crp_diag::Discard);
+        assert!(!args.contains(&OsStr::new("--baseline-version")));
         assert_eq!(
-            comparison_baseline(
-                "library",
-                Some(("1.1.0", Path::new("parent"))),
-                |_| panic!("an anticipated anchor must not read the registry"),
-                verbose
-            )
-            .unwrap(),
-            Some(Version::new(1, 1, 0))
-        );
-        assert_eq!(
-            comparison_baseline(
-                "historical",
-                None,
-                |name| {
-                    assert_eq!(name, "historical");
-                    Ok(Some(Version::new(1, 0, 0)))
-                },
-                verbose
-            )
-            .unwrap(),
-            Some(Version::new(1, 0, 0))
+            checker_command(checker, Path::new(""), &["--version"]).get_current_dir(),
+            Some(Path::new("."))
         );
     }
 
     #[test]
-    fn parent_cleanup_preserves_both_comparison_and_cleanup_failures() {
-        let error = finish_parent_source::<()>(
+    fn baseline_cleanup_preserves_both_comparison_and_cleanup_failures() {
+        let error = finish_baseline_sources::<()>(
             Err(CheckerSummaryMissing::new().into()),
-            Err(ParentSourceCleanupFailed::new(Path::new("parent-source")).into()),
+            Err(BaselineSourceCleanupFailed::new(Path::new("baseline-source")).into()),
         )
         .unwrap_err();
         assert!(error.find_source::<CheckerSummaryMissing>().is_some());
         assert!(
             error
-                .find_source::<ParentCleanupAlsoFailed>()
+                .find_source::<BaselineCleanupAlsoFailed>()
                 .unwrap()
                 .cleanup
-                .find_source::<ParentSourceCleanupFailed>()
+                .find_source::<BaselineSourceCleanupFailed>()
                 .is_some()
         );
-        let error = finish_parent_source(
+        let error = finish_baseline_sources(
             Ok(()),
-            Err(ParentSourceCleanupFailed::new(Path::new("parent-source")).into()),
+            Err(BaselineSourceCleanupFailed::new(Path::new("baseline-source")).into()),
         )
         .unwrap_err();
-        assert!(error.find_source::<ParentSourceCleanupFailed>().is_some());
+        assert!(error.find_source::<BaselineSourceCleanupFailed>().is_some());
+    }
+
+    #[test]
+    fn failed_second_worktree_creation_cleans_the_registered_first_source() {
+        let events = RefCell::new(Vec::new());
+        let mut sources = BaselineSources::default();
+        let result = sources.acquire_with(
+            ["first", "second"],
+            |commit| {
+                events.borrow_mut().push(format!("create {commit}"));
+                if commit == "second" {
+                    Err(ComparisonFailure::new().into())
+                } else {
+                    Ok(commit.to_owned())
+                }
+            },
+            |source| {
+                events.borrow_mut().push(format!("verify {source}"));
+                Ok(())
+            },
+        );
+        let result = finish_baseline_sources(
+            result,
+            sources.finish_with(|source| {
+                events.borrow_mut().push(format!("finish {source}"));
+                Ok(())
+            }),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .find_source::<ComparisonFailure>()
+                .is_some()
+        );
+        assert_eq!(
+            events.into_inner(),
+            [
+                "create first",
+                "verify first",
+                "create second",
+                "finish first"
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_commit_requests_register_and_verify_one_source() {
+        let created = Cell::new(0_u8);
+        let verified = Cell::new(0_u8);
+        let mut sources = BaselineSources::default();
+        sources
+            .acquire_with(
+                ["same", "same", "same"],
+                |commit| {
+                    created.set(created.get().checked_add(1).unwrap());
+                    Ok(commit.to_owned())
+                },
+                |_| {
+                    verified.set(verified.get().checked_add(1).unwrap());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(created.get(), 1);
+        assert_eq!(verified.get(), 1);
+        sources.finish_with(|_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn cleanup_failure_still_cleans_later_worktrees_and_preserves_every_error() {
+        let events = RefCell::new(Vec::new());
+        let mut sources = BaselineSources::default();
+        sources
+            .acquire_with(
+                ["first", "second"],
+                |commit| Ok(commit.to_owned()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let error = sources
+            .finish_with(|source| {
+                events.borrow_mut().push(format!("finish {source}"));
+                Err(if source == "first" {
+                    ComparisonFailure::new().into()
+                } else {
+                    PersistenceFailure::new().into()
+                })
+            })
+            .unwrap_err();
+        assert!(error.find_source::<ComparisonFailure>().is_some());
+        assert!(
+            error
+                .find_source::<BaselineCleanupAlsoFailed>()
+                .unwrap()
+                .cleanup
+                .find_source::<PersistenceFailure>()
+                .is_some()
+        );
+        assert_eq!(events.into_inner(), ["finish first", "finish second"]);
     }
 
     #[test]

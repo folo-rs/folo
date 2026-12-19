@@ -38,8 +38,9 @@ publishing configuration.
 
 It does not require registry identities, Trusted Publisher bootstrap or binary
 archive metadata merely to edit versions. API comparison remains separate
-supporting information and can still read published crates. An unavailable
-comparison is not proof of compatibility.
+supporting information and uses local Git anchor worktrees without a registry
+baseline lookup. Compiling rustdoc can still resolve ordinary Cargo dependencies.
+An unavailable comparison is not proof of compatibility.
 
 Standalone mode is explicit, not a fallback for bypassing a failed configured
 check. Existing repository CI and merge-triggered automation remain in force;
