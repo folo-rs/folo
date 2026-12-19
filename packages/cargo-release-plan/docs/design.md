@@ -54,7 +54,11 @@ commit that changed its parsed version. The anchor supplies the package's
 anchor version and content. The anchor version is the version declared by the
 package in that commit. For a stacked PR, a separate **merge target**
 identifies the unmerged parent's final state. Its higher package versions and
-final contents are treated together as anticipated predecessor releases.
+final contents are treated together as anticipated predecessor releases. A
+package with a comparison anchor from release history or an anticipated parent
+is **anchored**; a package without one is **unanchored** (for example, a new
+package preparing its first release, a package previously marked
+`publish = false`, or a package whose workspace root moved).
 
 A **semantic impact** describes the significance of the changed consumer contract:
 `breaking`, `nonbreaking` or `patch`. A **version plan** translates those decisions
@@ -772,10 +776,11 @@ claim, so the command fails rather than treating the package as unchanged.
 ### Packages without a comparison release
 
 A package absent from release history and the anticipated parent, or present there
-with `publish = false`, has no comparison anchor. It is treated as preparing its
-first release and is pending release at any declared version. A supported comparison
-that reaches such a package through a changed version group records `no-baseline`
-without creating a worktree.
+with `publish = false`, has no comparison anchor and is **unanchored**. It is
+treated as preparing its first release and is pending release at any declared
+version. In API compatibility checking, an **unanchored target** is a publishable
+library selected for comparison (for example, through a changed version group)
+that has no anchor; the checker records `no-baseline` without creating a worktree.
 
 A package name that was published, removed, and later restored is also treated
 as new. Guessing which old incarnation it continues would make clone depth a
