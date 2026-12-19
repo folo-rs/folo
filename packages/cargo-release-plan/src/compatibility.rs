@@ -587,6 +587,9 @@ fn check_with_output(
                     let names_by_reference = names.iter().map(String::as_str).collect::<Vec<_>>();
                     let package_roots = baseline_package_roots(
                         &workspace_root.join("Cargo.toml"),
+                        manifest
+                            .parent()
+                            .expect("the selected checkout manifest has a parent"),
                         &names_by_reference,
                     )?;
                     outcome.assess(
@@ -896,10 +899,14 @@ fn with_baseline_source<T, R>(
 }
 
 /// Resolves historical workspace members without searching unrelated repository manifests.
+#[cfg_attr(test, mutants::skip)] // Real Cargo subprocess invocation is covered by integration tests.
 fn baseline_package_roots(
     workspace_manifest: &Path,
+    working_directory: &Path,
     packages: &[&str],
 ) -> Result<BTreeMap<String, PathBuf>, AppError> {
+    // Cargo discovers configuration and toolchain selection from the selected checkout, while the
+    // manifest path keeps metadata bound to the immutable baseline worktree.
     let metadata = run_capture(
         "cargo",
         &[
@@ -910,12 +917,19 @@ fn baseline_package_roots(
             "--manifest-path",
             &workspace_manifest.to_string_lossy(),
         ],
-        workspace_manifest
-            .parent()
-            .expect("an acquired workspace manifest has a parent"),
+        working_directory,
     )
     .map_err(|error| BaselineMetadataFailed::caused_by(workspace_manifest.to_path_buf(), error))?;
-    let metadata: MetadataJson = serde_json::from_str(&metadata).map_err(|error| {
+    baseline_package_roots_from_metadata(workspace_manifest, &metadata, packages)
+}
+
+/// Resolves requested package names to unique member manifests within captured metadata.
+fn baseline_package_roots_from_metadata(
+    workspace_manifest: &Path,
+    metadata_json: &str,
+    packages: &[&str],
+) -> Result<BTreeMap<String, PathBuf>, AppError> {
+    let metadata: MetadataJson = serde_json::from_str(metadata_json).map_err(|error| {
         BaselineMetadataFailed::caused_by(workspace_manifest.to_path_buf(), error)
     })?;
     let workspace_members: BTreeSet<_> = metadata
@@ -1331,6 +1345,148 @@ mod tests {
         }
     }
 
+    /// Builds only the report fields needed to exercise comparison-anchor admission.
+    fn comparison_report(anchors: &[(&str, Option<(&str, &str)>)]) -> ReportFile {
+        let packages = anchors
+            .iter()
+            .map(|(name, anchor)| {
+                let (declared_version, status) = anchor
+                    .map_or(("1.0.0", "pending-release"), |(_, version)| {
+                        (version, "unchanged")
+                    });
+                json!({
+                    "name": name,
+                    "declared_version": declared_version,
+                    "status": status,
+                    "anchor": anchor.map(|(commit, version)| json!({
+                        "commit": commit,
+                        "version": version,
+                    })),
+                    "changed": [],
+                    "stat": {"files": 0, "insertions": 0, "deletions": 0},
+                    "dependencies": [],
+                    "public_origins": [],
+                    "dependents": [],
+                    "consumer_contract": true,
+                    "proc_macro": false,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "schema_version": crp_versioning::plan::SCHEMA_VERSION,
+            "head": "head",
+            "release_history": "history",
+            "packages": packages,
+            "non_publishable_packages": [],
+            "groups": {},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn comparison_anchors_retain_anchored_and_unanchored_targets() {
+        let targets = ["anchored".to_owned(), "unanchored".to_owned()].into();
+        let report = comparison_report(&[
+            ("anchored", Some(("anchor-commit", "1.2.3"))),
+            ("unanchored", None),
+        ]);
+        let (anchors, admission) = comparison_anchors(&targets, &report, &BTreeMap::new());
+        admission.unwrap();
+        assert_eq!(
+            anchors.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["anchored", "unanchored"]
+        );
+        assert_eq!(
+            anchors.get("anchored").unwrap().commit.as_deref(),
+            Some("anchor-commit")
+        );
+        assert_eq!(
+            anchors.get("anchored").unwrap().version,
+            Some(Version::new(1, 2, 3))
+        );
+        assert!(anchors.get("unanchored").unwrap().commit.is_none());
+        assert!(anchors.get("unanchored").unwrap().version.is_none());
+    }
+
+    #[test]
+    fn comparison_anchors_admit_matching_exclusions_and_reject_mismatches() {
+        let targets = ["matching".to_owned(), "mismatching".to_owned()].into();
+        let report = comparison_report(&[
+            ("matching", Some(("matching-anchor", "1.0.0"))),
+            ("mismatching", Some(("mismatching-anchor", "1.0.0"))),
+        ]);
+        let exclusions = BTreeMap::from([
+            (
+                "matching".to_owned(),
+                Exclusion {
+                    baseline: Version::new(1, 0, 0),
+                    reason: "reviewed".to_owned(),
+                },
+            ),
+            (
+                "mismatching".to_owned(),
+                Exclusion {
+                    baseline: Version::new(2, 0, 0),
+                    reason: "different baseline".to_owned(),
+                },
+            ),
+        ]);
+        let (anchors, admission) = comparison_anchors(&targets, &report, &exclusions);
+        let error = admission.unwrap_err();
+        let mismatch = error.find_source::<ExclusionBaselineMismatch>().unwrap();
+        assert_eq!(mismatch.name, "mismatching");
+        assert_eq!(
+            anchors.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["matching"]
+        );
+    }
+
+    #[test]
+    fn comparison_anchors_retain_valid_targets_and_return_the_first_admission_error() {
+        let targets = [
+            "alpha-mismatch".to_owned(),
+            "beta-mismatch".to_owned(),
+            "valid-a".to_owned(),
+            "valid-b".to_owned(),
+        ]
+        .into();
+        let report = comparison_report(&[
+            ("alpha-mismatch", Some(("alpha-anchor", "1.0.0"))),
+            ("beta-mismatch", Some(("beta-anchor", "1.0.0"))),
+            ("valid-a", Some(("valid-a-anchor", "2.0.0"))),
+            ("valid-b", None),
+        ]);
+        let exclusions = BTreeMap::from([
+            (
+                "alpha-mismatch".to_owned(),
+                Exclusion {
+                    baseline: Version::new(2, 0, 0),
+                    reason: "first mismatch".to_owned(),
+                },
+            ),
+            (
+                "beta-mismatch".to_owned(),
+                Exclusion {
+                    baseline: Version::new(3, 0, 0),
+                    reason: "second mismatch".to_owned(),
+                },
+            ),
+        ]);
+        let (anchors, admission) = comparison_anchors(&targets, &report, &exclusions);
+        let error = admission.unwrap_err();
+        assert_eq!(
+            error
+                .find_source::<ExclusionBaselineMismatch>()
+                .unwrap()
+                .name,
+            "alpha-mismatch"
+        );
+        assert_eq!(
+            anchors.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["valid-a", "valid-b"]
+        );
+    }
+
     #[test]
     fn unsupported_targets_need_no_baseline_and_survive_other_comparison_failures() {
         for supported in [false, true] {
@@ -1553,6 +1709,127 @@ mod tests {
         assert_eq!(excluded.name, "excluded");
         assert!(!excluded.compared);
         assert_eq!(log, b"build failed");
+    }
+
+    #[test]
+    fn baseline_metadata_resolves_unique_workspace_member_roots() {
+        let workspace_manifest = Path::new("baseline").join("Cargo.toml");
+        let metadata = json!({
+            "workspace_members": ["alpha-id", "beta-id"],
+            "workspace_root": "baseline",
+            "packages": [
+                {
+                    "name": "alpha",
+                    "version": "1.0.0",
+                    "id": "alpha-id",
+                    "manifest_path": "baseline/packages/alpha/Cargo.toml"
+                },
+                {
+                    "name": "beta",
+                    "version": "2.0.0",
+                    "id": "beta-id",
+                    "manifest_path": "baseline/packages/beta/Cargo.toml"
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            baseline_package_roots_from_metadata(
+                &workspace_manifest,
+                &metadata,
+                &["alpha", "beta"]
+            )
+            .unwrap(),
+            BTreeMap::from([
+                ("alpha".to_owned(), PathBuf::from("baseline/packages/alpha")),
+                ("beta".to_owned(), PathBuf::from("baseline/packages/beta")),
+            ])
+        );
+    }
+
+    #[test]
+    fn baseline_metadata_ignores_same_named_nonmembers() {
+        let workspace_manifest = Path::new("baseline").join("Cargo.toml");
+        let metadata = json!({
+            "workspace_members": ["member-id"],
+            "workspace_root": "baseline",
+            "packages": [
+                {
+                    "name": "library",
+                    "version": "1.0.0",
+                    "id": "unrelated-id",
+                    "manifest_path": "dependency/library/Cargo.toml"
+                },
+                {
+                    "name": "library",
+                    "version": "1.0.0",
+                    "id": "member-id",
+                    "manifest_path": "baseline/library/Cargo.toml"
+                }
+            ]
+        })
+        .to_string();
+        let roots =
+            baseline_package_roots_from_metadata(&workspace_manifest, &metadata, &["library"])
+                .unwrap();
+        assert_eq!(
+            roots.get("library"),
+            Some(&PathBuf::from("baseline/library"))
+        );
+    }
+
+    #[test]
+    fn baseline_metadata_rejects_duplicate_workspace_members() {
+        let workspace_manifest = Path::new("baseline").join("Cargo.toml");
+        let metadata = json!({
+            "workspace_members": ["first-id", "second-id"],
+            "workspace_root": "baseline",
+            "packages": [
+                {
+                    "name": "duplicate",
+                    "version": "1.0.0",
+                    "id": "first-id",
+                    "manifest_path": "baseline/first/Cargo.toml"
+                },
+                {
+                    "name": "duplicate",
+                    "version": "1.0.0",
+                    "id": "second-id",
+                    "manifest_path": "baseline/second/Cargo.toml"
+                }
+            ]
+        })
+        .to_string();
+        let error =
+            baseline_package_roots_from_metadata(&workspace_manifest, &metadata, &["duplicate"])
+                .unwrap_err();
+        assert!(error.find_source::<BaselinePackageMissing>().is_some());
+    }
+
+    #[test]
+    fn baseline_metadata_rejects_missing_packages() {
+        let workspace_manifest = Path::new("baseline").join("Cargo.toml");
+        let metadata = json!({
+            "workspace_members": [],
+            "workspace_root": "baseline",
+            "packages": []
+        })
+        .to_string();
+        let error =
+            baseline_package_roots_from_metadata(&workspace_manifest, &metadata, &["missing"])
+                .unwrap_err();
+        assert!(error.find_source::<BaselinePackageMissing>().is_some());
+    }
+
+    #[test]
+    fn baseline_metadata_rejects_malformed_json() {
+        let error = baseline_package_roots_from_metadata(
+            Path::new("baseline/Cargo.toml"),
+            "{not valid json",
+            &["library"],
+        )
+        .unwrap_err();
+        assert!(error.find_source::<BaselineMetadataFailed>().is_some());
     }
 
     #[test]
