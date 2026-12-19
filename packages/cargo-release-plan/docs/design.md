@@ -740,10 +740,12 @@ selected for pre-merge assessment.
 
 The API compatibility checker's comparison source is separate. Every compared package
 uses its local Git anchor's version and detached source, whether that anchor comes from
-release history or an anticipated parent. The checker passes the anchor's workspace root
-to `--baseline-root`, so Cargo resolves a package by name when a member moves within the
-stable workspace. Moving the workspace root changes the Git prefix and removes the
-historical manifest lookup, so that package has no anchor.
+release history or an anticipated parent. The checker passes that package's manifest
+directory in the anchor to `--baseline-root`, so Cargo resolves the selected workspace
+member without scanning unrelated manifests elsewhere in the repository. A baseline
+fixture nested inside that package directory can still make package discovery ambiguous.
+Moving the workspace root changes the Git prefix and removes the historical manifest
+lookup, so that package has no anchor.
 
 ## Anchors
 

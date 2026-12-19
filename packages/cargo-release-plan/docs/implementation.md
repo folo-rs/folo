@@ -208,10 +208,16 @@ source fingerprints around each subprocess. Original admission accepts captured 
 or completely applied state; candidate admission checks captured final state and supplies
 the classification's acquired workspace for that unchanged interval.
 
-The checker receives all features and one detached Git baseline root per anchor
-commit. `--baseline-root` points to the current workspace prefix inside that worktree,
-so Cargo resolves packages by name rather than by their current directory. A small
-identical-source library canary validates its ability to run. A short
+The checker receives all features and one detached Git baseline source per anchor
+commit group. Historical Cargo workspace metadata selects each package's manifest
+directory inside that source, so `--baseline-root` identifies the workspace member
+rather than recursively discovering same-named excluded fixtures elsewhere in the
+repository. The checker interprets a direct `Cargo.toml` value as that manifest's
+containing directory and still scans nested directories, so this value cannot
+exclude a duplicate fixture nested inside the package. The group shares the acquired
+worktree until all of its comparisons finish, then the operation removes that worktree
+before acquiring the next commit. A small identical-source library canary validates
+its ability to run. A short
 workspace-identity-keyed target directory avoids generated Windows path
 length problems while retaining compatible compiler artifacts across assessment
 passes, without affecting other Cargo commands. Checker findings and
@@ -232,11 +238,12 @@ New decisions belong outside the excluded acquisition adapters so they retain
 in-process mutation coverage.
 
 Baseline versions come from the admitted report, and baseline source comes from detached
-Git worktrees keyed by full commit SHA. Targets sharing a commit share one worktree.
-Unanchored targets record `no-baseline`; excluded and unanchored targets create no
-worktree. The container registers each successfully created worktree before verification
-and drains every owned worktree during cleanup even when one cleanup fails, preserving all
-cleanup errors beside the operation failure. `check-compatibility` performs no registry
+Git worktrees keyed by full commit SHA. Targets sharing a commit share one worktree,
+while distinct commits use and finish one source at a time. Unanchored targets record
+`no-baseline`; excluded and unanchored targets create no worktree. The group registers
+its successfully created worktree before verification and explicitly finishes it after
+acquisition or comparison failure, preserving cleanup errors beside the operation
+failure. `check-compatibility` performs no registry
 baseline lookup and does not query Cargo feeds for workspace crates. Rustdoc compilation
 still resolves normal Cargo dependencies from the local cache or configured Cargo sources.
 Incomplete evidence is persisted before checker errors propagate. Simultaneous comparison,

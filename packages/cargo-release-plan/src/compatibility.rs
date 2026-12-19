@@ -22,6 +22,7 @@ use crp_versioning::semver_targets::{SemverTargets, semver_targets};
 use crp_workspace::artifact_path::write_new;
 use crp_workspace::command::{BUILD_CREDENTIAL_VARIABLES, run_capture};
 use crp_workspace::git::GitRepo;
+use crp_workspace::metadata::MetadataJson;
 use ohno::AppError;
 use semver::Version;
 use serde::Serialize;
@@ -536,21 +537,30 @@ fn check_with_output(
     let log = output.join("semver-checks.log");
     let log = fs::File::create(log).map_err(CheckerLogFailed::caused_by)?;
     let mut checker_output = CheckerOutput::new(log, io::stderr());
-    let mut baseline_sources = BaselineSources::default();
     let result = (|| {
-        let anchors = comparison_anchors(&targets, &source_report, &exclusions)?;
+        let (anchors, admission) = comparison_anchors(&targets, &source_report, &exclusions);
         let comparison_targets = outcome.record_known(&anchors, &exclusions);
-        let required_commits: BTreeSet<_> = comparison_targets
+        admission?;
+        let comparison_groups = comparison_targets
             .iter()
-            .filter_map(|name| anchors.get(name))
-            .filter_map(|anchor| anchor.commit.as_deref())
-            .collect();
-        let needs_checker = !required_commits.is_empty();
+            .filter_map(|name| {
+                anchors
+                    .get(name)
+                    .and_then(|anchor| anchor.commit.as_deref())
+                    .map(|commit| (commit, name.as_str()))
+            })
+            .fold(
+                BTreeMap::<&str, Vec<String>>::new(),
+                |mut groups, (commit, name)| {
+                    groups.entry(commit).or_default().push(name.to_owned());
+                    groups
+                },
+            );
+        let needs_checker = !comparison_groups.is_empty();
         if !targets.is_empty() && !all_excluded && !needs_checker {
             "not invoked: no baselines available for selected comparisons"
                 .clone_into(&mut outcome.checker);
         }
-        baseline_sources.acquire(&original_root, required_commits)?;
         // Resolve once outside the assessed Cargo configuration. An alias in that configuration
         // must not select a different checker for identity, canary or comparison.
         let checker = if !needs_checker {
@@ -567,36 +577,51 @@ fn check_with_output(
             canary(checker, cache, &mut checker_output)?;
             admit_checker_resolution(&manifest, cache, &mut checker_output)?;
         }
-        outcome.assess(
-            comparison_targets,
-            |name| {
-                Ok(anchors
-                    .get(name)
-                    .expect("every selected target has resolved anchor evidence")
-                    .version
-                    .clone())
-            },
-            |name, _baseline| {
-                let (checker, cache) = checker
-                    .as_ref()
-                    .expect("nonexcluded targets resolved the checker");
-                let commit = anchors
-                    .get(name)
-                    .and_then(|anchor| anchor.commit.as_deref())
-                    .expect("an unexcluded comparison has an acquired Git anchor");
-                let root = baseline_sources.workspace_root(commit, Path::new(&workspace_prefix));
-                let command = comparison_command(checker, &manifest, name, &root);
-                execute_checker(command, cache)
-            },
-            &mut checker_output,
-            verbose,
-        )
+        for (commit, names) in comparison_groups {
+            let result: Result<(), AppError> = with_baseline_source(
+                commit,
+                |commit| BaselineSource::create(&original_root, commit),
+                BaselineSource::verify,
+                |source| {
+                    let workspace_root = source.root.join(&workspace_prefix);
+                    let names_by_reference = names.iter().map(String::as_str).collect::<Vec<_>>();
+                    let package_roots = baseline_package_roots(
+                        &workspace_root.join("Cargo.toml"),
+                        &names_by_reference,
+                    )?;
+                    outcome.assess(
+                        names.iter().cloned(),
+                        |name| {
+                            Ok(anchors
+                                .get(name)
+                                .expect("every selected target has resolved anchor evidence")
+                                .version
+                                .clone())
+                        },
+                        |name, _baseline| {
+                            let (checker, cache) = checker
+                                .as_ref()
+                                .expect("nonexcluded targets resolved the checker");
+                            let root = package_roots
+                                .get(name)
+                                .expect("metadata resolves every package in the comparison group");
+                            let command = comparison_command(checker, &manifest, name, root);
+                            execute_checker(command, cache)
+                        },
+                        &mut checker_output,
+                        verbose,
+                    )
+                },
+                BaselineSource::finish,
+            );
+            if let Err(error) = result {
+                outcome.completed = false;
+                return Err(error);
+            }
+        }
+        outcome.completed = true;
+        Ok(())
     })();
-    let cleanup = baseline_sources.finish();
-    if cleanup.is_err() {
-        outcome.completed = false;
-    }
-    let result = finish_baseline_sources(result, cleanup);
     outcome
         .packages
         .sort_by(|left, right| left.name.cmp(&right.name));
@@ -644,26 +669,40 @@ fn comparison_anchors(
     targets: &BTreeSet<String>,
     report: &ReportFile,
     exclusions: &BTreeMap<String, Exclusion>,
-) -> Result<BTreeMap<String, ComparisonAnchor>, AppError> {
-    targets
-        .iter()
-        .map(|name| {
-            let anchor = report.anchor(name);
-            let version = anchor
-                .map(|anchor| Version::parse(&anchor.version))
-                .transpose()?;
-            if let Some(exclusion) = exclusions.get(name) {
-                exclusion.admit(name, version.as_ref())?;
+) -> (BTreeMap<String, ComparisonAnchor>, Result<(), AppError>) {
+    let mut anchors = BTreeMap::new();
+    let mut first_error = None;
+    for name in targets {
+        let anchor = report.anchor(name);
+        let version = match anchor
+            .map(|anchor| Version::parse(&anchor.version))
+            .transpose()
+        {
+            Ok(version) => version,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error.into());
+                }
+                continue;
             }
-            Ok((
-                name.clone(),
-                ComparisonAnchor {
-                    commit: anchor.map(|anchor| anchor.commit.clone()),
-                    version,
-                },
-            ))
-        })
-        .collect()
+        };
+        if let Some(exclusion) = exclusions.get(name)
+            && let Err(error) = exclusion.admit(name, version.as_ref())
+        {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
+        anchors.insert(
+            name.clone(),
+            ComparisonAnchor {
+                commit: anchor.map(|anchor| anchor.commit.clone()),
+                version,
+            },
+        );
+    }
+    (anchors, first_error.map_or_else(|| Ok(()), Err))
 }
 
 /// Owns one immutable Git snapshot for all comparisons that share its commit.
@@ -835,29 +874,76 @@ impl<T> BaselineSources<T> {
     }
 }
 
-impl BaselineSources {
-    /// Creates and verifies one detached source for each distinct required commit.
-    fn acquire(&mut self, repository: &Path, commits: BTreeSet<&str>) -> Result<(), AppError> {
-        self.acquire_with(
-            commits,
-            |commit| BaselineSource::create(repository, commit),
-            BaselineSource::verify,
+/// Gives one shared source to every target in a commit group, then preserves cleanup failures.
+fn with_baseline_source<T, R>(
+    commit: &str,
+    create: impl FnMut(&str) -> Result<T, AppError>,
+    verify: impl FnMut(&T) -> Result<(), AppError>,
+    use_source: impl FnOnce(&T) -> Result<R, AppError>,
+    finish: impl FnMut(&mut T) -> Result<(), AppError>,
+) -> Result<R, AppError> {
+    let mut sources = BaselineSources::default();
+    let operation = (|| {
+        sources.acquire_with([commit], create, verify)?;
+        use_source(
+            sources
+                .sources
+                .get(commit)
+                .expect("the selected commit was registered before group execution"),
         )
-    }
+    })();
+    finish_baseline_sources(operation, sources.finish_with(finish))
+}
 
-    /// Resolves the workspace root within an acquired baseline worktree.
-    fn workspace_root(&self, commit: &str, workspace_prefix: &Path) -> PathBuf {
-        self.sources
-            .get(commit)
-            .expect("comparison anchors acquire a source for their commit")
-            .root
-            .join(workspace_prefix)
+/// Resolves historical workspace members without searching unrelated repository manifests.
+fn baseline_package_roots(
+    workspace_manifest: &Path,
+    packages: &[&str],
+) -> Result<BTreeMap<String, PathBuf>, AppError> {
+    let metadata = run_capture(
+        "cargo",
+        &[
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            &workspace_manifest.to_string_lossy(),
+        ],
+        workspace_manifest
+            .parent()
+            .expect("an acquired workspace manifest has a parent"),
+    )
+    .map_err(|error| BaselineMetadataFailed::caused_by(workspace_manifest.to_path_buf(), error))?;
+    let metadata: MetadataJson = serde_json::from_str(&metadata).map_err(|error| {
+        BaselineMetadataFailed::caused_by(workspace_manifest.to_path_buf(), error)
+    })?;
+    let workspace_members: BTreeSet<_> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut roots = BTreeMap::new();
+    for package in packages {
+        let candidates: Vec<_> = metadata
+            .packages
+            .iter()
+            .filter(|candidate| {
+                workspace_members.contains(candidate.id.as_str()) && candidate.name == *package
+            })
+            .collect();
+        let [candidate] = candidates.as_slice() else {
+            return Err(BaselinePackageMissing::new((*package).to_owned()).into());
+        };
+        roots.insert(
+            (*package).to_owned(),
+            PathBuf::from(&candidate.manifest_path)
+                .parent()
+                .expect("Cargo metadata package manifests have a parent")
+                .to_owned(),
+        );
     }
-
-    /// Explicitly cleans all acquired worktrees before the type is dropped.
-    fn finish(&mut self) -> Result<(), AppError> {
-        self.finish_with(BaselineSource::finish)
-    }
+    Ok(roots)
 }
 
 /// Retains cleanup failure without replacing an independent operation failure.
@@ -1200,6 +1286,20 @@ struct BaselineSourceCleanupFailed {
 #[display("baseline source cleanup also failed: {cleanup}")]
 struct BaselineCleanupAlsoFailed {
     cleanup: AppError,
+}
+
+/// Historical package metadata could not be observed for a comparison group.
+#[ohno::error]
+#[display("cannot read historical workspace metadata from '{}'", manifest.quoted())]
+struct BaselineMetadataFailed {
+    manifest: PathBuf,
+}
+
+/// A selected package no longer identifies exactly one historical workspace member.
+#[ohno::error]
+#[display("historical workspace does not identify package {} exactly once", package.quoted())]
+struct BaselinePackageMissing {
+    package: String,
 }
 
 #[cfg(test)]
@@ -2234,30 +2334,23 @@ mod tests {
     }
 
     #[test]
-    fn failed_second_worktree_creation_cleans_the_registered_first_source() {
+    fn failed_group_verification_cleans_the_registered_source() {
         let events = RefCell::new(Vec::new());
-        let mut sources = BaselineSources::default();
-        let result = sources.acquire_with(
-            ["first", "second"],
+        let result: Result<(), AppError> = with_baseline_source(
+            "commit",
             |commit| {
                 events.borrow_mut().push(format!("create {commit}"));
-                if commit == "second" {
-                    Err(ComparisonFailure::new().into())
-                } else {
-                    Ok(commit.to_owned())
-                }
+                Ok(commit.to_owned())
             },
             |source| {
                 events.borrow_mut().push(format!("verify {source}"));
-                Ok(())
+                Err(ComparisonFailure::new().into())
             },
-        );
-        let result = finish_baseline_sources(
-            result,
-            sources.finish_with(|source| {
+            |_| panic!("failed verification cannot execute a comparison group"),
+            |source| {
                 events.borrow_mut().push(format!("finish {source}"));
                 Ok(())
-            }),
+            },
         );
         assert!(
             result
@@ -2267,59 +2360,69 @@ mod tests {
         );
         assert_eq!(
             events.into_inner(),
+            ["create commit", "verify commit", "finish commit"]
+        );
+    }
+
+    #[test]
+    fn group_comparisons_reuse_one_verified_source_before_cleanup() {
+        let events = RefCell::new(Vec::new());
+        let created = Cell::new(0_u8);
+        let verified = Cell::new(0_u8);
+        with_baseline_source(
+            "shared",
+            |commit| {
+                created.set(created.get().checked_add(1).unwrap());
+                events.borrow_mut().push(format!("create {commit}"));
+                Ok(commit.to_owned())
+            },
+            |source| {
+                verified.set(verified.get().checked_add(1).unwrap());
+                events.borrow_mut().push(format!("verify {source}"));
+                Ok(())
+            },
+            |source| {
+                for name in ["alpha", "beta"] {
+                    events
+                        .borrow_mut()
+                        .push(format!("compare {name} against {source}"));
+                }
+                Ok(())
+            },
+            |source| {
+                events.borrow_mut().push(format!("finish {source}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(created.get(), 1);
+        assert_eq!(verified.get(), 1);
+        assert_eq!(
+            events.into_inner(),
             [
-                "create first",
-                "verify first",
-                "create second",
-                "finish first"
+                "create shared",
+                "verify shared",
+                "compare alpha against shared",
+                "compare beta against shared",
+                "finish shared"
             ]
         );
     }
 
     #[test]
-    fn duplicate_commit_requests_register_and_verify_one_source() {
-        let created = Cell::new(0_u8);
-        let verified = Cell::new(0_u8);
-        let mut sources = BaselineSources::default();
-        sources
-            .acquire_with(
-                ["same", "same", "same"],
-                |commit| {
-                    created.set(created.get().checked_add(1).unwrap());
-                    Ok(commit.to_owned())
-                },
-                |_| {
-                    verified.set(verified.get().checked_add(1).unwrap());
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(created.get(), 1);
-        assert_eq!(verified.get(), 1);
-        sources.finish_with(|_| Ok(())).unwrap();
-    }
-
-    #[test]
-    fn cleanup_failure_still_cleans_later_worktrees_and_preserves_every_error() {
+    fn group_cleanup_failure_preserves_comparison_failure() {
         let events = RefCell::new(Vec::new());
-        let mut sources = BaselineSources::default();
-        sources
-            .acquire_with(
-                ["first", "second"],
-                |commit| Ok(commit.to_owned()),
-                |_| Ok(()),
-            )
-            .unwrap();
-        let error = sources
-            .finish_with(|source| {
+        let error = with_baseline_source(
+            "commit",
+            |commit| Ok(commit.to_owned()),
+            |_| Ok(()),
+            |_| Err::<(), _>(ComparisonFailure::new().into()),
+            |source| {
                 events.borrow_mut().push(format!("finish {source}"));
-                Err(if source == "first" {
-                    ComparisonFailure::new().into()
-                } else {
-                    PersistenceFailure::new().into()
-                })
-            })
-            .unwrap_err();
+                Err(PersistenceFailure::new().into())
+            },
+        )
+        .unwrap_err();
         assert!(error.find_source::<ComparisonFailure>().is_some());
         assert!(
             error
@@ -2329,7 +2432,7 @@ mod tests {
                 .find_source::<PersistenceFailure>()
                 .is_some()
         );
-        assert_eq!(events.into_inner(), ["finish first", "finish second"]);
+        assert_eq!(events.into_inner(), ["finish commit"]);
     }
 
     #[test]
