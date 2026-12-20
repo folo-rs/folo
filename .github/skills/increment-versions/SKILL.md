@@ -36,7 +36,9 @@ Offline preparation requires all configured offline inputs. Workspaces that reso
 dependencies from a Cargo registry also require a populated local registry index
 cache; path-only and vendored workspaces do not.
 `cargo-semver-checks` is required only when at least one selected comparison is
-not explicitly excluded; let `check-compatibility` enforce that prerequisite.
+not explicitly excluded and has a Git anchor; let `check-compatibility` enforce
+that prerequisite. Compatibility performs no registry baseline lookup, although
+rustdoc compilation can resolve ordinary Cargo dependencies from configured sources.
 Do not install or upgrade tools without
 the caller's applicable permission. Fetching a private configured repository also
 requires GitHub CLI authentication.
@@ -144,7 +146,7 @@ publishing configuration or call `release-context` in standalone mode.
 Configured mode runs advisory workspace registry discovery and later requires
 the plan-scoped publication gate. Standalone mode skips both: registry readiness
 and Trusted Publisher setup are not prerequisites for a version-increment PR.
-API comparisons remain separate evidence and can still read published crates.
+API comparisons remain separate evidence and use local Git anchor worktrees.
 
 # Stage 2: Prepare complete evidence
 
@@ -181,14 +183,14 @@ assessment of behavior, CLI, data formats and feature contracts can raise that f
 
 Read `not_compared_reason` for unavailable comparisons. `unsupported-proc-macro`
 means the checker cannot compare that Cargo target directly; `no-baseline` means
-a supported target lacks a comparison version. Neither removes a package from
+a supported target lacks a Git comparison anchor. Neither removes a package from
 assessment or justifies a `patch` default.
 
 `explicit-exclusion` records a caller-reviewed exception. The tool checks its exact selected
 baseline version, but does not verify which Cargo targets that baseline provides.
 Use `--exclude-comparison PACKAGE@VERSION=REASON` only with evidence supporting the
-exception for that exact selected baseline, such as a published predecessor with no library.
-Do not use it to bypass unexplained registry, network, build or checker failures.
+exception for that exact selected baseline, such as an anchor predecessor with no library.
+Do not use it to bypass unexplained network, build or checker failures.
 Retain the recorded `exclusion_reason`, and require an explicit semantic decision for the
 excluded package based on the complete new library API and existing CLI, behavior, formats and
 feature contracts, including re-exported APIs and procedural-macro invocation/generated code.

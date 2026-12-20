@@ -35,7 +35,9 @@ A package that is already `pending-release` is judged by these same criteria. It
 version movement is retained, but it does not replace analysis of the accumulated changes: an
 increment that no longer covers them is raised.
 
-`cargo-semver-checks` detects part of the Rust API surface. Its per-package summary establishes
+`cargo-semver-checks` detects part of the Rust API surface by comparing each selected
+package with its Git anchor. The command performs no registry baseline lookup.
+Its per-package summary establishes
 the floor described in the skill's decision stage. No summary means the tool could not
 determine a required version increment; it does not establish that the package is compatible.
 

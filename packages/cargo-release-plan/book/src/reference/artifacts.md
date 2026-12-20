@@ -146,7 +146,7 @@ replace either beneath prepared evidence.
 Each `check-compatibility` invocation uses a new output directory and writes
 `compatibility.json`, `semver-checks.log` and a regenerated read-only report.
 The evidence retains checker identity and exact comparison versions. Its linked
-report identifies any anticipated-parent anchor supplying the comparison source.
+report identifies each Git anchor supplying the comparison version and source.
 
 Compatibility evidence uses schema `4`:
 
@@ -160,12 +160,13 @@ Compatibility evidence uses schema `4`:
 | `packages` | Comparison records containing the fields below. |
 
 Each comparison record contains `name`, `compared`, nullable `baseline_version`,
-and nullable `required_impact`. A compared package uses a published version or its
-anticipated parent's version and final source. An unavailable comparison has
+and nullable `required_impact`. A compared package uses its anchor's version and a
+detached local Git worktree at that anchor, whether historical or anticipated.
+An unavailable comparison has
 `compared: false` and no required impact.
 Unavailable records also contain `not_compared_reason`: `unsupported-proc-macro`
 for a target the checker cannot compare directly, or `no-baseline` for a supported
-target without a comparison version. Both have a null baseline version.
+target without a Git comparison anchor. Both have a null baseline version.
 `explicit-exclusion` retains the selected baseline version and a caller-supplied
 `exclusion_reason`. The tool checks its exact selected baseline version, but does not
 verify which Cargo targets that baseline provides or convert checker failures to success.

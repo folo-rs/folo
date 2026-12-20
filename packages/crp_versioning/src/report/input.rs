@@ -26,25 +26,14 @@ pub fn read_report(path: &Path) -> Result<ReportFile, AppError> {
 }
 
 impl ReportFile {
-    /// Returns the exact commit and package version of an anticipated-parent anchor.
-    ///
-    /// Historical anchors return `None`, even when another package uses the merge target.
-    /// Compatibility uses the returned immutable source for a parent-root comparison rather
-    /// than substituting a published registry version for an unmerged predecessor.
+    /// Returns the commit and package version selected as the package's comparison anchor.
     #[must_use]
-    pub fn anticipated_parent_anchor(&self, package: &str) -> Option<&AnchorJson> {
-        let target = self
-            .merge_target
-            .as_deref()
-            .filter(|target| *target != self.release_history)?;
-        // Classification admits only a descendant target distinct from actual history.
-        // Such a commit cannot be an anchor on the actual release-history timeline.
+    pub fn anchor(&self, package: &str) -> Option<&AnchorJson> {
         self.packages
             .iter()
             .find(|entry| entry.name == package)?
             .anchor
             .as_ref()
-            .filter(|anchor| anchor.commit == target)
     }
 
     pub(crate) fn validate(&self) -> Result<(), AppError> {
@@ -335,12 +324,18 @@ mod tests {
     }
 
     #[test]
-    fn anticipated_parent_queries_distinguish_package_anchors_without_new_wire_fields() {
+    fn anchor_queries_return_historical_anticipated_and_unanchored_evidence() {
         let mut data = report(vec![
             package("parent-release", "needs-increment", true),
             package("historical", "needs-increment", true),
         ]);
-        assert!(data.anticipated_parent_anchor("parent-release").is_none());
+        assert_eq!(
+            data.anchor("historical"),
+            Some(&AnchorJson {
+                commit: "anchor".to_owned(),
+                version: "1.0.0".to_owned(),
+            })
+        );
         data.merge_target = Some("parent-final".to_owned());
         data.packages
             .first_mut()
@@ -350,19 +345,15 @@ mod tests {
             .unwrap()
             .commit = "parent-final".to_owned();
         assert_eq!(
-            data.anticipated_parent_anchor("parent-release"),
+            data.anchor("parent-release"),
             Some(&AnchorJson {
                 commit: "parent-final".to_owned(),
                 version: "1.0.0".to_owned(),
             })
         );
-        assert!(data.anticipated_parent_anchor("historical").is_none());
-        assert!(data.anticipated_parent_anchor("absent").is_none());
-        data.release_history = "parent-final".to_owned();
-        assert!(data.anticipated_parent_anchor("parent-release").is_none());
-        data.release_history = "release-history".to_owned();
+        assert!(data.anchor("absent").is_none());
         data.packages.first_mut().unwrap().anchor = None;
-        assert!(data.anticipated_parent_anchor("parent-release").is_none());
+        assert!(data.anchor("parent-release").is_none());
     }
 
     #[test]

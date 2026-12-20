@@ -141,8 +141,11 @@ the retained candidate must match the captured final state.
 The new output directory contains `compatibility.json`, `semver-checks.log` and
 the read-only report. Evidence records the checker identity, comparison versions
 and sources, completed comparisons and semantic floors. An
-identical-source canary verifies the checker. When no supported public targets are
-selected, neither checker execution nor registry access is required. Procedural-macro
+identical-source canary verifies the checker. `check-compatibility` performs no registry
+baseline lookup and does not query Cargo feeds for workspace crates; rustdoc compilation
+can still resolve ordinary dependencies from the local cache or configured Cargo sources.
+When no unexcluded anchored public targets remain, neither checker execution nor a baseline
+worktree is required. Procedural-macro
 targets are excluded before either, independently of `private-api`, and receive explicit
 `unsupported-proc-macro` records. Their public version-group members remain eligible.
 
@@ -155,13 +158,14 @@ read their `not_compared_reason` and retain semantic assessment of every affecte
 For a reviewed case where comparison is unavailable, repeat
 `--exclude-comparison PACKAGE@VERSION=REASON` once per package selected for a supported
 comparison, with a nonblank reason.
-For example, `--exclude-comparison 'demo@0.5.0=published predecessor has no library'`.
-The version must match the actual selected registry or anticipated-parent baseline.
+For example, `--exclude-comparison 'demo@0.5.0=anchor predecessor has no library'`.
+The version must match the anchor version selected from the report.
 Unknown packages, duplicate exceptions, empty reasons and version mismatches fail.
 Evidence records `explicit-exclusion`, the selected version and `exclusion_reason`, not a
 passing comparison. The tool checks the exact selected baseline version, but does not
 verify which Cargo targets that baseline provides. If every comparison is explicitly excluded,
-the checker is not invoked, but selected-input checks and baseline lookup still apply.
+the checker and baseline worktrees are not created, but selected-input checks and anchor
+version validation still apply.
 Keep strict checking for all other packages. Do not exclude unexplained operational failures.
 Require an explicit semantic decision for each excluded package; a new library still needs
 assessment of its complete API and the existing CLI, behavior and feature contracts.
@@ -298,7 +302,7 @@ explanatory selection and validation information to stderr.
 | Artifact-only planning | Supported report/decision artifacts; no checkout or network. |
 | Ordinary assessment | Git history, work tree and Cargo metadata; offline and no resolution. |
 | Preparation/preview | Cargo and all configured offline inputs; registry-resolving workspaces also need a populated registry index cache; can change the relevant lockfile. |
-| External API checking | Compatible checker/compiler and comparison inputs; can compile and retrieve registry sources. |
+| External API checking | Compatible checker/compiler and local Git anchors; can compile and resolve ordinary Cargo dependencies from configured sources. |
 | Publication preflight | Registry reads; plan-scoped checks fail closed, workspace discovery is advisory. |
 | Publication preparation | Clean merged source, Git/Cargo, configuration and release-branch access; private repositories require GitHub authentication. |
 | Live registry work | crates.io access, supported Cargo, registered caller OIDC identity and package verification prerequisites. |

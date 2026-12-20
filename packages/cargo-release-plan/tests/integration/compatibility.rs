@@ -5,6 +5,7 @@
 
 #![cfg_attr(coverage_nightly, coverage(off))]
 
+use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Write as _;
 #[cfg(unix)]
@@ -841,6 +842,63 @@ fn checker_failures_leave_incomplete_evidence_and_preserve_diagnostics() {
 #[test]
 #[cfg_attr(
     miri,
+    ignore = "Acquires a baseline and persists mixed evidence after checker identity failure"
+)]
+fn checker_preflight_failure_preserves_explicit_exclusion_evidence() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        for name in ["excluded", "library"] {
+            write_package(&fixture, name, "1.0.0", "");
+        }
+        resolve_lock(&fixture);
+        fixture.commit("released libraries");
+        for name in ["excluded", "library"] {
+            fixture.write(
+                &format!("packages/{name}/src/lib.rs"),
+                "pub fn pending_change() {}\n",
+            );
+        }
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", &fixture.sha("HEAD"), "--output"])
+            .arg(&evidence)
+            .args([
+                "--exclude-comparison",
+                "excluded@1.0.0=reviewed predecessor without this contract",
+            ])
+            .env("CRP_FIXTURE_SCENARIO", "identity-failure")
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let outcome = read_outcome(&evidence);
+        assert_eq!(outcome.get("completed").unwrap(), false);
+        assert_eq!(
+            outcome
+                .get("packages")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|package| package.get("name").unwrap() == "excluded")
+                .unwrap(),
+            &json!({
+                "name":"excluded", "baseline_version":"1.0.0", "compared":false,
+                "required_impact":null, "not_compared_reason":"explicit-exclusion",
+                "exclusion_reason":"reviewed predecessor without this contract"
+            })
+        );
+        assert_eq!(fs::read_to_string(calls).unwrap(), "version\n");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
     ignore = "Runs the application with a non-executable checker fixture"
 )]
 fn checker_start_failure_retains_selected_but_unidentified_state() {
@@ -974,6 +1032,408 @@ fn compatibility_reuses_admitted_source_and_reacquires_on_the_next_command() {
 #[test]
 #[cfg_attr(
     miri,
+    ignore = "Acquires a historical Git worktree and runs the checker"
+)]
+fn historical_anchor_uses_a_detached_git_source_without_registry_versions() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        write_package(&fixture, "library", "1.0.0", "");
+        resolve_lock(&fixture);
+        fixture.commit("historical release");
+        let anchor = fixture.sha("HEAD");
+        fixture.write(
+            "packages/library/src/lib.rs",
+            "pub fn f() {}\npub fn changed() {}\n",
+        );
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let baselines = output.path().join("baselines");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", &anchor, "--output"])
+            .arg(&evidence)
+            .arg("--verbose")
+            .arg("--deny-findings")
+            .env("CRP_FIXTURE_SCENARIO", "historical-compatible")
+            .env("CRP_EXPECTED_PARENT", &anchor)
+            .env("CRP_EXPECTED_PACKAGE", "library")
+            .env("CRP_EXPECTED_BASELINE_SOURCE", "pub fn f()")
+            .env("CRP_EXPECTED_BASELINE_VERSION", "1.0.0")
+            .env(
+                "CRP_FIXTURE_SOURCE",
+                fixture.path().join("packages/library/src/lib.rs"),
+            )
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .env("CRP_FIXTURE_BASELINE_PATHS", &baselines)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let outcome = read_outcome(&evidence);
+        assert_eq!(outcome.get("completed").unwrap(), true);
+        assert_eq!(
+            outcome.pointer("/packages/0/baseline_version").unwrap(),
+            "1.0.0"
+        );
+        assert_eq!(outcome.pointer("/packages/0/compared").unwrap(), true);
+        assert_eq!(
+            fs::read_to_string(calls).unwrap(),
+            "version\ncanary\ncomparison\n"
+        );
+        let baseline = fs::read_to_string(baselines).unwrap();
+        let baseline = baseline.split('\t').nth(2).unwrap().trim();
+        assert!(!Path::new(baseline).exists());
+        assert_eq!(
+            fixture
+                .git(&["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Acquires historical metadata and runs a controlled checker executable"
+)]
+fn historical_comparison_uses_the_anchor_workspace_member_directory() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        write_package(&fixture, "library", "1.0.0", "");
+        fixture.write(
+            "fixtures/library/Cargo.toml",
+            "[package]\nname='library'\nversion='9.9.9'\nedition='2021'\n",
+        );
+        fixture.write(
+            "fixtures/library/src/lib.rs",
+            "pub fn unrelated_fixture() {}\n",
+        );
+        resolve_lock(&fixture);
+        fixture.commit("release and excluded duplicate package");
+        let anchor = fixture.sha("HEAD");
+        fixture.write(
+            "packages/library/src/lib.rs",
+            "pub fn f() {}\npub fn changed() {}\n",
+        );
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", &anchor, "--output"])
+            .arg(&evidence)
+            .env("CRP_FIXTURE_SCENARIO", "historical-compatible")
+            .env("CRP_EXPECTED_PARENT", &anchor)
+            .env("CRP_EXPECTED_PACKAGE", "library")
+            .env("CRP_EXPECTED_BASELINE_SOURCE", "pub fn f()")
+            .env("CRP_EXPECTED_BASELINE_VERSION", "1.0.0")
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            read_outcome(&evidence)
+                .pointer("/packages/0/baseline_version")
+                .unwrap(),
+            "1.0.0"
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Validates historical exclusions without invoking the native checker"
+)]
+fn historical_anchor_exclusions_validate_without_creating_a_worktree() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        write_package(&fixture, "library", "1.0.0", "");
+        resolve_lock(&fixture);
+        fixture.commit("historical release");
+        let anchor = fixture.sha("HEAD");
+        fixture.write(
+            "packages/library/src/lib.rs",
+            "pub fn f() {}\npub fn changed() {}\n",
+        );
+        let output = TempDir::new().unwrap();
+        for (label, version, completed) in
+            [("matching", "1.0.0", true), ("mismatched", "1.0.1", false)]
+        {
+            let evidence = output.path().join(label);
+            let calls = output.path().join(format!("{label}.calls"));
+            let worktree_attempt = output.path().join(format!("{label}.worktree"));
+            let mut command = checker_command();
+            configure_git_shim(&mut command, output.path());
+            let result = command
+                .args(["check-compatibility", "--manifest-path"])
+                .arg(fixture.manifest())
+                .args(["--release-history", &anchor, "--output"])
+                .arg(&evidence)
+                .args([
+                    "--exclude-comparison",
+                    &format!("library@{version}=historical predecessor has no target"),
+                ])
+                .env("CRP_FIXTURE_SCENARIO", "identity-failure")
+                .env("CRP_FIXTURE_CALLS", &calls)
+                .env("CRP_PARENT_ADD_FAILURE", &worktree_attempt)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), completed);
+            assert!(!calls.exists());
+            assert!(!worktree_attempt.exists());
+            let outcome = read_outcome(&evidence);
+            assert_eq!(outcome.get("completed").unwrap(), completed);
+            if completed {
+                assert_eq!(
+                    outcome.pointer("/packages/0/not_compared_reason").unwrap(),
+                    "explicit-exclusion"
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains("selected baseline is 1.0.0")
+                );
+                assert_eq!(outcome.get("packages").unwrap(), &json!([]));
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Admits every selected target before persisting an invalid-exclusion error"
+)]
+fn invalid_exclusion_preserves_other_valid_known_target_evidence() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        for name in ["excluded", "mismatched"] {
+            write_package(&fixture, name, "1.0.0", "");
+        }
+        resolve_lock(&fixture);
+        fixture.commit("released libraries");
+        let anchor = fixture.sha("HEAD");
+        for name in ["excluded", "mismatched"] {
+            fixture.write(
+                &format!("packages/{name}/src/lib.rs"),
+                "pub fn pending_change() {}\n",
+            );
+        }
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", &anchor, "--output"])
+            .arg(&evidence)
+            .args([
+                "--exclude-comparison",
+                "excluded@1.0.0=reviewed missing predecessor contract",
+                "--exclude-comparison",
+                "mismatched@1.0.1=requested a different predecessor",
+            ])
+            .env("CRP_FIXTURE_SCENARIO", "identity-failure")
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!calls.exists());
+        let outcome = read_outcome(&evidence);
+        assert_eq!(outcome.get("completed").unwrap(), false);
+        assert_eq!(
+            outcome.get("packages").unwrap(),
+            &json!([{
+                "name":"excluded", "baseline_version":"1.0.0", "compared":false,
+                "required_impact":null, "not_compared_reason":"explicit-exclusion",
+                "exclusion_reason":"reviewed missing predecessor contract"
+            }])
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Compares an anchored group member while recording an unanchored new member"
+)]
+fn group_changes_reach_a_new_package_without_creating_a_source_for_it() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        write_package(&fixture, "library", "1.0.0", "");
+        fixture.commit("historical library");
+        let anchor = fixture.sha("HEAD");
+        write_package(&fixture, "new-library", "1.0.0", "");
+        write_package(
+            &fixture,
+            "library",
+            "1.0.0",
+            "[dependencies]\nnew-library = { path = '../new-library', version = '=1.0.0' }\n",
+        );
+        resolve_lock(&fixture);
+        fixture.git(&["add", "."]);
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let baselines = output.path().join("baselines");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", &anchor, "--output"])
+            .arg(&evidence)
+            .arg("--verbose")
+            .env("CRP_FIXTURE_SCENARIO", "historical-compatible")
+            .env("CRP_EXPECTED_PARENT", &anchor)
+            .env("CRP_EXPECTED_PACKAGE", "library")
+            .env("CRP_EXPECTED_BASELINE_SOURCE", "pub fn f()")
+            .env("CRP_EXPECTED_BASELINE_VERSION", "1.0.0")
+            .env(
+                "CRP_FIXTURE_SOURCE",
+                fixture.path().join("packages/library/src/lib.rs"),
+            )
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .env("CRP_FIXTURE_BASELINE_PATHS", &baselines)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let outcome = read_outcome(&evidence);
+        let packages = outcome.get("packages").unwrap().as_array().unwrap();
+        assert_eq!(
+            packages.len(),
+            2,
+            "{packages:?}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let library = packages
+            .iter()
+            .find(|package| package.get("name").unwrap() == "library")
+            .unwrap();
+        assert_eq!(library.get("compared").unwrap(), true);
+        let new = packages
+            .iter()
+            .find(|package| package.get("name").unwrap() == "new-library")
+            .unwrap();
+        assert_eq!(new.get("compared").unwrap(), false);
+        assert_eq!(new.get("not_compared_reason").unwrap(), "no-baseline");
+        assert_eq!(new.get("baseline_version").unwrap(), &Value::Null);
+        assert_eq!(fs::read_to_string(&baselines).unwrap().lines().count(), 1);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Acquires distinct anchor worktrees and runs multiple checker comparisons"
+)]
+fn comparisons_share_worktrees_by_commit_and_keep_distinct_anchors_separate() {
+    testing::with_watchdog_timeout(CHECKER_WATCHDOG, || {
+        let fixture = Fixture::new("");
+        for name in ["alpha", "beta", "gamma"] {
+            write_package(&fixture, name, "1.0.0", "");
+        }
+        resolve_lock(&fixture);
+        fixture.commit("initial releases");
+        write_package(&fixture, "alpha", "1.1.0", "");
+        resolve_lock(&fixture);
+        fixture.commit("alpha release");
+        let alpha_anchor = fixture.sha("HEAD");
+        for name in ["beta", "gamma"] {
+            write_package(&fixture, name, "1.1.0", "");
+        }
+        resolve_lock(&fixture);
+        fixture.commit("beta and gamma release");
+        let shared_anchor = fixture.sha("HEAD");
+        for name in ["alpha", "beta", "gamma"] {
+            fixture.write(
+                &format!("packages/{name}/src/lib.rs"),
+                "pub fn f() {}\npub fn changed() {}\n",
+            );
+        }
+        let output = TempDir::new().unwrap();
+        let evidence = output.path().join("evidence");
+        let calls = output.path().join("calls");
+        let baselines = output.path().join("baselines");
+        let lifecycle = output.path().join("lifecycle");
+        let result = checker_command()
+            .args(["check-compatibility", "--manifest-path"])
+            .arg(fixture.manifest())
+            .args(["--release-history", "HEAD", "--output"])
+            .arg(&evidence)
+            .env("CRP_FIXTURE_SCENARIO", "historical-compatible")
+            .env("CRP_FIXTURE_CALLS", &calls)
+            .env("CRP_FIXTURE_BASELINE_PATHS", &baselines)
+            .env("CRP_FIXTURE_WORKTREE_LIFECYCLE", &lifecycle)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let records: BTreeMap<_, _> = fs::read_to_string(&baselines)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let name = fields.next().unwrap();
+                let commit = fields.next().unwrap();
+                let registered = fields.next().unwrap();
+                let supplied = fields.next().unwrap();
+                (
+                    name.to_owned(),
+                    (
+                        commit.to_owned(),
+                        PathBuf::from(registered),
+                        PathBuf::from(supplied),
+                    ),
+                )
+            })
+            .collect();
+        let alpha = records.get("alpha").unwrap();
+        let beta = records.get("beta").unwrap();
+        let gamma = records.get("gamma").unwrap();
+        assert_eq!(alpha.0, alpha_anchor);
+        assert_eq!(beta.0, shared_anchor);
+        assert_eq!(gamma.0, shared_anchor);
+        assert_ne!(alpha.1, beta.1);
+        assert_eq!(beta.1, gamma.1);
+        assert_ne!(beta.2, gamma.2);
+        for (_, root, _) in records.values() {
+            assert!(!root.exists());
+        }
+        assert_eq!(
+            fs::read_to_string(calls).unwrap(),
+            "version\ncanary\ncomparison\ncomparison\ncomparison\n"
+        );
+        assert_eq!(
+            fixture
+                .git(&["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(
+    miri,
     ignore = "Uses real Git snapshots and a local checker protocol executable"
 )]
 fn anticipated_parent_final_api_is_the_child_baseline_without_registry_access() {
@@ -1070,7 +1530,10 @@ fn added_library_can_explicitly_exclude_its_binary_only_parent_without_claiming_
         fs::write(&cache, "cache path is deliberately not a directory").unwrap();
         let evidence = output.path().join("evidence");
         let calls = output.path().join("calls");
-        let result = parent_check(&fixture, &history, &evidence, &calls)
+        let worktree_attempt = output.path().join("worktree-attempt");
+        let mut command = parent_check(&fixture, &history, &evidence, &calls);
+        configure_git_shim(&mut command, output.path());
+        let result = command
             .args([
                 "--exclude-comparison",
                 "library@1.1.0=anticipated parent is binary-only",
@@ -1079,6 +1542,7 @@ fn added_library_can_explicitly_exclude_its_binary_only_parent_without_claiming_
             .env("TMP", temporary.path())
             .env("TEMP", temporary.path())
             .env("CRP_FIXTURE_SCENARIO", "identity-failure")
+            .env("CRP_PARENT_ADD_FAILURE", &worktree_attempt)
             .output()
             .unwrap();
         assert!(
@@ -1098,6 +1562,7 @@ fn added_library_can_explicitly_exclude_its_binary_only_parent_without_claiming_
             }])
         );
         assert!(!calls.exists());
+        assert!(!worktree_attempt.exists());
         assert!(cache.is_file());
         assert_eq!(
             outcome.get("checker").unwrap(),
@@ -1428,7 +1893,10 @@ fn anticipated_parent_comparison_and_cleanup_failures_remain_explicit() {
                 fixture.git(&["worktree", "unlock", registered.to_str().unwrap()]);
                 fixture.git(&["worktree", "prune"]);
                 let supplied: PathBuf = supplied.components().collect();
-                assert_eq!(supplied, registered.join("nested-workspace"));
+                assert_eq!(
+                    supplied,
+                    registered.join("nested-workspace").join("packages/library")
+                );
             }
             assert_eq!(
                 fixture
@@ -1466,7 +1934,7 @@ fn failed_parent_worktree_add_still_cleans_its_registered_source() {
         assert!(!result.status.success());
         assert!(marker.is_file());
         assert!(marker.with_extension("removed").is_file());
-        assert!(!calls.exists());
+        assert_eq!(fs::read_to_string(calls).unwrap(), "version\ncanary\n");
         assert_eq!(read_outcome(&evidence).get("completed").unwrap(), false);
         assert!(String::from_utf8_lossy(&result.stderr).contains("partial-add failure canary"));
         assert_eq!(
@@ -1546,6 +2014,7 @@ fn parent_check(fixture: &Fixture, history: &str, evidence: &Path, calls: &Path)
                 .unwrap()
                 .join("packages/library/src/lib.rs"),
         )
+        .env("CRP_EXPECTED_PACKAGE", "library")
         .env("CRP_FIXTURE_CALLS", calls);
     command
 }
@@ -1720,18 +2189,64 @@ fn main() {
         if let Some(expected) = env::var_os("CRP_EXPECTED_MANIFEST") {
             assert_eq!(fs::canonicalize(&manifest).unwrap(), fs::canonicalize(expected).unwrap());
         }
-        assert_eq!(value("-p"), "library");
+        let package = value("-p");
+        if let Some(expected) = env::var("CRP_EXPECTED_PACKAGE").ok() {
+            assert_eq!(package, expected);
+        }
         assert!(!args.iter().any(|arg| arg == "--baseline-version"));
         assert!(args.iter().any(|arg| arg == "--all-features"));
         let parent = git().args(["-C", &baseline, "rev-parse", "HEAD"]).output().unwrap();
         assert!(parent.status.success());
-        assert_eq!(String::from_utf8(parent.stdout).unwrap().trim(), env::var("CRP_EXPECTED_PARENT").unwrap());
-        let parent_source = fs::read_to_string(Path::new(&baseline).join("packages/library/src/lib.rs")).unwrap();
-        assert!(parent_source.contains("pub fn parent_added()"));
-        let parent_manifest = fs::read_to_string(Path::new(&baseline).join("packages/library/Cargo.toml")).unwrap();
-        assert!(parent_manifest.contains("1.1.0"));
-        let current = fs::read_to_string(env::var_os("CRP_FIXTURE_SOURCE").unwrap()).unwrap();
-        assert_eq!(current.contains("pub fn parent_added()"), env::var_os("CRP_EXPECT_UNCHANGED_FACADE").is_some());
+        let parent = String::from_utf8(parent.stdout).unwrap();
+        if let Ok(expected) = env::var("CRP_EXPECTED_PARENT") {
+            assert_eq!(parent.trim(), expected);
+        }
+        if let Some(record) = env::var_os("CRP_FIXTURE_BASELINE_PATHS") {
+            let mut record = OpenOptions::new().create(true).append(true).open(record).unwrap();
+            let root = git().args(["-C", &baseline, "rev-parse", "--show-toplevel"]).output().unwrap();
+            assert!(root.status.success());
+            let root = String::from_utf8(root.stdout).unwrap();
+            let root = root.trim();
+            writeln!(
+                record,
+                "{package}\t{}\t{root}\t{baseline}",
+                parent.trim()
+            ).unwrap();
+        }
+        if let Some(lifecycle) = env::var_os("CRP_FIXTURE_WORKTREE_LIFECYCLE") {
+            let root = git().args(["-C", &baseline, "rev-parse", "--show-toplevel"]).output().unwrap();
+            assert!(root.status.success());
+            let root = String::from_utf8(root.stdout).unwrap();
+            let root = root.trim().to_owned();
+            if let Ok(previous) = fs::read_to_string(&lifecycle) {
+                let previous = previous.trim();
+                if previous == root {
+                    assert!(Path::new(previous).exists());
+                } else {
+                    assert!(!Path::new(previous).exists());
+                }
+            }
+            fs::write(lifecycle, root).unwrap();
+        }
+        if env::var_os("CRP_EXPECTED_PARENT").is_some()
+            || env::var_os("CRP_EXPECTED_BASELINE_SOURCE").is_some()
+            || env::var_os("CRP_EXPECTED_BASELINE_VERSION").is_some()
+        {
+            let expected_source =
+                env::var("CRP_EXPECTED_BASELINE_SOURCE").unwrap_or_else(|_| "pub fn parent_added()".to_owned());
+            let parent_source =
+                fs::read_to_string(Path::new(&baseline).join("src/lib.rs")).unwrap();
+            assert!(parent_source.contains(&expected_source));
+            let expected_version =
+                env::var("CRP_EXPECTED_BASELINE_VERSION").unwrap_or_else(|_| "1.1.0".to_owned());
+            let parent_manifest =
+                fs::read_to_string(Path::new(&baseline).join("Cargo.toml")).unwrap();
+            assert!(parent_manifest.contains(&expected_version));
+        }
+        if let Some(current_source) = env::var_os("CRP_FIXTURE_SOURCE") {
+            let current = fs::read_to_string(current_source).unwrap();
+            assert_eq!(current.contains("pub fn parent_added()"), env::var_os("CRP_EXPECT_UNCHANGED_FACADE").is_some());
+        }
         if scenario == "parent-comparison-and-cleanup-failure" {
             let root = git().args(["-C", &baseline, "rev-parse", "--show-toplevel"]).output().unwrap();
             assert!(root.status.success());
@@ -1749,7 +2264,10 @@ fn main() {
             eprintln!("comparison failure canary");
             process::exit(1);
         }
-        if scenario == "parent-compatible" || scenario == "parent-macro-compatible" {
+        if scenario == "parent-compatible"
+            || scenario == "parent-macro-compatible"
+            || scenario == "historical-compatible"
+        {
             println!("Summary no semver update required");
             return;
         }
@@ -1761,7 +2279,10 @@ fn main() {
     assert!(Path::new(&baseline).join("lib.rs").is_file());
     assert!(args.iter().any(|arg| arg == "--all-features"));
     writeln!(calls, "canary").unwrap();
-    if scenario == "anticipated-parent" || scenario.starts_with("parent-") {
+    if scenario == "anticipated-parent"
+        || scenario.starts_with("parent-")
+        || scenario.starts_with("historical-")
+    {
         println!("Summary no semver update required");
         return;
     }

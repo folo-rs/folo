@@ -273,7 +273,7 @@ fn registry_retries_a_body_failure_but_not_invalid_index_data() {
     miri,
     ignore = "Queries fresh registry observations over loopback HTTP"
 )]
-fn identity_and_comparison_queries_refresh_evidence_and_use_the_shell_identity() {
+fn identity_queries_refresh_evidence_and_use_the_shell_identity() {
     testing::with_watchdog(|| {
         let requests = Arc::new(Mutex::new(0));
         let service = HttpService::new({
@@ -292,7 +292,7 @@ fn identity_and_comparison_queries_refresh_evidence_and_use_the_shell_identity()
                 );
                 let (status, body) = {
                     let mut count = requests.lock().unwrap();
-                    let response = if *count < 2 {
+                    let response = if *count < 1 {
                         (
                             200,
                             concat!(
@@ -318,13 +318,8 @@ fn identity_and_comparison_queries_refresh_evidence_and_use_the_shell_identity()
         )
         .unwrap();
         assert!(client.exists("library").unwrap());
-        assert_eq!(
-            client.latest("library").unwrap().unwrap(),
-            "1.2.3".parse().unwrap()
-        );
         assert!(!client.exists("library").unwrap());
-        assert!(client.latest("library").unwrap().is_none());
-        assert_eq!(*requests.lock().unwrap(), 4);
+        assert_eq!(*requests.lock().unwrap(), 2);
     });
 }
 

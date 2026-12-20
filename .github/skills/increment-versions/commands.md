@@ -163,7 +163,7 @@ adding it. For example, two independently reviewed exceptions use:
 
 ```powershell
 $ComparisonArguments = @(
-    "--exclude-comparison", "demo@0.5.0=published predecessor has no library",
+    "--exclude-comparison", "demo@0.5.0=anchor predecessor has no library",
     "--exclude-comparison", "other@1.0.0=selected predecessor has no library"
 )
 ```
@@ -171,8 +171,9 @@ $ComparisonArguments = @(
 These are example identities, not defaults. Each complete identity and reason is
 one argument, including spaces. The command still selects the baseline and rejects
 a mismatch; these arguments do not override selection or bypass operational errors.
-The checker is required only for remaining unexcluded comparisons, including mixed
-selections. Do not install an unnecessary checker for an all-excluded selection.
+The checker is required only for remaining unexcluded anchored comparisons, including
+mixed selections. Do not install an unnecessary checker for an all-excluded or
+entirely unanchored selection.
 
 ```powershell
 Set-StrictMode -Version Latest

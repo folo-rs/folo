@@ -188,7 +188,7 @@ fn complete_comparison(directory: &Path) {
         serde_json::from_slice(&fs::read(directory.join("compatibility.json")).unwrap()).unwrap();
     assert_eq!(result.get("completed").unwrap(), true);
     assert_eq!(result.get("findings").unwrap(), false);
-    // These packages have no public Rust library contract; this run needs no registry baseline.
+    // These packages have no public Rust library contract; this run needs no Git baseline.
     assert_eq!(
         result.get("packages").unwrap().as_array().unwrap(),
         &Vec::<Value>::new()

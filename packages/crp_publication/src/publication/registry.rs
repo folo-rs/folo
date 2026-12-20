@@ -135,23 +135,6 @@ impl RegistryClient {
         self.versions(name, thread::sleep, false, |_, _| Ok(true))
     }
 
-    /// Selects a fixed API-comparison version, preferring the highest non-yanked stable release.
-    // The local index integration covers acquisition; latest_observation owns version preference.
-    #[cfg_attr(test, mutants::skip)]
-    pub fn latest(&self, name: &str) -> Result<Option<Version>, AppError> {
-        self.versions(name, thread::sleep, None, latest_observation)
-    }
-
-    /// Distinguishes a first publication from history with no usable comparison release.
-    // Local HTTP integration covers the adapter; baseline_observation/comparison_baseline
-    // independently test absence versus unusable history.
-    #[cfg_attr(test, mutants::skip)]
-    pub fn comparison_baseline(&self, name: &str) -> Result<Option<Version>, AppError> {
-        let observation =
-            self.versions(name, thread::sleep, (false, None), baseline_observation)?;
-        comparison_baseline(name, observation)
-    }
-
     // HTTP request/response I/O is covered by publication_registry. Retry, status interpretation
     // and streamed decoding remain independently unit-testable.
     #[cfg_attr(test, mutants::skip)]
@@ -282,57 +265,6 @@ fn fold_index<T>(
     }
 }
 
-fn latest_observation(
-    selected: Option<Version>,
-    entry: &RegistryVersion,
-) -> Result<Option<Version>, AppError> {
-    if entry.yanked {
-        return Ok(selected);
-    }
-    let version = Version::parse(&entry.version)?;
-    Ok(Some(match selected {
-        Some(previous)
-            if (previous.pre.is_empty() && !version.pre.is_empty())
-                || (previous.pre.is_empty() == version.pre.is_empty() && previous >= version) =>
-        {
-            previous
-        }
-        _ => version,
-    }))
-}
-
-fn baseline_observation(
-    (_, selected): (bool, Option<Version>),
-    entry: &RegistryVersion,
-) -> Result<(bool, Option<Version>), AppError> {
-    Ok((true, latest_observation(selected, entry)?))
-}
-
-fn comparison_baseline(
-    name: &str,
-    (exists, selected): (bool, Option<Version>),
-) -> Result<Option<Version>, AppError> {
-    if exists && selected.is_none() {
-        return Err(ComparisonBaselineUnavailable::new(name.to_owned()).into());
-    }
-    Ok(selected)
-}
-
-/// Published history cannot be treated as a first release merely because all versions are yanked.
-#[ohno::error]
-#[display("package {package} has published history but no non-yanked comparison baseline")]
-struct ComparisonBaselineUnavailable {
-    package: String,
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn latest_version(entries: Vec<RegistryVersion>) -> Result<Option<Version>, AppError> {
-    entries
-        .into_iter()
-        .try_fold(None, |selected, entry| latest_observation(selected, &entry))
-}
-
 fn query_with_retry<Q, T>(
     mut query: impl FnMut() -> Result<Q, AppError>,
     status: impl Fn(&Q) -> StatusCode,
@@ -396,8 +328,6 @@ struct RegistryVersion {
     name: String,
     #[serde(rename = "vers")]
     version: String,
-    #[serde(default)]
-    yanked: bool,
 }
 
 fn index_path(name: &str) -> Result<String, AppError> {
@@ -1100,76 +1030,16 @@ mod tests {
             ))
             .unwrap()
         );
-        assert_eq!(
-            fold_index(&input[..], "tool", None, latest_observation).unwrap(),
-            Some(Version::new(1, 0, 0))
+        assert!(
+            fold_index(&input[..], "tool", false, |found, entry| Ok(
+                contains_observation(found, entry, "2.0.0")
+            ))
+            .unwrap()
         );
         for tail in ["not-json", "{\"name\":\"other\",\"vers\":\"1.0.0\"}"] {
             let input = format!("{{\"name\":\"tool\",\"vers\":\"1.0.0\"}}\n{tail}");
             fold_index(input.as_bytes(), "tool", false, |_, _| Ok(true)).unwrap_err();
         }
-    }
-
-    #[test]
-    fn comparison_baseline_distinguishes_absence_from_unusable_history() {
-        let absent = fold_index(&b""[..], "tool", (false, None), baseline_observation).unwrap();
-        assert!(comparison_baseline("tool", absent).unwrap().is_none());
-        let yanked = b"{\"name\":\"tool\",\"vers\":\"1.0.0\",\"yanked\":true}\n";
-        let yanked = fold_index(&yanked[..], "tool", (false, None), baseline_observation).unwrap();
-        let error = comparison_baseline("tool", yanked).unwrap_err();
-        assert!(
-            error
-                .find_source::<ComparisonBaselineUnavailable>()
-                .is_some()
-        );
-        let published = b"{\"name\":\"tool\",\"vers\":\"3.0.0-beta.1\"}\n{\"name\":\"tool\",\"vers\":\"1.0.0\"}\n";
-        let published =
-            fold_index(&published[..], "tool", (false, None), baseline_observation).unwrap();
-        assert_eq!(
-            comparison_baseline("tool", published).unwrap(),
-            Some(Version::new(1, 0, 0))
-        );
-    }
-
-    #[test]
-    fn comparison_baseline_prefers_non_yanked_stable_versions() {
-        for (versions, expected) in [
-            (json!([]), None),
-            (json!([{"name":"tool","vers":"2.0.0","yanked":true}]), None),
-            (
-                json!([
-                    {"name":"tool","vers":"1.0.0"},
-                    {"name":"tool","vers":"2.0.0"},
-                    {"name":"tool","vers":"3.0.0-beta.1"}
-                ]),
-                Some("2.0.0"),
-            ),
-            (
-                json!([
-                    {"name":"tool","vers":"3.0.0-beta.2"},
-                    {"name":"tool","vers":"3.0.0-beta.1"}
-                ]),
-                Some("3.0.0-beta.2"),
-            ),
-            (
-                json!([
-                    {"name":"tool","vers":"3.0.0-beta.2"},
-                    {"name":"tool","vers":"2.0.0"},
-                    {"name":"tool","vers":"1.0.0"},
-                    {"name":"tool","vers":"4.0.0","yanked":true}
-                ]),
-                Some("2.0.0"),
-            ),
-        ] {
-            assert_eq!(
-                latest_version(serde_json::from_value(versions).unwrap()).unwrap(),
-                expected.map(|version| Version::parse(version).unwrap())
-            );
-        }
-        latest_version(
-            serde_json::from_value(json!([{"name":"tool","vers":"not-a-version"}])).unwrap(),
-        )
-        .unwrap_err();
     }
 
     #[test]

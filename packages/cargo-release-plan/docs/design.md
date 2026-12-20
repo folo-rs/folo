@@ -54,7 +54,11 @@ commit that changed its parsed version. The anchor supplies the package's
 anchor version and content. The anchor version is the version declared by the
 package in that commit. For a stacked PR, a separate **merge target**
 identifies the unmerged parent's final state. Its higher package versions and
-final contents are treated together as anticipated predecessor releases.
+final contents are treated together as anticipated predecessor releases. A
+package with a comparison anchor from release history or an anticipated parent
+is **anchored**; a package without one is **unanchored** (for example, a new
+package preparing its first release, a package previously marked
+`publish = false`, or a package whose workspace root moved).
 
 A **semantic impact** describes the significance of the changed consumer contract:
 `breaking`, `nonbreaking` or `patch`. A **version plan** translates those decisions
@@ -317,9 +321,12 @@ dependency graph, or compiles packages. The same inputs therefore produce the
 same classification without network or build-cache state.
 
 Compatibility checking is a separate, explicit operation: its checker can compile
-packages and retrieve a published comparison version. Online publication is also
-an explicit command family. Neither becomes a prerequisite of ordinary offline
-`report` or `check`.
+packages and use local Git anchor worktrees as baseline sources. It performs no
+registry baseline lookup and does not query configured feeds for workspace crates.
+Compiling current and baseline rustdoc can still resolve normal Cargo dependencies
+from the local cache or configured Cargo sources. Online publication is also an
+explicit command family. Neither becomes a prerequisite of ordinary offline `report`
+or `check`.
 
 ### Publication reconciles immutable intent
 
@@ -437,8 +444,8 @@ omits `--config`, so binary publication metadata is not a prerequisite.
 
 Registry identity checks and the managed first-publication handoff belong to
 configured publication, not to standalone version edits. API compatibility
-comparison remains separate evidence: its historical comparison can still read
-crates.io, and an unavailable comparison does not establish compatibility.
+comparison remains separate evidence: it uses local Git anchor worktrees without a
+registry baseline lookup. An unavailable comparison does not establish compatibility.
 Standalone operation does not add a different registry or publishing backend.
 
 ### Produce evidence for versioning decisions with `report`
@@ -554,10 +561,10 @@ a dirty work tree. A retained preview is admitted at its retained location.
 Read-only comparison uses those same admitted observations. Artifact-only target
 selection does not by itself establish that the selected checkout matches a report.
 A workspace invoking the checker must have a lockfile accepted by Cargo's default metadata
-resolution without changes. Exclusion-only runs retain selected-input admission and baseline
-acquisition without performing the checker's full default-resolution preflight.
-The comparison versions and any anticipated-parent source are recorded with the
-result; an unavailable comparison is not silently replaced with a different one.
+resolution without changes. Exclusion-only runs retain selected-input and anchor-version
+admission without creating a worktree or performing the checker's full default-resolution
+preflight. The linked report records every anchor version and commit; an unavailable
+comparison is not silently replaced with a different one.
 
 A self-comparison canary checks that the installed checker can perform a comparison
 before its evidence is relied upon. Findings, a valid empty target set and an
@@ -573,22 +580,23 @@ Affected procedural macros receive explicit unsupported-comparison records, incl
 private macros. A supported target without a baseline has a distinct unavailable reason.
 Strict comparison remains the default. A caller can explicitly exclude a selected package with
 `--exclude-comparison PACKAGE@VERSION=REASON` after reviewing evidence that comparison is
-unavailable, for example a binary-only predecessor. The exception must match the actual selected
-registry or anticipated-parent version; unknown targets, duplicates, empty reasons and baseline
+unavailable, for example a binary-only predecessor. The exception must match the selected
+Git anchor version; unknown targets, duplicates, empty reasons and baseline
 mismatches fail. `explicit-exclusion` retains the version and reason with `compared: false` and
 no semantic floor. It is a caller assertion, not automatic verification of a predecessor's targets.
-Selected-input admission and baseline acquisition failures still fail the operation, as do
+Selected-input admission and anchor acquisition failures still fail the operation, as do
 checker failures for unexcluded comparisons. Exceptions skip only the selected comparison.
 The added library API and existing CLI, behavior and feature contracts still require complete
 semantic assessment; a new library is not automatically patch-safe.
 None of these exclusions receives a semantic floor. Completion means the supported work finished and
 exclusions were recorded, not that every package was compared or is compatible.
-If no supported comparisons are selected, the operation needs no checker, registry
-baseline or anticipated-parent checkout. Known exclusions remain in evidence if
+If no supported comparisons are selected, the operation needs no checker or baseline
+worktree. Known exclusions remain in evidence if
 another comparison fails.
 When every supported comparison is explicitly excluded, no checker is required; selected
-baseline acquisition and source admission still apply. The result clearly reports that semantic
-assessment is required rather than claiming compatibility for excluded packages.
+anchor validation and source admission still apply without creating a worktree. The result
+clearly reports that semantic assessment is required rather than claiming compatibility
+for excluded packages.
 
 ### Check first-publication prerequisites
 
@@ -734,9 +742,14 @@ first-parent descendant of the publication source retaining the requested packag
 version and released content. Neither identity replaces the history and target
 selected for pre-merge assessment.
 
-The API compatibility checker's comparison source is separate. Existing releases
-normally use a published crate version; an anticipated parent uses its final
-source where needed to assess the child's change in supported API.
+The API compatibility checker's comparison source is separate. Every compared package
+uses its local Git anchor's version and detached source, whether that anchor comes from
+release history or an anticipated parent. The checker passes that package's manifest
+directory in the anchor to `--baseline-root`, so Cargo resolves the selected workspace
+member without scanning unrelated manifests elsewhere in the repository. A baseline
+fixture nested inside that package directory can still make package discovery ambiguous.
+Moving the workspace root changes the Git prefix and removes the historical manifest
+lookup, so that package has no anchor.
 
 ## Anchors
 
@@ -763,8 +776,11 @@ claim, so the command fails rather than treating the package as unchanged.
 ### Packages without a comparison release
 
 A package absent from release history and the anticipated parent, or present there
-with `publish = false`, has no comparison release. It is treated as preparing its
-first release and is pending release at any declared version.
+with `publish = false`, has no comparison anchor and is **unanchored**. It is
+treated as preparing its first release and is pending release at any declared
+version. In API compatibility checking, an **unanchored target** is a publishable
+library selected for comparison (for example, through a changed version group)
+that has no anchor; the checker records `no-baseline` without creating a worktree.
 
 A package name that was published, removed, and later restored is also treated
 as new. Guessing which old incarnation it continues would make clone depth a

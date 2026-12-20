@@ -528,10 +528,7 @@ fn default_history_preparation_retains_target_and_detects_default_ref_movement()
         Some(fixture.parent_final.as_str())
     );
     let report = read_report(&prepared.join("report.json")).unwrap();
-    assert_eq!(
-        report.anticipated_parent_anchor("api").unwrap().commit,
-        fixture.parent_final
-    );
+    assert_eq!(report.anchor("api").unwrap().commit, fixture.parent_final);
     let report = read(&prepared.join("report.json"));
     assert_eq!(
         report.get("release_history").unwrap(),
@@ -583,27 +580,18 @@ fn prepared_proposal_preview_and_apply_preserve_history_target_and_graph_provena
     let report = read(&prepared.join("report.json"));
     let typed_report = read_report(&prepared.join("report.json")).unwrap();
     assert_eq!(
-        typed_report
-            .anticipated_parent_anchor("api")
-            .unwrap()
-            .commit,
+        typed_report.anchor("api").unwrap().commit,
+        fixture.parent_final
+    );
+    assert_eq!(typed_report.anchor("api").unwrap().version, "1.1.0");
+    assert_eq!(
+        typed_report.anchor("parent-new").unwrap().commit,
         fixture.parent_final
     );
     assert_eq!(
-        typed_report
-            .anticipated_parent_anchor("api")
-            .unwrap()
-            .version,
-        "1.1.0"
+        typed_report.anchor("catchup").unwrap().commit,
+        fixture.original_release
     );
-    assert_eq!(
-        typed_report
-            .anticipated_parent_anchor("parent-new")
-            .unwrap()
-            .commit,
-        fixture.parent_final
-    );
-    assert!(typed_report.anticipated_parent_anchor("catchup").is_none());
     assert_eq!(
         report.get("release_history").unwrap(),
         &fixture.release_history
