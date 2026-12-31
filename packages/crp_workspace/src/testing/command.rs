@@ -18,7 +18,10 @@ use crate::{CommandFailedError, CommandIoError};
 pub fn command_failure(stderr: &str) -> CommandError {
     // Unix wait status encodes the exit code in the high byte; Windows accepts it directly.
     #[cfg(unix)]
-    let status = ExitStatus::from_raw(0x0100);
+    let status = {
+        const FAILED_WAIT_STATUS: i32 = 0x0100;
+        ExitStatus::from_raw(FAILED_WAIT_STATUS)
+    };
     #[cfg(windows)]
     let status = ExitStatus::from_raw(1);
 
