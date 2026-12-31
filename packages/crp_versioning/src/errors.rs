@@ -676,6 +676,24 @@ note: offline mode (via `--offline`) is enabled";
     }
 
     #[test]
+    fn does_not_misclassify_backtick_location_without_index_marker() {
+        assert_maps_ordinary_command_error(
+            "error: failed to select a version for the requirement `helper = \"2.0.0\"`\n\
+             location searched: `/workspace/helper`\n\
+             note: offline mode (via `--offline`) is enabled",
+        );
+    }
+
+    #[test]
+    fn does_not_misclassify_index_marker_without_leading_backtick() {
+        assert_maps_ordinary_command_error(
+            "error: failed to select a version for the requirement `helper = \"2.0.0\"`\n\
+             location searched: /workspace/`custom` index/member\n\
+             note: offline mode (via `--offline`) is enabled",
+        );
+    }
+
+    #[test]
     fn does_not_misclassify_registry_index_search_without_offline_mode() {
         assert_maps_ordinary_command_error(
             "error: no matching package named `serde` found\n\

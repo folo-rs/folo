@@ -30,3 +30,25 @@ pub fn command_failure(stderr: &str) -> CommandError {
 pub fn command_io_failure() -> CommandError {
     CommandIoError::caused_by("cargo", io::Error::other("synthetic process failure")).into()
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_failure_reports_nonzero_exit_and_stderr() {
+        let error = command_failure("synthetic command failure");
+
+        assert!(error.is_nonzero_exit());
+        assert_eq!(error.stderr(), Some("synthetic command failure"));
+    }
+
+    #[test]
+    fn command_io_failure_reports_non_exit_failure_without_stderr() {
+        let error = command_io_failure();
+
+        assert!(!error.is_nonzero_exit());
+        assert!(error.stderr().is_none());
+    }
+}
