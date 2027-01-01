@@ -66,8 +66,10 @@ directly:
   [docs/build-and-tooling.md](docs/build-and-tooling.md#automation-language-and-boundaries).
 * **Do not invoke mutating release commands locally** without explicit publication
   authorization. Implementation, validation and PR work do not grant that authority.
-* **Make version decisions reviewable in the PR.** Run `increment-versions` without a
-  separate approval gate; human review of the complete PR is the approval step.
+* **Make version decisions reviewable in the PR.** Read and follow
+  [`skills/increment-versions/SKILL.md`](skills/increment-versions/SKILL.md) and its
+  companion files rather than relying on automatic skill discovery. Run
+  `increment-versions` without a separate approval gate; human review of the complete PR is the approval step.
   Keep a **Version/release plan** section current with every expanded-plan package/group,
   previous and new versions, semantic change levels, and comments, including
   dependent/group movements; explicitly state when there are no released-content or

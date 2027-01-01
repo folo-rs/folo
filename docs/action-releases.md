@@ -17,7 +17,7 @@ own version and publication are separate from Cargo package versioning.
   [maintainer procedure](https://github.com/folo-rs/cargo-release-plan-action/blob/main/docs/setup.md).
 
 Run the [`pair-action-releases` skill](../.github/skills/pair-action-releases/SKILL.md)
-after the general [`increment-versions` skill](../.github/skills/increment-versions/SKILL.md),
+after the general [`increment-versions` skill](../skills/increment-versions/SKILL.md),
 including after reassessment. The extension consumes the verified complete release plan;
 it does not change the general skill or its crate-versioning decisions.
 

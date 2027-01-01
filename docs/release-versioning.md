@@ -17,7 +17,8 @@ Registry delivery progress is separate from version validity.
 
 ## On a pull request
 
-Run the self-contained `increment-versions` skill without a separate approval pause.
+Read and follow [`skills/increment-versions/SKILL.md`](../skills/increment-versions/SKILL.md)
+and its companion files without a separate approval pause.
 In this repository, explicitly select the `cargo-release-plan` executable built
 from the current source checkout, so unreleased command changes are exercised
 rather than accidentally invoking an older installed release.

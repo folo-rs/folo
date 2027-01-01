@@ -10,16 +10,20 @@ There is no separate prompt to approve each version choice.
 
 ## Install the complete skill
 
-Copy the complete
-[skill directory](https://github.com/folo-rs/folo/tree/main/.github/skills/increment-versions)
-from a known toolkit revision into `.github/skills/increment-versions` in your
-repository. Include its command reference, decision guide and license.
+Install the complete skill with GitHub CLI:
 
-Record the source revision in your repository's adoption notes. The skill checks
-the schemas reported by the installed tool before editing source; it does not
-require matching package version numbers. On a mismatch, update the skill from
-the canonical repository. When developing that canonical skill, report the
-mismatch rather than overwriting it.
+```text
+gh skill install folo-rs/folo increment-versions
+```
+
+GitHub CLI manages the installed location for the selected agent.
+
+If GitHub CLI is unavailable, manually copy the complete
+`skills/increment-versions` directory from `folo-rs/folo` into your agent's
+skills directory (for example, `.github/skills/increment-versions` for GitHub
+Copilot in a repository), including its command reference, decision guide and
+license. The skill reports a mismatch rather than overwriting its own source
+when run in the canonical repository.
 
 The agent needs Git, the selected Cargo/Rust toolchain, `cargo-release-plan` and
 `cargo-semver-checks`. Tool installation and upgrades follow your authorization

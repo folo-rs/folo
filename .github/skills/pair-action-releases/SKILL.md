@@ -6,7 +6,7 @@ description: Run after increment-versions in folo-rs/folo to check both cargo-be
 # Scope
 
 Run this repository-specific extension after
-[`increment-versions`](../increment-versions/SKILL.md) has verified the complete monorepo
+[`increment-versions`](../../../skills/increment-versions/SKILL.md) has verified the complete monorepo
 release plan. It coordinates the corresponding PR in every affected maintained action repository
 under the [paired-action release policy](../../../docs/action-releases.md).
 It consumes the general skill's evidence; it does not decide or apply crate increments.

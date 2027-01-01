@@ -72,6 +72,5 @@ decision formats from conceptual examples and opaque tool-generated evidence.
 
 This book is published at
 [folo-rs.github.io/folo/cargo-release-plan/](https://folo-rs.github.io/folo/cargo-release-plan/).
-For an older pinned installation, use the
-[matching documentation and skill revision](operations/upgrades.md), not an
-assumption that the current website describes every older executable.
+See [upgrade tools, actions and skills](operations/upgrades.md) when changing
+your installation.

@@ -58,7 +58,7 @@ pub struct CheckOutcome {
 
 /// Skill named in check failure text so a failing job is a sufficient prompt.
 ///
-/// The name tracks the directory under `.github/skills`, not its recovery prose.
+/// The name tracks the directory under `skills`, not its recovery prose.
 const INCREMENT_VERSIONS_SKILL: &str = "increment-versions";
 
 // Classification and Cargo probing are real-system adapters. The shared check core below
