@@ -27,20 +27,3 @@ workflows.
 Upgrade external tools and their required runtime together where applicable. For
 example, update `cargo-check-external-types` and its rustdoc nightly as one
 change.
-
-## Preserve release evidence
-
-- Regenerate stale local preparation, report and preview evidence instead of
-  editing generated files by hand.
-- Verify published packages and promised archives as well as source behavior.
-  Source-only installation tests do not establish that a release artifact is
-  available.
-- For an incomplete publication, inspect the retained publication runs and use
-  their original source, evidence and request before changing tools for a retry.
-  Follow the [recovery guide](recovery.md) when the original attempt cannot be
-  restored.
-- Verify OIDC exchange and revocation with the identity probe when the caller or
-  publishing environment changes. Confirm package-specific grants separately.
-
-After verifying the selected installation and action revision, review and merge
-the coordinated configuration and pin changes.
