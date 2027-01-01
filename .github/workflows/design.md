@@ -432,7 +432,7 @@ the highest version and receives the resolved version, including members with pu
 disabled. Released-content protection applies only to publishable members: alignment advances
 the whole group when retaining an already-published version would rewrite one of those members.
 Only publishable packages can take the first-publication path. The [`increment-versions`
-skill](../skills/increment-versions/SKILL.md) carries out this policy and owns the procedure,
+skill](../../skills/increment-versions/SKILL.md) carries out this policy and owns the procedure,
 and [`docs/release-versioning.md`](../../docs/release-versioning.md) is the chapter that
 governs it.
 

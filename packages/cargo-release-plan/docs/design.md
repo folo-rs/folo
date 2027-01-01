@@ -1126,10 +1126,10 @@ It records the producing tool version and an explicit schema version. It contain
 neither semantic increment decisions nor mutable "published" flags.
 
 **The publication manifest does not change between phases or on retry.**
-Consumers validate schema compatibility and the captured source/configuration
-before remote writes; they do not reinterpret it against a moving checkout.
-Changing the requested versions, source or effective configuration requires a new
-preparation and a distinct manifest.
+Publication operations validate the manifest schema and the captured source and
+configuration before remote writes; they do not reinterpret the manifest against
+a moving checkout. Changing the requested versions, source or effective
+configuration requires a new preparation and a distinct manifest.
 
 Each phase produces a separate outcome linked to the input manifest's identity.
 `publish github` additionally produces derived platform batches after resolving
@@ -1541,8 +1541,8 @@ and source checkout together, not published-installation availability.
 
 The action repository publishes immutable `vX.Y.Z` releases and a floating major
 reference. The major advances only to an appropriately compatible tested action
-release. A change to tool pins is an action release even when its YAML is unchanged.
-The action's release manifest is the authority for its tool selection.
+release. A change to tool pins is an action release even when its YAML is
+unchanged. The action's release manifest is the authority for its tool selection.
 
 Tool changes that move a pinned version have a paired action change carrying the
 new exact pin and an independently chosen action version. Tool publication
@@ -1580,20 +1580,17 @@ of anchors, compatibility levels or publication recovery. The package README is
 an installation and quick-start entry point; CLI help and machine-format reference
 provide precise interface details.
 
-The `increment-versions` skill is a self-contained directory that a consumer can
-copy into its repository. Its essential instructions and decision guidance travel
-with it. Before preparation or edits, it checks the installed tool's identity
-against its supported interface versions. Commands use the installed application
-and documented prerequisites,
+The `increment-versions` skill is a self-contained directory that consumers
+install with
+`gh skill install folo-rs/folo increment-versions`. Its essential
+instructions and decision guidance travel with it. Commands use the installed
+application and documented prerequisites,
 not Folo's Just recipes, sibling skills or root scripts. Repository and release
 branch choices come from the selected workspace and explicit configuration, not
 hardcoded Folo identities.
 
-The book fixes the tool and skill interfaces used by its walkthrough and explains
-how adopters select and record a compatible immutable action revision. It retains
-access to revision-pinned instructions. Upgrading an action does not silently update a copied skill. A
-consumer can verify compatibility before changing its repository or regenerating
-local evidence.
+The book explains how adopters select immutable action revisions and manage skill
+upgrades. Manual copying is only a fallback when GitHub CLI is unavailable.
 
 The skill coordinates explicit compatibility evidence collection and publication
 preflight as well as offline planning; those optional external operations do not
@@ -1604,7 +1601,7 @@ the complete release set for PR review, including retained pending increments,
 group alignment and first-publication handoffs.
 
 Repository-specific follow-up, such as pairing releases with another action
-repository, belongs in repository instructions outside the copied skill. Completion
+repository, belongs in repository instructions outside the installed skill. Completion
 does not authorize merging, first publication or release administration.
 
 Internal ownership is documented in the [implementation guide](implementation.md).

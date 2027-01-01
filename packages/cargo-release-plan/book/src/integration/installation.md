@@ -5,13 +5,12 @@ is understood. You do not need to clone the tool's source repository.
 
 ## Select a published version
 
-Choose a tested published action revision whose tool supports the schemas documented
-in this book and copied skill. Check the selected
+Choose a tested published action revision. Check the selected
 [action release](https://github.com/folo-rs/cargo-release-plan-action) and the
 [crate's published versions](https://crates.io/crates/cargo-release-plan).
 Confirm that the exact package and its promised native archives are published
 before adoption. Source-mode tests are not evidence of published availability,
-and a missing release is not a reason to substitute an older incompatible tool.
+and a missing release is not a reason to substitute an unverified tool.
 
 The command examples target the tested PowerShell 7.6 support baseline, independently
 of the application's CLI portability. This is a support policy, not a claim that
@@ -46,14 +45,9 @@ cargo release-plan version
 cargo release-plan --help
 ```
 
-`version` prints the application's version and supported schema revisions as JSON,
-without a Cargo workspace or Git repository. The short `--version` identity remains
-available for installation probes.
-
-The matching skill uses report/plan/prepared schema `8`, semantic-decision schema `2`,
-compatibility schema `4`, and release-context schema `2`. Exact skill/tool package
-version synchronization is unnecessary; check those schemas. If unexpected CLI
-errors suggest a mismatch, consider upgrading both tool and skill.
+`version` prints the application's identity as JSON without a Cargo workspace
+or Git repository. The short `--version` identity remains available for
+installation probes.
 
 ## Separate the toolchains
 

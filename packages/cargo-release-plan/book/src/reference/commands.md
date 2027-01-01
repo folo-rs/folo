@@ -4,11 +4,9 @@ This reference describes the tool operations used by the skill and workflows.
 Use `increment-versions` for version planning rather than constructing a manual
 sequence from these commands.
 
-Use `cargo release-plan version` to read JSON identifying the executable and its
-supported artifact schemas, and `cargo release-plan --help` for its command
-interface. The short `--version` output remains available for installation checks.
-The copied skill checks schema compatibility rather than requiring an exact
-package version.
+Use `cargo release-plan version` to read JSON identifying the executable, and
+`cargo release-plan --help` for its command interface. The short `--version`
+output remains available for installation checks.
 
 Angle-bracket values below describe arguments to supply, not literal shell
 input. The [integration walkthrough](../integration/local-planning.md) provides
@@ -131,7 +129,7 @@ It checks the selected inputs and regenerates a report from those same observati
 Assessed source, configuration and history must remain unchanged during checking.
 An assessed workspace with selected contracts must have a lockfile accepted by Cargo's
 default metadata resolution without changes. It never accepts detached `--report` evidence.
-The regenerated report uses report/plan schema `8`.
+The regenerated report remains tied to the selected inputs.
 
 For a resolved preview, input checks at command entry cover both the original workspace
 and the retained candidate. The original

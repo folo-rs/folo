@@ -154,18 +154,22 @@ evidence. Do not add hosted selection or a replacement workflow to work around a
 unavailable local platform.
 
 Obtain an independent critique as required by repository conventions and address
-concrete findings. Invoke `increment-versions` to apply the full current version
-plan without a separate approval gate; human PR review is that gate. Refresh the
-plan after relevant source, release-history, target or decision changes.
+concrete findings. Read and follow
+[`skills/increment-versions/SKILL.md`](../../../skills/increment-versions/SKILL.md)
+and its companion files to apply the full current version plan without a separate
+approval gate; human PR review is that gate. Refresh the plan after relevant source,
+release-history, target or decision changes.
 Assess one combined version plan for the shared PR, not a separate version
 increment per issue. Cover every member's required verification; combined commands
 may supply evidence for several members when the tested scope includes each one.
 
 ## Version planning for a stacked layer
 
-Use `increment-versions` with actual `main` release history and the recorded parent
-as the separate merge target. Follow that skill's command reference to preserve
-both inputs through preparation, compatibility, preview and application.
+Read and follow
+[`skills/increment-versions/SKILL.md`](../../../skills/increment-versions/SKILL.md)
+and its companion files with actual `main` release history and the recorded parent
+as the separate merge target. Preserve both inputs through preparation,
+compatibility, preview and application.
 The parent's final pending versions and content form its anticipated squash
 release; this layer's additional changes require their own increments.
 
@@ -189,8 +193,10 @@ using non-closing links for unresolved work. Keep closing references synchronize
 with the actual repair scope; membership alone does not justify closure.
 Maintain the full **Version/release plan**: every affected package/group, previous
 and new versions, semantic change levels and comments, including dependent/group
-movements, following `increment-versions`; explicitly state when released content
-and versions do not change.
+movements, following the instructions in
+[`skills/increment-versions/SKILL.md`](../../../skills/increment-versions/SKILL.md)
+and its companion files; explicitly state when released content and versions do
+not change.
 Do not replace this with an attestation, registry entry or managed-repair marker.
 
 For a stacked repair, create the PR from this session against its verified parent

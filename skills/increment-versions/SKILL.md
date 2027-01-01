@@ -43,21 +43,16 @@ Do not install or upgrade tools without
 the caller's applicable permission. Fetching a private configured repository also
 requires GitHub CLI authentication.
 
-Check the schema revisions reported by `cargo release-plan version` before
-modifying source. This skill consumes plan/report/prepared schema `8`,
-semantic-decision schema `2` and compatibility schema `4`. Configured mode also
-consumes release-context schema `2`. Matching package version numbers are not a prerequisite.
-
-If schemas differ, update the installed skill from the complete
-[canonical skill directory](https://github.com/folo-rs/folo/tree/main/.github/skills/increment-versions),
-including its command reference, decision guide and license, and restart with its
-instructions. If already working in the canonical repository, report the mismatch
-to the caller instead of overwriting the skill under development. If unexpected
-CLI errors suggest that tool and skill have diverged despite matching schemas,
-consider upgrading both to their latest compatible revisions. Inspect any partial
-changes before restarting; an upgrade is not permission to repeat a failed write blindly.
-If the updated skill still does not support the tool's schemas, stop and report
-the mismatch rather than repeatedly copying the same revision.
+Check the tool and skill interface before modifying source. On a mismatch, update
+the installed skill with `gh skill update increment-versions`, then restart with
+its instructions. If the mismatch persists after updating, stop and report it to
+the caller rather than repeatedly upgrading or restarting. If GitHub CLI is
+unavailable, manually re-copy the complete `skills/increment-versions` directory
+from `folo-rs/folo`, including its command reference, decision guide and license.
+If already working in the canonical `folo-rs/folo` repository, report the mismatch
+to the caller instead of overwriting the skill under development. Inspect any
+partial changes before restarting; an upgrade is not permission to repeat a failed
+write blindly.
 
 In configured mode, use the selected workspace's working-tree
 `.cargo/release_plan.toml`, or an explicit configuration override. In standalone

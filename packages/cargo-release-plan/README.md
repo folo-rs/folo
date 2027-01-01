@@ -22,17 +22,24 @@ Or build the published source:
 cargo install cargo-release-plan --locked
 ```
 
-For automation, select an exact published version and a matching documentation
-and action revision. See the
+For automation, select an exact published version and pin the action to an
+immutable commit. See the
 [installation guide](https://folo-rs.github.io/folo/cargo-release-plan/integration/installation.html)
 for toolchain prerequisites and verification.
 
 ## Prepare a version-increment PR
 
-Install the complete `increment-versions` skill and ask an agent to assess the
-contribution. The skill is the supported version-planning interface; it reads
-the release report, chooses semantic impacts, previews workspace effects and
-applies the complete plan.
+Install the complete `increment-versions` skill with GitHub CLI:
+
+```text
+gh skill install folo-rs/folo increment-versions
+```
+
+Then ask an agent to assess the contribution. The skill is the supported
+version-planning interface; it reads the release report, chooses semantic
+impacts, previews workspace effects and applies the complete plan. If GitHub CLI
+is unavailable, manually copy `skills/increment-versions` from
+`folo-rs/folo`.
 
 For a stacked PR, identify its parent so the skill can assess the child's changes
 against that parent's final version and content. An explicitly requested
