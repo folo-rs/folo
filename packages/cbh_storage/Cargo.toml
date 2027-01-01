@@ -31,6 +31,9 @@ private-api = true
 
 # The dependency enforces the `azure_core_macros` 1.0.1 minimum for downstream consumers
 # without being used directly by this crate.
+[package.metadata.cargo-machete]
+ignored = ["azure_core_macros"]
+
 [package.metadata.cargo-udeps.ignore]
 normal = ["azure_core_macros"]
 
