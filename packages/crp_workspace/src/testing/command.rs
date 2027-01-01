@@ -18,7 +18,10 @@ use crate::{CommandFailedError, CommandIoError};
 pub fn command_failure(stderr: &str) -> CommandError {
     // Unix wait status encodes the exit code in the high byte; Windows accepts it directly.
     #[cfg(unix)]
-    let status = ExitStatus::from_raw(1_i32 << 8);
+    let status = {
+        const FAILED_WAIT_STATUS: i32 = 0x0100;
+        ExitStatus::from_raw(FAILED_WAIT_STATUS)
+    };
     #[cfg(windows)]
     let status = ExitStatus::from_raw(1);
 
@@ -29,4 +32,26 @@ pub fn command_failure(stderr: &str) -> CommandError {
 #[must_use]
 pub fn command_io_failure() -> CommandError {
     CommandIoError::caused_by("cargo", io::Error::other("synthetic process failure")).into()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_failure_reports_nonzero_exit_and_stderr() {
+        let error = command_failure("synthetic command failure");
+
+        assert!(error.is_nonzero_exit());
+        assert_eq!(error.stderr(), Some("synthetic command failure"));
+    }
+
+    #[test]
+    fn command_io_failure_reports_non_exit_failure_without_stderr() {
+        let error = command_io_failure();
+
+        assert!(!error.is_nonzero_exit());
+        assert!(error.stderr().is_none());
+    }
 }
