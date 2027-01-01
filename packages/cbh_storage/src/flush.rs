@@ -1,9 +1,10 @@
 //! Combining a mutating command's outcome with its post-command cache-invalidation
 //! flush, so a failed flush is never silently dropped.
 
-use crate::StorageError;
 #[cfg(test)]
 use std::assert_matches;
+
+use crate::StorageError;
 
 /// Finishes a mutating command by combining its `command` outcome with the
 /// result of the post-command cache-invalidation `flush`, giving a failed flush

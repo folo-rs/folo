@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 #[test]
 fn output_produced_before_the_first_attach_reaches_that_client() {
     with_watchdog_phases("setting up the supervisor", |phase_reporter| {

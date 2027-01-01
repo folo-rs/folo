@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 
 #[test]
 fn concurrent_rentals_share_pool_core_mt() {

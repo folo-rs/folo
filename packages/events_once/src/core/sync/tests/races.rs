@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 
 /// Installs a hook closure and runs the test body while holding the
 /// serialization mutex. The hook is always removed on exit.

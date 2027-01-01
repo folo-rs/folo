@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 /// Client behavior that rejects a provisional startup transaction.
 enum RejectedStartup {
     Disconnect,

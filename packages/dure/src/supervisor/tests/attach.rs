@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 
 #[test]
 fn a_client_that_leaves_before_it_is_acknowledged_leaves_the_slot_empty() {

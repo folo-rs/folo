@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 
 // Regression test for the synchronous reentrancy hazard in
 // `sender_dropped_without_set`. A waker fired by the sender drop that

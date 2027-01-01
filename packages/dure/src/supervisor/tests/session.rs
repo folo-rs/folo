@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 #[test]
 fn steal_displaces_first_client() {
     with_watchdog_phases("setting up the supervisor", |phase_reporter| {

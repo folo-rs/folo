@@ -1,6 +1,7 @@
-use futures::executor::block_on;
 #[cfg(test)]
 use std::assert_matches;
+
+use futures::executor::block_on;
 
 use crate::github::fake::FakeGitHub;
 use crate::github::{Comparison, Issue};

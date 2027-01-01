@@ -1,7 +1,8 @@
-use crate::pal::linux::BindingsFacade;
-use crate::pal::{Platform, TimeSourceImpl};
 #[cfg(test)]
 use std::assert_matches;
+
+use crate::pal::linux::BindingsFacade;
+use crate::pal::{Platform, TimeSourceImpl};
 
 /// Singleton instance of `BuildTargetPlatform`, used by public API types
 /// to hook up to the correct PAL implementation.

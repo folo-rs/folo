@@ -321,14 +321,13 @@ impl PoolInner {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::assert_matches;
     use std::fmt::{Debug, Formatter, Result as FmtResult};
     use std::panic::Location;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, TryRecvError, channel};
     use std::sync::{Arc, Mutex};
-    use std::thread;
+    use std::{assert_matches, thread};
 
     use futures::FutureExt;
     use many_cpus::SystemHardware;

@@ -1,9 +1,10 @@
 //! Internal executable and maintainer-test wiring remains reachable through the shell.
 
-use cargo_release_plan::{CheckFormat, Cli, EarlyExit, RunInput, RunOutcome, run};
-use ohno::AppError;
 #[cfg(test)]
 use std::assert_matches;
+
+use cargo_release_plan::{CheckFormat, Cli, EarlyExit, RunInput, RunOutcome, run};
+use ohno::AppError;
 
 ::testing::set_allocator!();
 

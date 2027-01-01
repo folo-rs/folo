@@ -1,6 +1,7 @@
-use super::*;
 #[cfg(test)]
 use std::assert_matches;
+
+use super::*;
 
 // Regression test for the synchronous reentrancy hazard in `set`. The wake callback that
 // `set` fires may poll the receiver synchronously, and it must find the event fully

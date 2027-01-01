@@ -1,6 +1,7 @@
-use cbh_model::{BackfillCompletion, BackfillStop};
 #[cfg(test)]
 use std::assert_matches;
+
+use cbh_model::{BackfillCompletion, BackfillStop};
 
 use super::*;
 use crate::config_writer::MemoryConfigWriter;

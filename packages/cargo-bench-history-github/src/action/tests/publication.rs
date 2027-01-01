@@ -1,7 +1,8 @@
-use futures::executor::block_on;
-use serde_json::{Value, json};
 #[cfg(test)]
 use std::assert_matches;
+
+use futures::executor::block_on;
+use serde_json::{Value, json};
 
 use crate::action::execute::run_with;
 use crate::action::tests::fake::{FakeHost, FakePublisher, SHA, report_input};

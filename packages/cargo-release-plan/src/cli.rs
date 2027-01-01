@@ -700,10 +700,9 @@ impl From<CliCheckFormat> for CheckFormat {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::assert_matches;
-    use std::iter;
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::path::Path;
+    use std::{assert_matches, iter};
 
     use static_assertions::assert_impl_all;
 
