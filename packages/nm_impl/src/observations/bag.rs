@@ -279,8 +279,8 @@ impl ObservationBagSync {
         let mut dirty = self.drain_overflow_buckets(data, dirty);
 
         // Iterate the remaining set bits one at a time.
-        while dirty != 0 {
-            let i = dirty.trailing_zeros() as usize;
+        while let Some(bit) = dirty.lowest_one() {
+            let i = bit as usize;
 
             let remaining_before = dirty;
             dirty = clear_lowest_set_bit(dirty);

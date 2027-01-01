@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use std::assert_matches;
 
 // Regression test for the synchronous reentrancy hazard in `set`. The wake callback that
 // `set` fires may poll the receiver synchronously, and it must find the event fully
@@ -39,7 +41,7 @@ fn boxed_send_with_reentrant_waker_observes_set() {
             let mut holder = receiver_holder.borrow_mut();
             let receiver = holder.as_mut().expect("receiver still held");
             let mut cx = task::Context::from_waker(&waker);
-            assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+            assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
         }
 
         // Send a value. This calls `set` which transitions AWAITING -> SET
@@ -49,8 +51,9 @@ fn boxed_send_with_reentrant_waker_observes_set() {
 
         assert!(was_woken.get());
         let observed = reentrant_observed.borrow_mut().take();
-        assert!(
-            matches!(observed, Some(Poll::Ready(Ok(42)))),
+        assert_matches!(
+            observed,
+            Some(Poll::Ready(Ok(42))),
             "reentrant poll should observe SET and read the value",
         );
 
@@ -94,7 +97,7 @@ fn boxed_sender_drop_with_reentrant_waker_observes_disconnected() {
             let mut holder = receiver_holder.borrow_mut();
             let receiver = holder.as_mut().expect("receiver still held");
             let mut cx = task::Context::from_waker(&waker);
-            assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+            assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
         }
 
         // Dropping the sender transitions AWAITING -> DISCONNECTED and then
@@ -103,8 +106,9 @@ fn boxed_sender_drop_with_reentrant_waker_observes_disconnected() {
 
         assert!(was_woken.get());
         let observed = reentrant_observed.borrow_mut().take();
-        assert!(
-            matches!(observed, Some(Poll::Ready(Err(Disconnected)))),
+        assert_matches!(
+            observed,
+            Some(Poll::Ready(Err(Disconnected))),
             "reentrant poll should observe DISCONNECTED",
         );
 
@@ -129,7 +133,7 @@ fn boxed_receiver_cancel_with_sender_dropping_waker_preserves_storage() {
     // First poll transitions BOUND -> AWAITING and stores a clone of the
     // waker inside the event.
     let mut cx = task::Context::from_waker(&waker);
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     // Drop our local waker so only the event's stored clone remains; the
     // sender is still owned behind that clone.
@@ -161,7 +165,7 @@ fn boxed_send_with_reentrant_receiver_drop_releases_storage() {
     // waker inside the event.
     data.with_value(|receiver| {
         let mut cx = task::Context::from_waker(&waker);
-        assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+        assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
     });
 
     // Leave the event's stored clone as the only reference, so waking it
@@ -190,7 +194,7 @@ fn boxed_sender_drop_with_reentrant_receiver_drop_releases_storage() {
 
     data.with_value(|receiver| {
         let mut cx = task::Context::from_waker(&waker);
-        assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+        assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
     });
 
     drop(waker);
@@ -231,7 +235,7 @@ fn boxed_poll_with_reentrant_send_during_waker_clone_observes_set() {
     let poll_result = receiver.as_mut().poll(&mut cx);
 
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
-    assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+    assert_matches!(poll_result, Poll::Ready(Ok(42)));
 }
 
 #[test]
@@ -246,7 +250,7 @@ fn boxed_poll_with_reentrant_sender_drop_during_waker_clone_observes_disconnecte
     let poll_result = receiver.as_mut().poll(&mut cx);
 
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
-    assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+    assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
 }
 
 // The same hazard on the re-poll path, where the reentrant sender additionally consumes the
@@ -258,7 +262,7 @@ fn boxed_repoll_with_reentrant_send_during_waker_clone_observes_set() {
 
     // First poll transitions BOUND -> AWAITING and registers a waker for the sender to take.
     let mut cx = task::Context::from_waker(Waker::noop());
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     // SAFETY: The payload is not `Send`, and this test keeps the waker on one thread.
     let (waker, cloned) = unsafe { clone_action_waker(move || sender.send(42)) };
@@ -267,7 +271,7 @@ fn boxed_repoll_with_reentrant_send_during_waker_clone_observes_set() {
     let poll_result = receiver.as_mut().poll(&mut cx);
 
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
-    assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+    assert_matches!(poll_result, Poll::Ready(Ok(42)));
 }
 
 #[test]
@@ -276,7 +280,7 @@ fn boxed_repoll_with_reentrant_sender_drop_during_waker_clone_observes_disconnec
     let mut receiver = Box::pin(receiver);
 
     let mut cx = task::Context::from_waker(Waker::noop());
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     // SAFETY: The payload is not `Send`, and this test keeps the waker on one thread.
     let (waker, cloned) = unsafe { clone_action_waker(move || drop(sender)) };
@@ -285,7 +289,7 @@ fn boxed_repoll_with_reentrant_sender_drop_during_waker_clone_observes_disconnec
     let poll_result = receiver.as_mut().poll(&mut cx);
 
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
-    assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+    assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
 }
 
 // The re-poll path releases the registration made by the previous poll, which is user code
@@ -304,7 +308,7 @@ fn boxed_repoll_with_reentrant_sender_drop_during_previous_waker_release_wakes_n
 
     // First poll transitions BOUND -> AWAITING and registers a clone of `previous_waker`.
     let mut cx = task::Context::from_waker(&previous_waker);
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     // Release our own reference so the registration inside the event is the last one and
     // dropping it drops the sender it carries.
@@ -315,7 +319,7 @@ fn boxed_repoll_with_reentrant_sender_drop_during_previous_waker_release_wakes_n
     let (new_waker, new_waker_was_woken) = unsafe { wake_action_waker(|| {}) };
 
     let mut cx = task::Context::from_waker(&new_waker);
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     assert!(sender_dropped.get(), "{REENTRANCY_REQUIRED}");
     assert!(
@@ -323,10 +327,10 @@ fn boxed_repoll_with_reentrant_sender_drop_during_previous_waker_release_wakes_n
         "the completion must have reached the registration made by this poll"
     );
 
-    assert!(matches!(
+    assert_matches!(
         receiver.as_mut().poll(&mut cx),
         Poll::Ready(Err(Disconnected))
-    ));
+    );
 }
 
 #[test]
@@ -338,17 +342,14 @@ fn boxed_send_survives_waker_wake_panic() {
     let (waker, cloned) = unsafe { clone_action_waker_panicking_on_clone_release(|| {}) };
 
     let mut cx = task::Context::from_waker(&waker);
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
     drop(waker);
 
     assert_panics(|| sender.send(42));
 
     let mut cx = task::Context::from_waker(Waker::noop());
-    assert!(matches!(
-        receiver.as_mut().poll(&mut cx),
-        Poll::Ready(Ok(42))
-    ));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
 }
 
 #[test]
@@ -360,7 +361,7 @@ fn boxed_repoll_survives_previous_waker_drop_panic() {
     let (waker, cloned) = unsafe { clone_action_waker_panicking_on_clone_release(|| {}) };
 
     let mut cx = task::Context::from_waker(&waker);
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
     assert!(cloned.get(), "{WAKER_CLONE_REQUIRED}");
     drop(waker);
 
@@ -370,18 +371,16 @@ fn boxed_repoll_survives_previous_waker_drop_panic() {
     });
 
     let mut cx = task::Context::from_waker(Waker::noop());
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     sender.send(42);
 
-    assert!(matches!(
-        receiver.as_mut().poll(&mut cx),
-        Poll::Ready(Ok(42))
-    ));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
 }
 
 /// Counts its own drops, so a test can tell a value that was delivered exactly once apart from
 /// one that was extracted twice or lost.
+#[derive(Debug)]
 struct DropCounter {
     drops: Rc<Cell<usize>>,
 }
@@ -444,7 +443,7 @@ fn boxed_repoll_unwinding_during_waker_clone_release_leaves_value_in_event() {
 
     // First poll transitions BOUND -> AWAITING and registers a waker for the sender to take.
     let mut cx = task::Context::from_waker(Waker::noop());
-    assert!(matches!(receiver.as_mut().poll(&mut cx), Poll::Pending));
+    assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Pending);
 
     let value = DropCounter {
         drops: Rc::clone(&drops),

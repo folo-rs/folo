@@ -12,6 +12,8 @@
 //! HTTPS. See [`entra_credential`] for how the credential itself is discovered
 //! (ambient developer/CLI session, or self-minted GitHub OIDC in CI).
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
@@ -694,7 +696,7 @@ fn container_endpoint_url(
 
 /// The kind of fault an Azure error represents, in terms the storage model cares
 /// about.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Fault {
     /// The requested blob does not exist.
     NotFound,
@@ -843,37 +845,37 @@ mod tests {
             StatusCode::NotFound,
             Some(StorageErrorCode::ContainerNotFound.as_ref()),
         );
-        assert!(matches!(classify(&error), Fault::ContainerMissing));
+        assert_matches!(classify(&error), Fault::ContainerMissing);
     }
 
     #[test]
     fn classify_maps_not_found_status_without_container_code_to_not_found() {
         let error = http_error(StatusCode::NotFound, None);
-        assert!(matches!(classify(&error), Fault::NotFound));
+        assert_matches!(classify(&error), Fault::NotFound);
     }
 
     #[test]
     fn classify_maps_conflict_status_to_other() {
         let error = http_error(StatusCode::Conflict, None);
-        assert!(matches!(classify(&error), Fault::Other));
+        assert_matches!(classify(&error), Fault::Other);
     }
 
     #[test]
     fn classify_maps_precondition_failed_status_to_other() {
         let error = http_error(StatusCode::PreconditionFailed, None);
-        assert!(matches!(classify(&error), Fault::Other));
+        assert_matches!(classify(&error), Fault::Other);
     }
 
     #[test]
     fn classify_maps_other_status_to_other() {
         let error = http_error(StatusCode::InternalServerError, None);
-        assert!(matches!(classify(&error), Fault::Other));
+        assert_matches!(classify(&error), Fault::Other);
     }
 
     #[test]
     fn classify_maps_non_http_error_to_other() {
         let error = ErrorKind::Io.into_error();
-        assert!(matches!(classify(&error), Fault::Other));
+        assert_matches!(classify(&error), Fault::Other);
     }
 
     #[test]
@@ -1149,10 +1151,10 @@ mod tests {
                         .query_pairs()
                         .any(|(name, value)| name == "restype" && value == "container");
                     if is_container_create {
-                        assert!(matches!(
+                        assert_matches!(
                             self.scenario,
                             ConditionalCreateScenario::ContainerRetryFailure
-                        ));
+                        );
                         let mut container_create_count = self.container_create_count.lock().await;
                         *container_create_count = container_create_count.checked_add(1).unwrap();
                         return Ok(azure_core::http::AsyncRawResponse::from_bytes(
@@ -1428,7 +1430,7 @@ mod tests {
             Arc::new(UnusedHttpClient),
         )
         .unwrap();
-        assert!(matches!(injected.0, crate::StorageFacade::Azure(_)));
+        assert_matches!(injected.0, crate::StorageFacade::Azure(_));
     }
 
     #[test]
@@ -1513,10 +1515,10 @@ mod tests {
 
         let create_ids = http_client.create_ids().await;
         // The fix relies on the SDK retaining this metadata on its transport retry.
-        assert!(matches!(
+        assert_matches!(
             create_ids.as_slice(),
             [first, second] if first == second
-        ));
+        );
     }
 
     #[tokio::test]
@@ -1604,10 +1606,10 @@ mod tests {
         let source = error.find_source::<azure_core::Error>().unwrap();
         assert_eq!(source.http_status(), Some(StatusCode::Forbidden));
         let create_ids = http_client.create_ids().await;
-        assert!(matches!(
+        assert_matches!(
             create_ids.as_slice(),
             [first, second] if first == second
-        ));
+        );
         assert_eq!(http_client.container_create_count().await, 1);
     }
 

@@ -1,6 +1,8 @@
 //! Facade over process PAL implementations.
 
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -171,10 +173,10 @@ mod tests {
 
     #[test]
     fn target_constructor_executes_at_runtime() {
-        assert!(matches!(
+        assert_matches!(
             black_box(ProcessesFacade::target()),
             ProcessesFacade::Target(_)
-        ));
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Actual release history and final unmerged parent snapshots remain separate assessment inputs.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -485,7 +487,7 @@ fn a_group_member_introduced_by_the_parent_is_not_exempt_from_child_version_matc
     .unwrap();
     let group = classification.groups.values().next().unwrap();
     assert_eq!(group.members(), ["api", "consumer"]);
-    assert!(matches!(group.state, GroupState::Inconsistent { .. }));
+    assert_matches!(group.state, GroupState::Inconsistent { .. });
 }
 
 fn read(path: &Path) -> Value {

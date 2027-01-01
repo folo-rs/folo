@@ -6,6 +6,8 @@
 //! resolved local path or the configured cloud backend to the corresponding
 //! variant.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -423,7 +425,7 @@ mod tests {
         let config = Config::default();
         let storage =
             build_storage(Some(Path::new("./data")), &config, Path::new("/work"), None).unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)));
+        assert_matches!(storage, StorageFacade::Local(_));
         assert!(format!("{storage:?}").contains("data"), "{storage:?}");
     }
 
@@ -432,7 +434,7 @@ mod tests {
         let config = config_with_storage("[storage.azure]\naccount = \"a\"\ncontainer = \"c\"\n");
         let storage =
             build_storage(Some(Path::new("./data")), &config, Path::new("/work"), None).unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)), "{storage:?}");
+        assert_matches!(storage, StorageFacade::Local(_), "{storage:?}");
     }
 
     #[test]
@@ -453,7 +455,7 @@ mod tests {
              endpoint = \"https://devstoreaccount1.blob.core.windows.net\"\n",
         );
         let storage = build_storage(None, &config, Path::new("/work"), None).unwrap();
-        assert!(matches!(storage, StorageFacade::Azure(_)));
+        assert_matches!(storage, StorageFacade::Azure(_));
     }
 
     #[test]
@@ -473,10 +475,7 @@ mod tests {
             Some(Path::new("./cache")),
         )
         .unwrap();
-        assert!(
-            matches!(storage, StorageFacade::CachedAzure(_)),
-            "{storage:?}"
-        );
+        assert_matches!(storage, StorageFacade::CachedAzure(_), "{storage:?}");
     }
 
     #[test]
@@ -491,7 +490,7 @@ mod tests {
             Some(Path::new("./cache")),
         )
         .unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)), "{storage:?}");
+        assert_matches!(storage, StorageFacade::Local(_), "{storage:?}");
     }
 
     /// A `CachedAzure` facade over an Azure endpoint. Only the backend construction
@@ -591,10 +590,7 @@ mod tests {
                 Some(Path::new("./cache")),
             )
             .unwrap();
-            assert!(
-                matches!(storage, StorageFacade::CachedAzure(_)),
-                "{storage:?}"
-            );
+            assert_matches!(storage, StorageFacade::CachedAzure(_), "{storage:?}");
             let rendered = format!("{storage:?}");
             // The cache is the only `LocalStorage`, so its `root:` field appears once.
             rendered
@@ -637,7 +633,7 @@ mod tests {
             &reporter,
         )
         .unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)), "{storage:?}");
+        assert_matches!(storage, StorageFacade::Local(_), "{storage:?}");
         assert!(
             !reporter.contains("injected by test override"),
             "{:?}",
@@ -662,7 +658,7 @@ mod tests {
             &reporter,
         )
         .unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)), "{storage:?}");
+        assert_matches!(storage, StorageFacade::Local(_), "{storage:?}");
         assert!(
             reporter.contains("injected by test override"),
             "{:?}",
@@ -692,7 +688,7 @@ mod tests {
             &reporter,
         )
         .unwrap();
-        assert!(matches!(storage, StorageFacade::Local(_)), "{storage:?}");
+        assert_matches!(storage, StorageFacade::Local(_), "{storage:?}");
         assert!(
             reporter.contains("used unchanged") && !reporter.contains("wrapping"),
             "{:?}",
@@ -710,7 +706,7 @@ mod tests {
         // performs, so the resolver applies `--cache` itself — the injected backend
         // must come back as a `CachedAzure`, matching the configured path.
         let injected = plain_azure_facade();
-        assert!(matches!(injected, StorageFacade::Azure(_)), "{injected:?}");
+        assert_matches!(injected, StorageFacade::Azure(_), "{injected:?}");
         let cache = tempdir().unwrap();
         let reporter = RecordingReporter::new();
         let storage = resolve_storage(
@@ -722,10 +718,7 @@ mod tests {
             &reporter,
         )
         .unwrap();
-        assert!(
-            matches!(storage, StorageFacade::CachedAzure(_)),
-            "{storage:?}"
-        );
+        assert_matches!(storage, StorageFacade::CachedAzure(_), "{storage:?}");
         assert!(
             reporter.contains("injected by test override")
                 && reporter.contains("wrapping the injected Azure backend"),

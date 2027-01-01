@@ -1,5 +1,7 @@
 //! Queued write side of one client connection.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -234,10 +236,7 @@ mod tests {
             outbox.finish();
             outbox.wait_for_writer();
 
-            assert!(matches!(
-                transport.recv(client).unwrap(),
-                Message::Attached { .. }
-            ));
+            assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
             assert_eq!(
                 transport.recv(client).unwrap(),
                 Message::Output(b"hello".to_vec())

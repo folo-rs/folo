@@ -1,4 +1,6 @@
 use cbh_model::{BackfillCompletion, BackfillStop};
+#[cfg(test)]
+use std::assert_matches;
 
 use super::*;
 use crate::config_writer::MemoryConfigWriter;
@@ -227,7 +229,7 @@ fn map_collect_result_classifies_each_run_outcome() {
         labels: Vec::new(),
     }))
     .unwrap();
-    assert!(matches!(stored, CommitOutcome::Stored { cases: 7 }));
+    assert_matches!(stored, CommitOutcome::Stored { cases: 7 });
 
     let empty = map_collect_result(Ok(CollectSummary {
         runs: Vec::new(),
@@ -237,14 +239,14 @@ fn map_collect_result_classifies_each_run_outcome() {
         labels: Vec::new(),
     }))
     .unwrap();
-    assert!(matches!(empty, CommitOutcome::SkippedEmpty));
+    assert_matches!(empty, CommitOutcome::SkippedEmpty);
 
     let duplicate = map_collect_result(Err(DuplicateResultError::new(
         "v1/p/objects/callgrind/t/m1/abc/clean.json",
     )
     .into()))
     .unwrap();
-    assert!(matches!(duplicate, CommitOutcome::SkippedExisting));
+    assert_matches!(duplicate, CommitOutcome::SkippedExisting);
 
     let failed = map_collect_result(Err(EngineFailedError::new("callgrind", 101).into())).unwrap();
     let CommitOutcome::BenchFailed(error) = failed else {

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use std::assert_matches;
 
 #[test]
 fn send_receive_mt() {
@@ -19,7 +21,7 @@ fn send_receive_mt() {
             let mut cx = task::Context::from_waker(Waker::noop());
 
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+            assert_matches!(poll_result, Poll::Ready(Ok(42)));
         })
         .join()
         .unwrap();
@@ -48,14 +50,14 @@ fn receive_send_receive_mt() {
             let mut cx = task::Context::from_waker(Waker::noop());
 
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Pending));
+            assert_matches!(poll_result, Poll::Pending);
 
             first_poll_completed_clone.wait();
 
             // We do not know how many polls this will take, so we switch into real async.
             block_on(async {
                 let result = &mut receiver.await;
-                assert!(matches!(result, Ok(42)));
+                assert_matches!(result, Ok(42));
             });
         });
 
@@ -75,7 +77,7 @@ fn send_receive_unbiased_mt() {
         let receive_thread = thread::spawn(move || {
             block_on(async {
                 let result = &mut receiver.await;
-                assert!(matches!(result, Ok(42)));
+                assert_matches!(result, Ok(42));
             });
         });
 
@@ -99,7 +101,7 @@ fn drop_receive_unbiased_mt() {
         let receive_thread = thread::spawn(move || {
             block_on(async {
                 let result = &mut receiver.await;
-                assert!(matches!(result, Err(Disconnected)));
+                assert_matches!(result, Err(Disconnected));
             });
         });
 

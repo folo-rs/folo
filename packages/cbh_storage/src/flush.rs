@@ -2,6 +2,8 @@
 //! flush, so a failed flush is never silently dropped.
 
 use crate::StorageError;
+#[cfg(test)]
+use std::assert_matches;
 
 /// Finishes a mutating command by combining its `command` outcome with the
 /// result of the post-command cache-invalidation `flush`, giving a failed flush
@@ -97,8 +99,9 @@ mod tests {
     fn returns_the_command_error_when_the_flush_succeeds() {
         let error = finish_with_flush::<&str, StandInError>(Err(StandInError::Command), Ok(()))
             .expect_err("the command failed");
-        assert!(
-            matches!(error, StandInError::Command),
+        assert_matches!(
+            error,
+            StandInError::Command,
             "expected the command error, got {error:?}"
         );
     }

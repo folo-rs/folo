@@ -2,6 +2,8 @@
 
 #![cfg(not(miri))]
 
+#[cfg(test)]
+use std::assert_matches;
 use std::{fs, io};
 
 use cbh_config::{CloudStorageConfig, Config, load_config};
@@ -22,7 +24,7 @@ async fn reads_and_parses_config() {
 
     let config = load_config(&path, true).await.unwrap();
 
-    assert!(matches!(config.storage, Some(CloudStorageConfig::Azure(_))));
+    assert_matches!(config.storage, Some(CloudStorageConfig::Azure(_)));
     assert_eq!(config.project.id.as_deref(), Some("folo"));
 }
 

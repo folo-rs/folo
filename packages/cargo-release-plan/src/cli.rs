@@ -700,6 +700,7 @@ impl From<CliCheckFormat> for CheckFormat {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::assert_matches;
     use std::iter;
     use std::panic::{RefUnwindSafe, UnwindSafe};
     use std::path::Path;
@@ -776,12 +777,12 @@ mod tests {
 
     #[test]
     fn schema_query_and_history_arguments_preserve_distinct_inputs() {
-        assert!(matches!(
+        assert_matches!(
             Cli::from_args_os(["cargo-release-plan", "version"])
                 .unwrap()
                 .into_input(),
             RunInput::Version
-        ));
+        );
         let RunInput::Check {
             release_history,
             merge_target,
@@ -836,7 +837,7 @@ mod tests {
     #[test]
     fn cargo_plugin_marker_selects_the_internal_provider() {
         let cli = Cli::from_args_os(["cargo-release-plan", "--cargo-plugin"]).unwrap();
-        assert!(matches!(cli.into_input(), RunInput::CredentialProvider));
+        assert_matches!(cli.into_input(), RunInput::CredentialProvider);
     }
 
     #[test]
@@ -1163,8 +1164,8 @@ mod tests {
             if verbose {
                 args.push("--verbose");
             }
-            assert!(matches!(Cli::from_args_os(args).unwrap().into_input(),
-                RunInput::CheckPublishingIdentity { verbose: actual } if actual == verbose));
+            assert_matches!(Cli::from_args_os(args).unwrap().into_input(),
+                RunInput::CheckPublishingIdentity { verbose: actual } if actual == verbose);
         }
     }
 

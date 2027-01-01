@@ -1,5 +1,7 @@
 //! `dure resume`.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::fmt::Arguments;
 use std::io;
 
@@ -444,7 +446,7 @@ mod tests {
                 Trace::default(),
             )
             .unwrap();
-            assert!(matches!(outcome, Outcome::AppExit(0)));
+            assert_matches!(outcome, Outcome::AppExit(0));
         });
     }
 

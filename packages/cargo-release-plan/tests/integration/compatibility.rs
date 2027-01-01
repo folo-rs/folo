@@ -5,6 +5,8 @@
 
 #![cfg_attr(coverage_nightly, coverage(off))]
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::env::consts::EXE_SUFFIX;
 use std::fmt::Write as _;
@@ -74,7 +76,7 @@ fn compatibility_uses_caller_output_for_original_and_candidate_inputs() {
             verbose: false,
         })
         .unwrap();
-        assert!(matches!(result, RunOutcome::Check { passed: true, .. }));
+        assert_matches!(result, RunOutcome::Check { passed: true, .. });
         let outcome: Value =
             serde_json::from_slice(&fs::read(output.join("compatibility.json")).unwrap()).unwrap();
         assert_eq!(outcome.get("completed").unwrap(), true);
@@ -103,7 +105,7 @@ fn unchanged_workspace_needs_no_checker_or_registry_and_keeps_fresh_report() {
         verbose: false,
     })
     .unwrap();
-    assert!(matches!(result, RunOutcome::Check { passed: true, .. }));
+    assert_matches!(result, RunOutcome::Check { passed: true, .. });
     let evidence: Value =
         serde_json::from_slice(&fs::read(path.join("compatibility.json")).unwrap()).unwrap();
     assert_eq!(evidence.get("completed").unwrap(), true);
@@ -178,7 +180,7 @@ fn compatibility_reports_preserve_workspace_dependency_graphs() {
         ("prepared", Some(prepared.join("prepared.json")), None),
     ] {
         let evidence = output.path().join(label).join("compatibility");
-        assert!(matches!(
+        assert_matches!(
             run(&RunInput::CheckCompatibility {
                 manifest_path: fixture.manifest(),
                 prepared: prepared_path,
@@ -192,7 +194,7 @@ fn compatibility_reports_preserve_workspace_dependency_graphs() {
             })
             .unwrap(),
             RunOutcome::Check { passed: true, .. }
-        ));
+        );
         let report: Value =
             serde_json::from_slice(&fs::read(evidence.join("report.json")).unwrap()).unwrap();
         assert_eq!(report, expected);
@@ -554,10 +556,7 @@ fn prepared_check_reclassifies_bound_source_instead_of_trusting_adjacent_report(
         exclude_comparison: Vec::new(),
         verbose: true,
     };
-    assert!(matches!(
-        run(&input).unwrap(),
-        RunOutcome::Check { passed: true, .. }
-    ));
+    assert_matches!(run(&input).unwrap(), RunOutcome::Check { passed: true, .. });
     assert_eq!(fs::read(evidence.join("report.json")).unwrap(), expected);
     let outcome = read_outcome(&evidence);
     assert_eq!(outcome.get("completed").unwrap(), true);
@@ -655,10 +654,10 @@ fn preview_check_uses_final_source_and_rejects_drift_in_either_workspace() {
         verbose: true,
     };
     let original_manifest = fixture.read("packages/library/Cargo.toml");
-    assert!(matches!(
+    assert_matches!(
         run(&input(evidence.clone())).unwrap(),
         RunOutcome::Check { passed: true, .. }
-    ));
+    );
     assert_eq!(read_outcome(&evidence).get("completed").unwrap(), true);
     let report: Value =
         serde_json::from_slice(&fs::read(evidence.join("report.json")).unwrap()).unwrap();

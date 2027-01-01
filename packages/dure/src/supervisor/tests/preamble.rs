@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use std::assert_matches;
 #[test]
 fn output_produced_before_the_first_attach_reaches_that_client() {
     with_watchdog_phases("setting up the supervisor", |phase_reporter| {
@@ -30,10 +32,7 @@ fn output_produced_before_the_first_attach_reaches_that_client() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
 
         {
             let (lock, cvar) = &*exit;

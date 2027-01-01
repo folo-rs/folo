@@ -1,5 +1,7 @@
 //! External acquisition for metadata.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -213,7 +215,7 @@ fn path_acquisition_does_not_read_untracked_manifests() {
     resolve_installation_paths_with(&mut installation, &manifests, &tracked, |path| {
         fs::read_to_string(path)
     });
-    assert!(matches!(
+    assert_matches!(
         installation
             .patches
             .first()
@@ -223,7 +225,7 @@ fn path_acquisition_does_not_read_untracked_manifests() {
             .unwrap()
             .source,
         DependencySource::UnresolvedPath(_)
-    ));
+    );
 }
 
 fn path_installation() -> InstallationGraph {

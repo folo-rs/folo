@@ -1,5 +1,7 @@
 //! Native report-destination checks through the same parsed command surface as the CLI.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -375,13 +377,13 @@ async fn report_outputs_write_all_distinct_formats_and_create_parents() {
         ])
         .await
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         result,
         RunOutcome::Analyzed {
             outcome: AnalysisOutcome::NothingInScope,
             ..
         }
-    ));
+    );
     assert!(workspace.read("nested/report.md").unwrap().contains('#'));
     assert!(workspace.read("summary/report.md").unwrap().contains('#'));
     let json: Value = serde_json::from_str(&workspace.read("nested/report.json").unwrap()).unwrap();
@@ -412,13 +414,13 @@ async fn report_outputs_accept_mixed_existing_and_missing_destinations_in_either
             .await
             .unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             result,
             RunOutcome::Analyzed {
                 outcome: AnalysisOutcome::NothingInScope,
                 ..
             }
-        ));
+        );
         let report: Value = serde_json::from_str(&workspace.read(json).unwrap()).unwrap();
         assert_eq!(report["outcome"], "nothing_in_scope");
         assert_eq!(workspace.read(outcome).as_deref(), Some("nothing_in_scope"));

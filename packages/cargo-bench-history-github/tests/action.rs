@@ -6,6 +6,8 @@
     reason = "Tests mutate known JSON object fixtures; indexing identifies the intended field directly."
 )]
 
+#[cfg(windows)]
+use std::assert_matches;
 use std::env::consts::EXE_SUFFIX;
 use std::env::var_os;
 use std::ffi::OsString;
@@ -155,11 +157,11 @@ impl Fixture {
         let path = Path::new(path);
         assert!(path.is_absolute());
         #[cfg(windows)]
-        assert!(matches!(
+        assert_matches!(
             path.components().next(),
             Some(Component::Prefix(prefix))
                 if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(_, _))
-        ));
+        );
         assert!(path.is_file());
         let canonical = fs::canonicalize(path).unwrap();
         assert_eq!(fs::read(path).unwrap(), fs::read(&canonical).unwrap());

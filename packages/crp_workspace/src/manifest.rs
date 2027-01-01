@@ -1,5 +1,7 @@
 // Manifest parsing for versions, packaging rules, members, and pins.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
@@ -3059,10 +3061,10 @@ autoexamples = false
                 version: Version::new(0, 1, 0),
             }
         );
-        assert!(matches!(
+        assert_matches!(
             package.installation_dependencies,
             InstallationDependencies::Invalid(_)
-        ));
+        );
     }
 
     #[test]

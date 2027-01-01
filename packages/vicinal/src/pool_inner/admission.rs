@@ -321,6 +321,8 @@ impl PoolInner {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::assert_matches;
+    use std::fmt::{Debug, Formatter, Result as FmtResult};
     use std::panic::Location;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -436,6 +438,21 @@ mod tests {
         AdmissionDone(Result<AdmissionOutcome, SubmissionFailure>),
         ShutdownBlockedOnShard(usize),
         ShutdownDone,
+    }
+
+    impl Debug for ShutdownAdmissionEvent {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            match self {
+                Self::AdmissionHeld(index) => f.debug_tuple("AdmissionHeld").field(index).finish(),
+                Self::AdmissionDone(Ok(_)) => f.write_str("AdmissionDone(Ok(..))"),
+                Self::AdmissionDone(Err(_)) => f.write_str("AdmissionDone(Err(..))"),
+                Self::ShutdownBlockedOnShard(index) => f
+                    .debug_tuple("ShutdownBlockedOnShard")
+                    .field(index)
+                    .finish(),
+                Self::ShutdownDone => f.write_str("ShutdownDone"),
+            }
+        }
     }
 
     /// Reports early thread exit so the coordinator never waits for an absent fixture event.
@@ -575,7 +592,7 @@ mod tests {
                 };
                 assert_eq!(blocked_shard, shard_index);
                 assert!(inner.runtime.is_shutdown());
-                assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+                assert_matches!(events.try_recv(), Err(TryRecvError::Empty));
 
                 release_admission.release();
                 let mut admission_done = false;

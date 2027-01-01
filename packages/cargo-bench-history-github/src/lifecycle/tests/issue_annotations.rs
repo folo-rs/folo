@@ -1,4 +1,6 @@
 use futures::executor::block_on;
+#[cfg(test)]
+use std::assert_matches;
 
 use crate::github::fake::FakeGitHub;
 use crate::github::{Comparison, Issue};
@@ -48,7 +50,7 @@ fn persisted_annotation_is_replaced_without_rewriting_the_report() {
     assert_eq!(parsed.commit, sha('a'));
     let annotation = parsed.annotation.unwrap();
     assert_eq!(annotation.owner, incoming);
-    assert!(annotation.state == AnnotationState::Inconclusive);
+    assert_eq!(annotation.state, AnnotationState::Inconclusive);
     assert_eq!(after.body.matches(start).count(), 1);
     assert_eq!(after.body.matches(end).count(), 1);
     assert!(!after.body.contains("Superseded annotation"));
@@ -85,7 +87,7 @@ fn preflight_marks_clean_results_stale_without_changing_the_retained_verdict() {
     assert!(parsed.report.contains("No notable changes detected"));
     assert!(parsed.report.contains(&clean.summary));
     let annotation = parsed.annotation.unwrap();
-    assert!(matches!(annotation.state, AnnotationState::Preflight));
+    assert_matches!(annotation.state, AnnotationState::Preflight);
     assert_eq!(annotation.owner, pending);
     assert!(issue.open);
 }
@@ -126,7 +128,10 @@ fn inconclusive_retains_report_commit_and_staleness_and_replaces_one_annotation(
             .count(),
         1
     );
-    assert!(parsed.annotation.unwrap().state == AnnotationState::Inconclusive);
+    assert_eq!(
+        parsed.annotation.unwrap().state,
+        AnnotationState::Inconclusive
+    );
     assert_ne!(after.title, pending_body.title);
 }
 
@@ -155,7 +160,7 @@ fn inconclusive_without_preflight_qualifies_the_retained_report() {
     assert!(parsed.report.contains(&findings('a').summary));
     let annotation = parsed.annotation.unwrap();
     assert_eq!(annotation.owner, owner(2, 1, 'b'));
-    assert!(matches!(annotation.state, AnnotationState::Inconclusive));
+    assert_matches!(annotation.state, AnnotationState::Inconclusive);
 }
 
 #[test]

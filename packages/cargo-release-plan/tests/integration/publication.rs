@@ -2,6 +2,8 @@
 
 #![cfg_attr(coverage_nightly, coverage(off))]
 
+#[cfg(test)]
+use std::assert_matches;
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
 use std::io::Write as _;
@@ -43,22 +45,22 @@ fn publication_configuration_is_explicit_and_does_not_replace_version_checks() {
         config: configured.then(|| PathBuf::from(".cargo/release_plan.toml")),
         verbose: false,
     };
-    assert!(matches!(
+    assert_matches!(
         run(&input(true)).unwrap(),
         RunOutcome::Check { passed: true, .. }
-    ));
+    );
     fixture.write(".cargo/release_plan.toml", "not valid TOML");
     run(&input(true)).unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         run(&input(false)).unwrap(),
         RunOutcome::Check { passed: true, .. }
-    ));
+    );
     fixture.write(".cargo/release_plan.toml", configuration);
     fixture.write("packages/demo/src/lib.rs", "pub fn new_operation() {}\n");
-    assert!(matches!(
+    assert_matches!(
         run(&input(true)).unwrap(),
         RunOutcome::Check { passed: false, .. }
-    ));
+    );
 }
 
 #[test]
@@ -124,10 +126,7 @@ pkg-fmt = "zip"
         config: Some(PathBuf::from(".cargo/release_plan.toml")),
         verbose: true,
     };
-    assert!(matches!(
-        run(&input).unwrap(),
-        RunOutcome::Check { passed: true, .. }
-    ));
+    assert_matches!(run(&input).unwrap(), RunOutcome::Check { passed: true, .. });
     let manifest = fixture.read("packages/tool/Cargo.toml");
     fixture.write(
         "packages/tool/Cargo.toml",
@@ -555,10 +554,10 @@ fn empty_publication_phases_need_no_identity_and_never_overwrite_intent() {
                     verbose: false,
                 }
             };
-            assert!(matches!(
+            assert_matches!(
                 run(&input).unwrap(),
                 RunOutcome::Publication { passed: true, .. }
-            ));
+            );
             let report: Value = serde_json::from_slice(&fs::read(&outcome).unwrap()).unwrap();
             assert_eq!(report.get("complete").unwrap(), !dry_run);
             assert_eq!(report.get("dry_run").unwrap(), dry_run);
@@ -602,10 +601,10 @@ fn empty_publication_phases_need_no_identity_and_never_overwrite_intent() {
                 verbose: false,
             }
         };
-        assert!(matches!(
+        assert_matches!(
             run(&input).unwrap(),
             RunOutcome::Publication { passed: false, .. }
-        ));
+        );
         let report: Value = serde_json::from_slice(&fs::read(outcome).unwrap()).unwrap();
         assert_eq!(report.get("complete").unwrap(), false);
         assert_ne!(
@@ -1081,7 +1080,7 @@ fn nonempty_registry_intent_retains_unknown_package_states_when_source_is_invali
     run(&preparation(&fixture, publication.clone())).unwrap();
     fixture.write("packages/library/src/lib.rs", "pub fn changed() {}\n");
     let output = directory.path().join("registry.json");
-    assert!(matches!(
+    assert_matches!(
         run(&RunInput::PublishRegistry {
             publication,
             manifest_path: fixture.manifest(),
@@ -1091,7 +1090,7 @@ fn nonempty_registry_intent_retains_unknown_package_states_when_source_is_invali
         })
         .unwrap(),
         RunOutcome::Publication { passed: false, .. }
-    ));
+    );
     let result: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
     assert_eq!(result.pointer("/packages/0/state").unwrap(), "unknown");
     assert_eq!(result.get("complete").unwrap(), false);

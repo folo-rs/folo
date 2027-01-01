@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use std::assert_matches;
 #[test]
 fn steal_displaces_first_client() {
     with_watchdog_phases("setting up the supervisor", |phase_reporter| {
@@ -25,20 +27,17 @@ fn steal_displaces_first_client() {
         let first = transport.connect(&pipe, CONNECT_TIMEOUT).unwrap();
         transport.send(first, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the first attach acknowledgement");
-        assert!(matches!(
+        assert_matches!(
             transport.recv(first).unwrap(),
             Message::Attached { session_id: id } if id == started.session_id
-        ));
+        );
 
         let second = transport.connect(&pipe, CONNECT_TIMEOUT).unwrap();
         transport.send(second, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the second attach acknowledgement");
-        assert!(matches!(
-            transport.recv(second).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(second).unwrap(), Message::Attached { .. });
         phase_reporter.report("waiting for the displacement notice");
-        assert!(matches!(transport.recv(first).unwrap(), Message::Displaced));
+        assert_matches!(transport.recv(first).unwrap(), Message::Displaced);
 
         {
             let (lock, cvar) = &*exit;
@@ -78,10 +77,7 @@ fn final_output_arrives_before_the_exit_status() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
 
         // Withholding puts the bytes past the pump's reach, modelling output
         // still in flight when the app exits. Only an orderly shutdown can
@@ -153,10 +149,7 @@ fn an_output_read_failure_ends_the_session_without_reporting_success() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
 
         pty.fail_output(pty.only_pty());
         phase_reporter.report("waiting for the failed session to disconnect");
@@ -196,10 +189,7 @@ fn a_record_delete_failure_does_not_preempt_the_exit_status() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
         phase_reporter.report("waiting for the app exit status");
         assert_eq!(
             transport.recv(client).unwrap(),
@@ -291,10 +281,7 @@ fn an_app_that_exits_before_anyone_attaches_still_reports_its_status() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
         phase_reporter.report("waiting for the app exit status");
         assert_eq!(
             transport.recv(client).unwrap(),
@@ -344,10 +331,7 @@ fn a_stalled_attached_flag_does_not_delay_the_exit_status() {
             .unwrap();
         transport.send(client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
 
         phase_reporter.report("waiting for the attached-flag publication to stall");
         store.wait_for_stalled_publish();

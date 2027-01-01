@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::{fs, io};
@@ -481,7 +483,7 @@ async fn collect_criterion_stores_results() {
         .with_bench(&["--criterion", "grp|capture|now=26.9@0.5/26.4:27.4"]);
 
     let outcome = workspace.drive(&["collect"]).await.unwrap();
-    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert_matches!(outcome, RunOutcome::Completed { .. });
 
     let (key, set) = workspace.single_object();
     // Criterion is machine-keyed: it partitions by the host triple and the
@@ -556,7 +558,7 @@ async fn collect_alloc_tracker_stores_results() {
         .with_bench(&["--alloc-tracker", "allocate_vec=200/2"]);
 
     let outcome = workspace.drive(&["collect"]).await.unwrap();
-    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert_matches!(outcome, RunOutcome::Completed { .. });
 
     let (key, set) = workspace.single_object();
     assert!(key.contains("/alloc_tracker/"), "{key}");
@@ -802,7 +804,7 @@ async fn collect_uses_explicit_config_path() {
         .drive(&["collect", "--config", "config/bench.toml"])
         .await
         .unwrap();
-    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert_matches!(outcome, RunOutcome::Completed { .. });
     assert_eq!(workspace.stored_objects().len(), 1);
 }
 

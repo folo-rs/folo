@@ -806,9 +806,9 @@ impl ParkBlock {
         // publication, so a broadcast either claims the bit or is visible in the worker's exit
         // poll.
         let mut mask = self.sleeping_mask.swap(0, Ordering::SeqCst);
-        while mask != 0 {
-            let bit_idx = usize::try_from(mask.trailing_zeros())
-                .expect("the sleeping bit position fits in a slot index");
+        while let Some(bit) = mask.lowest_one() {
+            let bit_idx =
+                usize::try_from(bit).expect("the sleeping bit position fits in a slot index");
             mask &= mask.wrapping_sub(1);
             self.slots
                 .get(bit_idx)
@@ -897,6 +897,7 @@ pub(crate) struct ParkSlot<'a> {
 }
 
 /// Reports why a worker left its parking path.
+#[derive(Debug)]
 pub(crate) enum ParkOutcome {
     /// The worker must leave its loop because the group is terminal.
     Shutdown,
@@ -1492,8 +1493,8 @@ impl WorkerGroupState {
         let mut urgent_mask = self.urgent_non_empty.load(Ordering::Acquire);
         let mut len: usize = 0;
 
-        while regular_mask != 0 {
-            let index = regular_mask.trailing_zeros() as usize;
+        while let Some(bit) = regular_mask.lowest_one() {
+            let index = bit as usize;
             let previous = regular_mask;
             regular_mask &= regular_mask.wrapping_sub(1);
             debug_assert!(regular_mask < previous);
@@ -1502,8 +1503,8 @@ impl WorkerGroupState {
                 .expect("queue allocations coexist in one addressable process space");
         }
 
-        while urgent_mask != 0 {
-            let index = urgent_mask.trailing_zeros() as usize;
+        while let Some(bit) = urgent_mask.lowest_one() {
+            let index = bit as usize;
             let previous = urgent_mask;
             urgent_mask &= urgent_mask.wrapping_sub(1);
             debug_assert!(urgent_mask < previous);
@@ -1836,6 +1837,7 @@ impl<T> DerefMut for CachePadded<T> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::assert_matches;
     use std::cell::Cell;
     use std::fmt::{Display, Formatter, Result as FmtResult};
     use std::marker::PhantomPinned;
@@ -2847,7 +2849,7 @@ mod tests {
                             let mut cursor = ShardScanCursor::new(worker);
                             loop {
                                 let outcome = slot.park_until_event(0);
-                                assert!(matches!(outcome, ParkOutcome::CheckWork));
+                                assert_matches!(outcome, ParkOutcome::CheckWork);
                                 if execute_next(&state, &mut cursor, group_id, &runtime) {
                                     break;
                                 }
@@ -2855,11 +2857,11 @@ mod tests {
                             completed_sender.send(()).unwrap();
 
                             let outcome = slot.park_until_event(0);
-                            assert!(matches!(outcome, ParkOutcome::CheckWork));
+                            assert_matches!(outcome, ParkOutcome::CheckWork);
                             updated_sender.send(()).unwrap();
 
                             let outcome = slot.park_until_event(1);
-                            assert!(matches!(outcome, ParkOutcome::Shutdown));
+                            assert_matches!(outcome, ParkOutcome::Shutdown);
                             shutdown_sender.send(()).unwrap();
                         }
                     });
@@ -2972,10 +2974,10 @@ mod tests {
                     move || {
                         let slot = state.register_park_slot();
                         let mut cursor = ShardScanCursor::new(0);
-                        assert!(matches!(slot.park_until_event(0), ParkOutcome::CheckWork));
+                        assert_matches!(slot.park_until_event(0), ParkOutcome::CheckWork);
                         drop(state.pop(&mut cursor).unwrap());
                         woke_sender.send(()).unwrap();
-                        assert!(matches!(slot.park_until_event(0), ParkOutcome::Shutdown));
+                        assert_matches!(slot.park_until_event(0), ParkOutcome::Shutdown);
                         stopped_sender.send(()).unwrap();
                     }
                 });
@@ -3021,7 +3023,7 @@ mod tests {
                         let state = Arc::clone(&state);
                         move || {
                             let slot = state.register_park_slot();
-                            assert!(matches!(slot.park_until_event(0), ParkOutcome::CheckWork));
+                            assert_matches!(slot.park_until_event(0), ParkOutcome::CheckWork);
                             let mut cursor = ShardScanCursor::new(0);
                             drop(state.pop(&mut cursor).unwrap());
                             woke_sender.send(()).unwrap();
@@ -3057,7 +3059,7 @@ mod tests {
                 });
 
             assert!(indexed_blocks_before_tail_are_empty);
-            assert!(matches!(sleeping_mask, Some(mask) if mask != 0));
+            assert_matches!(sleeping_mask, Some(mask) if mask != 0);
             assert_eq!(remaining_sleeping_mask, Some(0));
             assert!(state.test_queue_is_empty());
         });
@@ -3271,10 +3273,7 @@ mod tests {
         state.test_push(0, test_task(), false);
         let park_slot = state.register_park_slot();
 
-        assert!(matches!(
-            park_slot.park_until_event(0),
-            ParkOutcome::CheckWork
-        ));
+        assert_matches!(park_slot.park_until_event(0), ParkOutcome::CheckWork);
         assert_eq!(
             park_slot.block.sleeping_mask.load(Ordering::Relaxed),
             0,
@@ -3313,18 +3312,18 @@ mod tests {
                         let slot = state.register_park_slot();
                         let mut cursor = ShardScanCursor::new(0);
 
-                        assert!(matches!(slot.park_until_event(0), ParkOutcome::CheckWork));
+                        assert_matches!(slot.park_until_event(0), ParkOutcome::CheckWork);
                         assert!(execute_next(&state, &mut cursor, group_id, &runtime));
                         completed_sender.send(()).unwrap();
 
-                        assert!(matches!(slot.park_until_event(0), ParkOutcome::CheckWork));
+                        assert_matches!(slot.park_until_event(0), ParkOutcome::CheckWork);
                         updated_sender.send(()).unwrap();
 
-                        assert!(matches!(slot.park_until_event(1), ParkOutcome::CheckWork));
+                        assert_matches!(slot.park_until_event(1), ParkOutcome::CheckWork);
                         assert!(execute_next(&state, &mut cursor, group_id, &runtime));
                         completed_sender.send(()).unwrap();
 
-                        assert!(matches!(slot.park_until_event(1), ParkOutcome::Shutdown));
+                        assert_matches!(slot.park_until_event(1), ParkOutcome::Shutdown);
                     }
                 });
 
@@ -3493,7 +3492,7 @@ mod tests {
                 (sleeping_mask, remaining_sleeping_mask)
             });
 
-            assert!(matches!(sleeping_mask, Some(mask) if mask != 0));
+            assert_matches!(sleeping_mask, Some(mask) if mask != 0);
             assert_eq!(remaining_sleeping_mask, Some(0));
             assert!(state.test_queue_is_empty());
         });
@@ -3551,10 +3550,10 @@ mod tests {
                             let park_slot = state.register_park_slot();
                             let mut cursor = ShardScanCursor::new(worker_index);
                             let revision = state.update_revision.load(Ordering::Acquire);
-                            assert!(matches!(
+                            assert_matches!(
                                 park_slot.park_until_event(revision),
                                 ParkOutcome::CheckWork | ParkOutcome::Shutdown
-                            ));
+                            );
                             while execute_next(&state, &mut cursor, group_id, &runtime) {}
                         });
                     }
@@ -3659,16 +3658,10 @@ mod tests {
                         let _abort_on_exit = AbortParkGateOnWorkerExit(&gate);
                         let park_slot = state.register_park_slot();
                         let mut cursor = ShardScanCursor::new(0);
-                        assert!(matches!(
-                            park_slot.park_until_event(0),
-                            ParkOutcome::CheckWork
-                        ));
+                        assert_matches!(park_slot.park_until_event(0), ParkOutcome::CheckWork);
                         woke_sender.send(()).unwrap();
                         release.recv().unwrap();
-                        assert!(matches!(
-                            park_slot.park_until_event(1),
-                            ParkOutcome::CheckWork
-                        ));
+                        assert_matches!(park_slot.park_until_event(1), ParkOutcome::CheckWork);
                         drop(state.pop(&mut cursor).unwrap());
                     }
                 });

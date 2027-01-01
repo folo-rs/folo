@@ -10,6 +10,8 @@
 //! collection platforms completed; workflow orchestration supplies that separate evidence.
 
 use cbh_detect::{SeriesCensus, UnjudgedReason};
+#[cfg(test)]
+use std::assert_matches;
 
 /// The machine-readable outcome of a successful analysis.
 ///
@@ -568,11 +570,9 @@ mod tests {
                 .into_iter()
                 .find_map(|sentence| parse_ratio(&sentence))
             else {
-                assert!(
-                    matches!(
-                        expected,
-                        CoverageState::NoSeries | CoverageState::NothingInScope
-                    ),
+                assert_matches!(
+                    expected,
+                    CoverageState::NoSeries | CoverageState::NothingInScope,
                     "{name}: a state over an in-scope suite states its ratio"
                 );
                 continue;

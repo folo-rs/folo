@@ -239,9 +239,8 @@ impl VacancyMapSlice<'_> {
                 end_index_in_block_exclusive.wrapping_sub(1),
             );
 
-            if masked_block != 0 {
-                // There must be at least one bit set in this masked block.
-                let one_index_in_block = masked_block.trailing_zeros() as usize;
+            if let Some(index) = masked_block.lowest_one() {
+                let one_index_in_block = index as usize;
 
                 // Calculate absolute position of the found bit in the entire map.
                 // This will never wrap because that would imply the bit was found outside the map.

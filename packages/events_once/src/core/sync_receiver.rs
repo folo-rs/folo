@@ -1,4 +1,6 @@
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -348,10 +350,7 @@ mod tests {
 
                 if let Some(receiver) = pending_receiver {
                     // The sender has finished, so disconnection must now be visible.
-                    assert!(matches!(
-                        receiver.into_value(),
-                        Err(IntoValueError::Disconnected)
-                    ));
+                    assert_matches!(receiver.into_value(), Err(IntoValueError::Disconnected));
                 }
             });
         });

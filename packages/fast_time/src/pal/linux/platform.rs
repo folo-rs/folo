@@ -1,5 +1,7 @@
 use crate::pal::linux::BindingsFacade;
 use crate::pal::{Platform, TimeSourceImpl};
+#[cfg(test)]
+use std::assert_matches;
 
 /// Singleton instance of `BuildTargetPlatform`, used by public API types
 /// to hook up to the correct PAL implementation.
@@ -40,6 +42,6 @@ mod tests {
         let bindings = black_box(BindingsFacade::real());
         let platform = black_box(BuildTargetPlatform::new(bindings));
 
-        assert!(matches!(platform.bindings, BindingsFacade::Real(_)));
+        assert_matches!(platform.bindings, BindingsFacade::Real(_));
     }
 }

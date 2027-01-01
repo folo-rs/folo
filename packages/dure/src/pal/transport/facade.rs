@@ -1,6 +1,8 @@
 //! Facade over transport PAL implementations.
 
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::fmt;
 use std::time::Duration;
 
@@ -149,10 +151,10 @@ mod tests {
 
     #[test]
     fn target_constructor_executes_at_runtime() {
-        assert!(matches!(
+        assert_matches!(
             black_box(TransportFacade::target()),
             TransportFacade::Target(_)
-        ));
+        );
     }
 
     #[test]
