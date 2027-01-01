@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 use std::num::NonZero;
 use std::path::PathBuf;
 
@@ -415,7 +417,7 @@ mod tests {
         assert_eq!(cli.repository().unwrap().to_string(), "folo-rs/folo");
         assert_eq!(cli.instance().as_str(), "project");
         assert!(cli.verbose());
-        assert!(matches!(cli.into_command(), Command::Alert { .. }));
+        assert_matches!(cli.into_command(), Command::Alert { .. });
     }
 
     #[test]

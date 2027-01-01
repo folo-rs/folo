@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use super::*;
 /// Client behavior that rejects a provisional startup transaction.
 enum RejectedStartup {
@@ -27,10 +30,10 @@ fn assert_rejected_startup_rolls_back(rejection: RejectedStartup) {
         phase_reporter.report("waiting for the supervisor startup connection");
         let startup_conn = transport.accept(startup).unwrap();
         phase_reporter.report("waiting for the supervisor startup response");
-        assert!(matches!(
+        assert_matches!(
             transport.recv(startup_conn).unwrap(),
             Message::StartupOk { .. }
-        ));
+        );
         let records = store.list().unwrap();
         let [record] = records.as_slice() else {
             panic!("expected exactly one record");

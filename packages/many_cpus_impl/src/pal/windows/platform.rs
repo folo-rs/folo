@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 use std::hint::black_box;
 use std::mem::offset_of;
 use std::num::NonZero;
@@ -927,7 +929,7 @@ mod tests {
         );
         let platform = black_box(BuildTargetPlatform::new(bindings));
 
-        assert!(matches!(platform.bindings, BindingsFacade::Target(_)));
+        assert_matches!(platform.bindings, BindingsFacade::Target(_));
     }
 
     #[test]

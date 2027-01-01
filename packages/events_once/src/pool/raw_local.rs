@@ -1,4 +1,6 @@
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 #[cfg(debug_assertions)]
 use std::backtrace::Backtrace;
 use std::cell::UnsafeCell;
@@ -339,7 +341,7 @@ mod tests {
             let mut cx = task::Context::from_waker(Waker::noop());
 
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+            assert_matches!(poll_result, Poll::Ready(Ok(42)));
         }
 
         assert!(pool.is_empty());
@@ -363,7 +365,7 @@ mod tests {
             let mut cx = task::Context::from_waker(Waker::noop());
 
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+            assert_matches!(poll_result, Poll::Ready(Ok(42)));
         }
 
         assert!(pool.is_empty());
@@ -390,7 +392,7 @@ mod tests {
                 let mut cx = task::Context::from_waker(Waker::noop());
 
                 let poll_result = receiver.as_mut().poll(&mut cx);
-                assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+                assert_matches!(poll_result, Poll::Ready(Ok(42)));
             }
         }
     }
@@ -416,7 +418,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+        assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
     }
 
     #[test]
@@ -430,12 +432,12 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Pending));
+        assert_matches!(poll_result, Poll::Pending);
 
         drop(sender);
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+        assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
     }
 
     #[test]
@@ -449,7 +451,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Pending));
+        assert_matches!(poll_result, Poll::Pending);
 
         drop(receiver);
 
@@ -467,7 +469,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Pending));
+        assert_matches!(poll_result, Poll::Pending);
 
         drop(receiver);
         drop(sender);
@@ -484,7 +486,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Pending));
+        assert_matches!(poll_result, Poll::Pending);
 
         drop(sender);
         drop(receiver);
@@ -529,7 +531,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+        assert_matches!(poll_result, Poll::Ready(Ok(42)));
     }
 
     #[test]
@@ -549,7 +551,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+        assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
     }
 
     #[test]
@@ -565,7 +567,7 @@ mod tests {
 
         sender.send(42);
 
-        assert!(matches!(receiver.into_value(), Ok(42)));
+        assert_matches!(receiver.into_value(), Ok(42));
     }
 
     #[test]
@@ -581,10 +583,7 @@ mod tests {
 
         let mut cx = task::Context::from_waker(Waker::noop());
 
-        assert!(matches!(
-            receiver.as_mut().poll(&mut cx),
-            Poll::Ready(Ok(42))
-        ));
+        assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
 
         _ = receiver.as_mut().poll(&mut cx);
     }
@@ -602,10 +601,7 @@ mod tests {
 
         let mut cx = task::Context::from_waker(Waker::noop());
 
-        assert!(matches!(
-            receiver.as_mut().poll(&mut cx),
-            Poll::Ready(Ok(42))
-        ));
+        assert_matches!(receiver.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
 
         _ = receiver.is_ready();
     }
@@ -664,7 +660,7 @@ mod tests {
         let mut cx = task::Context::from_waker(Waker::noop());
 
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+        assert_matches!(poll_result, Poll::Ready(Ok(42)));
     }
 
     #[cfg(debug_assertions)]

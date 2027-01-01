@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use super::*;
 
 #[test]
@@ -54,10 +57,7 @@ fn a_stalled_attach_acknowledgement_does_not_hold_up_the_attach() {
 
         transport.resume(supervisor);
         phase_reporter.report("waiting for the attach acknowledgement");
-        assert!(matches!(
-            transport.recv(client).unwrap(),
-            Message::Attached { .. }
-        ));
+        assert_matches!(transport.recv(client).unwrap(), Message::Attached { .. });
 
         transport
             .send(
@@ -113,10 +113,10 @@ fn a_stalled_detach_update_does_not_block_or_overwrite_a_steal() {
         });
         transport.send(first_client, &ORDINARY_ATTACH).unwrap();
         phase_reporter.report("waiting for the first attach acknowledgement");
-        assert!(matches!(
+        assert_matches!(
             transport.recv(first_client).unwrap(),
             Message::Attached { .. }
-        ));
+        );
         phase_reporter.report("waiting for the first attached-flag update");
         assert!(updated_rx.recv().unwrap());
 
@@ -134,10 +134,10 @@ fn a_stalled_detach_update_does_not_block_or_overwrite_a_steal() {
         // Store I/O is wedged. Receiving this proves nothing on the attach
         // path waits for it.
         phase_reporter.report("waiting for the stealing attach acknowledgement");
-        assert!(matches!(
+        assert_matches!(
             transport.recv(second_client).unwrap(),
             Message::Attached { .. }
-        ));
+        );
 
         store.resume_publishes();
         phase_reporter.report("waiting for the stalled detach and newer attach updates");
@@ -374,10 +374,10 @@ fn output_is_relayed_to_the_installed_client() {
     outbox.finish();
     outbox.wait_for_writer();
 
-    assert!(matches!(
+    assert_matches!(
         transport.recv(client).unwrap(),
         Message::Output(bytes) if bytes == b"out",
-    ));
+    );
 }
 
 #[test]

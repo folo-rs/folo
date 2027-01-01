@@ -1,5 +1,6 @@
 //! Pool-level task observer integration coverage.
 
+use std::assert_matches;
 use std::future::Future;
 use std::hint::black_box;
 use std::mem::size_of;
@@ -587,16 +588,16 @@ fn lifecycle_events_follow_pool_and_worker_transitions() {
             .build()
             .unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             events.lock().unwrap().as_slice(),
             [
                 RecordedLifecycle::GroupAdded(_),
                 RecordedLifecycle::WorkerJoined(_)
             ]
-        ));
+        );
         block_on(pool.scheduler().spawn(|| ())).unwrap();
         drop(pool);
-        assert!(matches!(
+        assert_matches!(
             events.lock().unwrap().as_slice(),
             [
                 RecordedLifecycle::GroupAdded(_),
@@ -604,7 +605,7 @@ fn lifecycle_events_follow_pool_and_worker_transitions() {
                 RecordedLifecycle::WorkerLeft(_),
                 RecordedLifecycle::PoolStopped
             ]
-        ));
+        );
     });
 }
 

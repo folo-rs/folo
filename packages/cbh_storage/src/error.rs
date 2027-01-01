@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
 
@@ -276,7 +278,7 @@ mod tests {
         let leaf = error.find_source::<ObjectNotFoundError>().unwrap();
         assert_eq!(leaf.key, "v1/x");
         assert!(error.find_source::<io::Error>().is_some());
-        assert!(matches!(error.decision, StorageErrorDecision::NotFound));
+        assert_matches!(error.decision, StorageErrorDecision::NotFound);
     }
 
     #[test]
@@ -287,10 +289,10 @@ mod tests {
         assert_eq!(error.already_existing_key(), Some("v1/dup"));
         let leaf = error.find_source::<ObjectAlreadyExistsError>().unwrap();
         assert_eq!(leaf.key, "v1/dup");
-        assert!(matches!(
+        assert_matches!(
             error.decision,
             StorageErrorDecision::AlreadyExists { ref key } if key == "v1/dup"
-        ));
+        );
     }
 
     #[test]
@@ -304,14 +306,14 @@ mod tests {
         let leaf = error.find_source::<ReadLocalObjectError>().unwrap();
         assert_eq!(leaf.path, path);
         assert!(error.find_source::<io::Error>().is_some());
-        assert!(matches!(error.decision, StorageErrorDecision::Other));
+        assert_matches!(error.decision, StorageErrorDecision::Other);
     }
 
     #[test]
     fn invalid_key_is_an_other_decision_with_a_typed_leaf() {
         let error: StorageError = InvalidStorageKeyError::new("v1/../escape".to_owned()).into();
 
-        assert!(matches!(error.decision, StorageErrorDecision::Other));
+        assert_matches!(error.decision, StorageErrorDecision::Other);
         let leaf = error.find_source::<InvalidStorageKeyError>().unwrap();
         assert_eq!(leaf.key, "v1/../escape");
     }
@@ -321,7 +323,7 @@ mod tests {
         let error: StorageError =
             StorageConfigurationError::new("both backends selected".to_owned()).into();
 
-        assert!(matches!(error.decision, StorageErrorDecision::Other));
+        assert_matches!(error.decision, StorageErrorDecision::Other);
         assert!(error.find_source::<StorageConfigurationError>().is_some());
     }
 }

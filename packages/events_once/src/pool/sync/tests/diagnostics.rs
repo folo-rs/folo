@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use super::*;
 
 #[cfg(debug_assertions)]
@@ -85,7 +88,7 @@ fn default_creates_functional_pool() {
     let mut cx = task::Context::from_waker(Waker::noop());
 
     let poll_result = receiver.as_mut().poll(&mut cx);
-    assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+    assert_matches!(poll_result, Poll::Ready(Ok(42)));
 }
 
 #[cfg(debug_assertions)]

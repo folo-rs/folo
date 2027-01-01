@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use futures::executor::block_on;
 use serde_json::{Value, json};
 
@@ -203,82 +206,82 @@ fn dispatch_input(input: &Value) -> Command {
 
 #[test]
 fn comment_findings_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("comment", "findings"),
         Command::PublishCommentFindings(_)
-    ));
+    );
 }
 
 #[test]
 fn comment_clean_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("comment", "clean"),
         Command::PublishCommentClean(_)
-    ));
+    );
 }
 
 #[test]
 fn comment_preflight_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("comment", "preflight"),
         Command::PublishCommentPreflight { .. }
-    ));
+    );
 }
 
 #[test]
 fn comment_inconclusive_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("comment", "inconclusive"),
         Command::PublishCommentInconclusive { .. }
-    ));
+    );
 }
 
 #[test]
 fn comment_failed_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("comment", "failed"),
         Command::PublishCommentFailed { .. }
-    ));
+    );
 }
 
 #[test]
 fn issue_findings_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("issue", "findings"),
         Command::PublishIssueFindings(_)
-    ));
+    );
 }
 
 #[test]
 fn issue_clean_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("issue", "clean"),
         Command::PublishIssueClean(_)
-    ));
+    );
 }
 
 #[test]
 fn issue_preflight_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("issue", "preflight"),
         Command::PublishIssuePreflight(_)
-    ));
+    );
 }
 
 #[test]
 fn issue_inconclusive_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("issue", "inconclusive"),
         Command::PublishIssueInconclusive(_)
-    ));
+    );
 }
 
 #[test]
 fn issue_failed_dispatch() {
-    assert!(matches!(
+    assert_matches!(
         lifecycle_command("issue", "failed"),
         Command::PublishIssueFailed(_)
-    ));
+    );
 }
 
 #[test]

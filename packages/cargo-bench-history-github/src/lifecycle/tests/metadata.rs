@@ -247,7 +247,7 @@ fn inconclusive_annotation_retains_its_single_opaque_encoding() {
     assert_eq!(parsed.report, body);
     assert_eq!(parsed.commit, report.owner.head);
     let annotation = parsed.annotation.unwrap();
-    assert!(annotation.state == AnnotationState::Inconclusive);
+    assert_eq!(annotation.state, AnnotationState::Inconclusive);
     assert_eq!(annotation.owner, pending);
 
     let alternate = annotate(

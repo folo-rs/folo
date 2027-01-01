@@ -1,5 +1,7 @@
 //! Released-content acquisition tests without full Cargo workspace classification.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::slice;
 
 use crp_workspace::git::testing::tree_entry;
@@ -312,8 +314,7 @@ fn check_acquired_diff(old_present: bool, new_present: bool) {
                         (true, false) => "deleted",
                         _ => "modified",
                     };
-                    assert!(
-                        matches!(changes.first().unwrap(), ChangedItem::Package { path, change } if path == "file" && change == kind)
+                    assert_matches!(changes.first().unwrap(), ChangedItem::Package { path, change } if path == "file" && change == kind
                     );
                 } else {
                     assert_eq!(patch, "");

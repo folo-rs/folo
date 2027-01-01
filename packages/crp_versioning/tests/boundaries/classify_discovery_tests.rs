@@ -1,5 +1,7 @@
 //! External acquisition for classify.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
@@ -459,10 +461,10 @@ fn brace_include_patterns_keep_possible_directory_link_roots() {
     };
     let (changed, _, _, _) = diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         changed.as_slice(),
         [ChangedItem::Package { path, .. }] if path == "tests/alias/file.json"
-    ));
+    );
 }
 
 #[test]
@@ -596,10 +598,10 @@ fn unanchored_directory_includes_keep_nested_link_roots() {
     };
     let (changed, _, _, _) = diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         changed.as_slice(),
         [ChangedItem::Package { path, .. }] if path == "tests/fixtures/data.json"
-    ));
+    );
 }
 
 #[test]
@@ -627,10 +629,10 @@ fn unanchored_directory_includes_can_match_only_below_the_alias() {
     };
     let (changed, _, _, _) = diff_package(&fixture.repo(), "pkg", "HEAD", &side, &side).unwrap();
 
-    assert!(matches!(
+    assert_matches!(
         changed.as_slice(),
         [ChangedItem::Package { path, .. }] if path == "alias/fixtures/data.json"
-    ));
+    );
 }
 
 #[test]

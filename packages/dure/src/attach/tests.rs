@@ -1,5 +1,7 @@
 //! Attach and relay scenarios driven through mock PAL implementations.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -384,7 +386,7 @@ fn matching_attached_then_app_exit_is_success() {
         _ = transport.send(conn, &Message::AppExited { status: 3 });
     })
     .unwrap();
-    assert!(matches!(outcome, Outcome::AppExit(3)));
+    assert_matches!(outcome, Outcome::AppExit(3));
 }
 
 #[test]
@@ -517,7 +519,7 @@ fn a_console_that_cannot_be_handed_back_still_forwards_the_app_status() {
     .unwrap();
     // The app ran and said what it did; that status is the command's result
     // whatever happened to the console afterwards.
-    assert!(matches!(outcome, Outcome::AppExit(7)));
+    assert_matches!(outcome, Outcome::AppExit(7));
 }
 
 #[test]
@@ -551,7 +553,7 @@ fn the_console_can_be_taken_over_again_after_a_relay() {
             _ = transport.send(conn, &Message::AppExited { status });
         })
         .unwrap();
-        assert!(matches!(outcome, Outcome::AppExit(exited) if exited == status));
+        assert_matches!(outcome, Outcome::AppExit(exited) if exited == status);
     }
 }
 
@@ -562,14 +564,14 @@ fn console_input_is_forwarded_to_the_supervisor() {
         ..TestConsole::new()
     };
     let outcome = attach_to_scripted_supervisor(console, |transport, conn| {
-        assert!(matches!(
+        assert_matches!(
             transport.recv(conn),
             Ok(Message::Input(bytes)) if bytes == b"hi"
-        ));
+        );
         _ = transport.send(conn, &Message::AppExited { status: 0 });
     })
     .unwrap();
-    assert!(matches!(outcome, Outcome::AppExit(0)));
+    assert_matches!(outcome, Outcome::AppExit(0));
 }
 
 #[test]
@@ -583,10 +585,10 @@ fn a_changed_console_size_is_forwarded_to_the_supervisor() {
     poll_size_once(&transport, &console, client, &mut last_size).unwrap();
 
     assert_eq!(last_size, changed);
-    assert!(matches!(
+    assert_matches!(
         transport.recv_timeout(supervisor, Duration::ZERO),
         Ok(Message::Resize { size }) if size == changed
-    ));
+    );
 }
 
 #[test]
@@ -600,10 +602,10 @@ fn an_unchanged_console_size_is_not_forwarded() {
 
     assert_eq!(last_size, SAMPLE_SIZE);
     transport.expire_next_recv("poll");
-    assert!(matches!(
+    assert_matches!(
         transport.recv_timeout(supervisor, Duration::ZERO),
         Err(error) if error.kind() == PalErrorKind::Timeout
-    ));
+    );
 }
 
 #[test]
@@ -620,10 +622,10 @@ fn a_console_size_read_failure_is_returned() {
     assert!(result.is_err());
     assert_eq!(last_size, SAMPLE_SIZE);
     transport.expire_next_recv("poll");
-    assert!(matches!(
+    assert_matches!(
         transport.recv_timeout(supervisor, Duration::ZERO),
         Err(error) if error.kind() == PalErrorKind::Timeout
-    ));
+    );
 }
 
 #[test]
@@ -694,7 +696,7 @@ fn console_input_cancellation_failure_does_not_replace_the_app_status() {
         _ = transport.send(conn, &Message::AppExited { status: 7 });
     })
     .unwrap();
-    assert!(matches!(outcome, Outcome::AppExit(7)));
+    assert_matches!(outcome, Outcome::AppExit(7));
 }
 
 #[test]

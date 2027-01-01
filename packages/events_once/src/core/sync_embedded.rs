@@ -1,4 +1,6 @@
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::mem::MaybeUninit;
@@ -116,6 +118,6 @@ mod tests {
 
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let poll_result = receiver.as_mut().poll(&mut cx);
-        assert!(matches!(poll_result, std::task::Poll::Ready(Ok(42))));
+        assert_matches!(poll_result, std::task::Poll::Ready(Ok(42)));
     }
 }

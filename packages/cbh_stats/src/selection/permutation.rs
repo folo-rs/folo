@@ -20,6 +20,7 @@ const BALANCED_GROUP_ORDER: usize = 259_200;
 /// When every distinct ordering of the tied rank multiset fits the budget, the full
 /// orbit gives maximum resolution. Otherwise a complete finite subgroup keeps work
 /// bounded without replacing exact randomization by a sample.
+#[derive(Debug)]
 pub(crate) enum PermutationOrbit {
     Distinct { current: Vec<usize>, order: usize },
     Subgroup(PermutationGroup),
@@ -30,6 +31,7 @@ pub(crate) enum PermutationOrbit {
 /// Each factor contributes a symmetric group over one mixed-radix coordinate.
 /// Their direct product acts on evenly distributed series positions, so every
 /// group element is enumerated exactly once and the identity is included.
+#[derive(Debug)]
 pub(crate) struct PermutationGroup {
     coordinates: Vec<Vec<usize>>,
     positions: Vec<usize>,
@@ -42,12 +44,14 @@ pub(crate) struct PermutationGroup {
 ///
 /// The action is `A6 × S6` over disjoint, scattered position sets. It supplies a
 /// large exact orbit while moving every position of the shortest crowded fixtures.
+#[derive(Debug)]
 struct DisjointGroup {
     coordinates: Vec<Coordinate>,
     positions: Vec<usize>,
 }
 
 /// One independently enumerated coordinate of a disjoint permutation group.
+#[derive(Debug)]
 struct Coordinate {
     values: Vec<usize>,
     alternating_only: bool,
@@ -525,6 +529,8 @@ fn is_even_permutation(values: &[usize]) -> bool {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[cfg(test)]
+    use std::assert_matches;
     use std::collections::{HashMap, HashSet};
 
     use super::*;
@@ -604,7 +610,7 @@ mod tests {
     fn oversized_distinct_orbit_uses_the_bounded_subgroup() {
         let sorted: Vec<usize> = (0..10).collect();
         let orbit = PermutationOrbit::new(sorted.clone(), sorted.len(), 600);
-        assert!(matches!(orbit, PermutationOrbit::Subgroup(_)));
+        assert_matches!(orbit, PermutationOrbit::Subgroup(_));
         assert_eq!(orbit.order(), 240);
     }
 

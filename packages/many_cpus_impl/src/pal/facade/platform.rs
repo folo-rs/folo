@@ -220,6 +220,8 @@ impl Debug for PlatformFacade {
 #[cfg(all(test, windows, not(miri)))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -228,7 +230,7 @@ mod tests {
             true, true, true, true,
         ]));
 
-        assert!(matches!(platform, PlatformFacade::Target(_)));
+        assert_matches!(platform, PlatformFacade::Target(_));
     }
 
     #[test]
@@ -241,7 +243,7 @@ mod tests {
         ] {
             let platform = PlatformFacade::from_windows_capabilities(capabilities);
 
-            assert!(matches!(platform, PlatformFacade::ExplicitFallback(_)));
+            assert_matches!(platform, PlatformFacade::ExplicitFallback(_));
         }
     }
 

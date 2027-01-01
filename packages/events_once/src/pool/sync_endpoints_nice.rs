@@ -6,6 +6,8 @@
 //! "`#[inline]` annotations have outsized impact in this package".
 
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::task::Poll;
@@ -204,9 +206,6 @@ mod tests {
 
         drop(sender);
 
-        assert!(matches!(
-            receiver.into_value(),
-            Err(IntoValueError::Disconnected)
-        ));
+        assert_matches!(receiver.into_value(), Err(IntoValueError::Disconnected));
     }
 }

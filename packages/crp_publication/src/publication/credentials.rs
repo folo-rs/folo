@@ -1,5 +1,7 @@
 //! Invocation-owned credential state shared with Cargo's short-lived provider processes.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -817,10 +819,10 @@ mod tests {
         ] {
             let mut requested = request();
             *requested.get_mut(field).unwrap() = value;
-            assert!(matches!(
+            assert_matches!(
                 validate_request(&requested.to_string(), &publication),
                 Err(CredentialFailure::Other { .. })
-            ));
+            );
         }
         for field in [
             "name",
@@ -833,15 +835,15 @@ mod tests {
         ] {
             let mut requested = request();
             requested.as_object_mut().unwrap().remove(field);
-            assert!(matches!(
+            assert_matches!(
                 validate_request(&requested.to_string(), &publication),
                 Err(CredentialFailure::Other { .. })
-            ));
+            );
         }
-        assert!(matches!(
+        assert_matches!(
             validate_request("{", &publication),
             Err(CredentialFailure::Other { .. })
-        ));
+        );
     }
 
     #[test]

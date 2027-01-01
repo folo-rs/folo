@@ -1,5 +1,7 @@
 //! Facade over local console PAL implementations.
 
+#[cfg(test)]
+use std::assert_matches;
 use std::fmt;
 #[cfg(test)]
 use std::sync::Arc;
@@ -135,10 +137,10 @@ mod tests {
 
     #[test]
     fn target_constructor_executes_at_runtime() {
-        assert!(matches!(
+        assert_matches!(
             black_box(LocalConsoleFacade::target()),
             LocalConsoleFacade::Target(_)
-        ));
+        );
     }
 
     #[test]

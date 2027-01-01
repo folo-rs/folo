@@ -43,7 +43,7 @@ on its own. Do it as part of the next change that breaks the schema anyway.
 ## Move stable-only lint settings into the workspace manifest
 
 At MSRV 1.99, enable `rust::raw_borrows_via_references` in
-`[workspace.lints.rust]` in [Cargo.toml](Cargo.toml). The current MSRV 1.95 rejects that
+`[workspace.lints.rust]` in [Cargo.toml](Cargo.toml). The current MSRV 1.97 rejects that
 lint in the shared manifest as an unknown lint, so keeping it in the manifest would break
 MSRV validation.
 

@@ -1,6 +1,7 @@
 //! Pool-wide terminal state shared by every policy-created worker group.
 
 use std::any::Any;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::mem::replace;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -636,6 +637,17 @@ enum FailureState {
     Unavailable,
 }
 
+impl Debug for FailureState {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Vacant => f.write_str("Vacant"),
+            Self::Retained(_) => f.write_str("Retained(..)"),
+            Self::Publishing(_) => f.write_str("Publishing(..)"),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
 /// Finalizes failure publication on drop so waiters never block on a departed publisher.
 struct FinishFailurePublicationGuard<'a>(&'a PoolRuntime);
 
@@ -758,6 +770,7 @@ fn trace_secondary_failure(pool_id: u64, message: &str) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::any::Any;
+    use std::assert_matches;
     use std::panic::panic_any;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1057,15 +1070,15 @@ mod tests {
             drop(reserved);
 
             if claim_during_publication {
-                assert!(matches!(
+                assert_matches!(
                     *runtime.failure.lock().expect(NEVER_POISONED),
                     FailureState::Unavailable
-                ));
+                );
             } else {
-                assert!(matches!(
+                assert_matches!(
                     *runtime.failure.lock().expect(NEVER_POISONED),
                     FailureState::Retained(_)
-                ));
+                );
             }
         }
     }

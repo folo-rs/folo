@@ -24,6 +24,8 @@
 //! secret.
 
 use std::any::type_name;
+#[cfg(test)]
+use std::assert_matches;
 use std::fmt;
 use std::sync::Arc;
 
@@ -391,7 +393,7 @@ mod tests {
     fn secret_maps_http_error_status_to_credential_error() {
         let client = Arc::new(StubHttpClient::new(StatusCode::Forbidden, b"nope".to_vec()));
         let error = block_on(assertion(client).secret(None)).expect_err("error");
-        assert!(matches!(error.kind(), ErrorKind::Credential), "{error:?}");
+        assert_matches!(error.kind(), ErrorKind::Credential, "{error:?}");
     }
 
     #[test]
@@ -467,7 +469,7 @@ mod tests {
         }))
         .unwrap_err();
 
-        assert!(matches!(error.kind(), ErrorKind::Credential));
+        assert_matches!(error.kind(), ErrorKind::Credential);
         assert_eq!(
             error.downcast_ref::<Error>().unwrap().http_status(),
             Some(StatusCode::BadGateway)
@@ -537,7 +539,7 @@ mod tests {
                 Box::pin(stream::poll_fn(|_| panic!("error body must not be read"))),
             ))]));
             let error = block_on(assertion(client).secret(None)).unwrap_err();
-            assert!(matches!(error.kind(), ErrorKind::Credential));
+            assert_matches!(error.kind(), ErrorKind::Credential);
             assert_eq!(
                 error.downcast_ref::<Error>().unwrap().http_status(),
                 Some(status)
@@ -556,7 +558,7 @@ mod tests {
         ];
         for client in clients {
             let error = block_on(assertion(Arc::new(client)).secret(None)).unwrap_err();
-            assert!(matches!(error.kind(), ErrorKind::Credential));
+            assert_matches!(error.kind(), ErrorKind::Credential);
             let rendered = format!("{error:?} {error}");
             for canary in ["request-secret", "response-secret"] {
                 assert!(!rendered.contains(canary));
@@ -585,7 +587,7 @@ mod tests {
             future::ready(())
         }))
         .unwrap_err();
-        assert!(matches!(error.kind(), ErrorKind::Credential));
+        assert_matches!(error.kind(), ErrorKind::Credential);
         assert_eq!(
             error.downcast_ref::<Error>().unwrap().http_status(),
             Some(StatusCode::Forbidden)
@@ -621,7 +623,7 @@ mod tests {
         let error =
             block_on(assertion(Arc::clone(&client)).secret_with_sleep(|_| future::ready(())))
                 .unwrap_err();
-        assert!(matches!(error.kind(), ErrorKind::Credential));
+        assert_matches!(error.kind(), ErrorKind::Credential);
         assert_eq!(client.seen.lock().unwrap().len(), 4);
         assert!(!format!("{error:?} {error}").contains("request-secret"));
     }
@@ -630,7 +632,7 @@ mod tests {
     fn secret_maps_malformed_json_to_credential_error() {
         let client = Arc::new(StubHttpClient::new(StatusCode::Ok, b"not json".to_vec()));
         let error = block_on(assertion(client).secret(None)).expect_err("error");
-        assert!(matches!(error.kind(), ErrorKind::Credential), "{error:?}");
+        assert_matches!(error.kind(), ErrorKind::Credential, "{error:?}");
     }
 
     #[test]
@@ -640,7 +642,7 @@ mod tests {
             br#"{"value":""}"#.to_vec(),
         ));
         let error = block_on(assertion(client).secret(None)).expect_err("error");
-        assert!(matches!(error.kind(), ErrorKind::Credential), "{error:?}");
+        assert_matches!(error.kind(), ErrorKind::Credential, "{error:?}");
     }
 
     #[test]
@@ -652,7 +654,7 @@ mod tests {
         let mut assertion = assertion(client);
         assertion.request_url = "not a url: request-secret".to_owned();
         let error = block_on(assertion.secret(None)).expect_err("error");
-        assert!(matches!(error.kind(), ErrorKind::Credential), "{error:?}");
+        assert_matches!(error.kind(), ErrorKind::Credential, "{error:?}");
         assert!(!format!("{error:?} {error}").contains("request-secret"));
     }
 

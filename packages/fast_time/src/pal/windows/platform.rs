@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use crate::pal::windows::BindingsFacade;
 use crate::pal::{Platform, TimeSourceImpl};
 
@@ -40,6 +43,6 @@ mod tests {
         let bindings = black_box(BindingsFacade::real());
         let platform = black_box(BuildTargetPlatform::new(bindings));
 
-        assert!(matches!(platform.bindings, BindingsFacade::Real(_)));
+        assert_matches!(platform.bindings, BindingsFacade::Real(_));
     }
 }

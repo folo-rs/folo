@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cargo-bench-history-faker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "folo_utils",
  "mimalloc",
@@ -29,7 +29,7 @@ checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
 
 [[package]]
 name = "folo_utils"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,7 +1,11 @@
+#[cfg(test)]
+use std::assert_matches;
 #[cfg(debug_assertions)]
 use std::backtrace::Backtrace;
 #[cfg(debug_assertions)]
 use std::cell::Cell;
+#[cfg(test)]
+use std::fmt::Debug;
 #[cfg(test)]
 use std::future::Future;
 #[cfg(test)]
@@ -107,6 +111,7 @@ pub(crate) fn assert_receiver_waker_panic_handoff_releases_event<S, R>(
     is_empty: impl FnOnce() -> bool,
 ) where
     R: Future + Unpin,
+    R::Output: Debug,
 {
     let (sender, mut receiver) = rent();
 
@@ -114,10 +119,7 @@ pub(crate) fn assert_receiver_waker_panic_handoff_releases_event<S, R>(
     let (waker, cloned) = unsafe { clone_action_waker_panicking_on_clone_release(|| {}) };
 
     let mut cx = task::Context::from_waker(&waker);
-    assert!(matches!(
-        Pin::new(&mut receiver).poll(&mut cx),
-        Poll::Pending
-    ));
+    assert_matches!(Pin::new(&mut receiver).poll(&mut cx), Poll::Pending);
     assert!(cloned.get(), "the receiver must register a waker clone");
     drop(waker);
 

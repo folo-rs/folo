@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -119,7 +121,7 @@ impl VerificationRepository for Evidence<'_> {
         } = input;
         assert_eq!(*release_history, Some(self.cli.commit.as_str()));
         assert_eq!(*manifest_path, canonical_manifest());
-        assert!(matches!(format, CheckFormat::Text));
+        assert_matches!(format, CheckFormat::Text);
         assert!(!verify_packaging);
         assert_eq!(verbose.enabled(), self.cli.verbose);
         self.step("checker")?;

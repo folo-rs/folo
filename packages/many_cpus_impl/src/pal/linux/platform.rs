@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::assert_matches;
 use std::borrow::Cow;
 use std::iter::{self, once};
 use std::num::NonZero;
@@ -879,8 +881,8 @@ mod tests {
         let filesystem = black_box(FilesystemFacade::target());
         let platform = black_box(BuildTargetPlatform::new(bindings, filesystem));
 
-        assert!(matches!(platform.bindings, BindingsFacade::Target(_)));
-        assert!(matches!(platform.fs, FilesystemFacade::Target(_)));
+        assert_matches!(platform.bindings, BindingsFacade::Target(_));
+        assert_matches!(platform.fs, FilesystemFacade::Target(_));
     }
 
     #[test]

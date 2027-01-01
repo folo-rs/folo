@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::assert_matches;
+
 use super::*;
 
 /// Installs a hook closure and runs the test body while holding the
@@ -82,7 +85,7 @@ fn boxed_poll_bound_races_sender_disconnect() {
             proceed.wait();
 
             let poll_result = receive_thread.join().unwrap();
-            assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+            assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
         });
     });
 }
@@ -102,7 +105,7 @@ fn boxed_poll_awaiting_races_sender_set() {
             // First poll transitions BOUND -> AWAITING.
             let mut cx = task::Context::from_waker(Waker::noop());
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Pending));
+            assert_matches!(poll_result, Poll::Pending);
 
             // Second poll on a separate thread enters poll_awaiting
             // and pauses at the hook before the CAS.
@@ -124,7 +127,7 @@ fn boxed_poll_awaiting_races_sender_set() {
             proceed.wait();
 
             let poll_result = receive_thread.join().unwrap();
-            assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+            assert_matches!(poll_result, Poll::Ready(Ok(42)));
         });
     });
 }
@@ -144,7 +147,7 @@ fn boxed_poll_awaiting_races_sender_disconnect() {
             // First poll transitions BOUND -> AWAITING.
             let mut cx = task::Context::from_waker(Waker::noop());
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Pending));
+            assert_matches!(poll_result, Poll::Pending);
 
             // Second poll on a separate thread enters poll_awaiting
             // and pauses at the hook before the CAS.
@@ -166,7 +169,7 @@ fn boxed_poll_awaiting_races_sender_disconnect() {
             proceed.wait();
 
             let poll_result = receive_thread.join().unwrap();
-            assert!(matches!(poll_result, Poll::Ready(Err(Disconnected))));
+            assert_matches!(poll_result, Poll::Ready(Err(Disconnected)));
         });
     });
 }
@@ -195,7 +198,7 @@ fn boxed_cancel_races_sender_signaling() {
             // First poll transitions BOUND -> AWAITING.
             let mut cx = task::Context::from_waker(Waker::noop());
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Pending));
+            assert_matches!(poll_result, Poll::Pending);
 
             // Sender sends on a separate thread. The fetch_add
             // transitions AWAITING -> SIGNALING. The sender then
@@ -247,7 +250,7 @@ fn boxed_is_ready_false_while_sender_signaling() {
             // `set()` takes the AWAITING path that pauses at the hook.
             let mut cx = task::Context::from_waker(Waker::noop());
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Pending));
+            assert_matches!(poll_result, Poll::Pending);
 
             // Sender sends on a separate thread. The `fetch_add` in `set` transitions
             // AWAITING -> SIGNALING, then the sender pauses at the hook while still in the
@@ -272,7 +275,7 @@ fn boxed_is_ready_false_while_sender_signaling() {
             // Now in the terminal SET state, readiness agrees with retrieval.
             assert!(receiver.is_ready());
             let poll_result = receiver.as_mut().poll(&mut cx);
-            assert!(matches!(poll_result, Poll::Ready(Ok(42))));
+            assert_matches!(poll_result, Poll::Ready(Ok(42)));
         });
     });
 }
@@ -299,10 +302,7 @@ fn boxed_into_value_pending_while_sender_signaling() {
             // First poll transitions BOUND -> AWAITING, which is what routes the sender's
             // `set` through SIGNALING.
             let mut cx = task::Context::from_waker(Waker::noop());
-            assert!(matches!(
-                Pin::new(&mut receiver).poll(&mut cx),
-                Poll::Pending
-            ));
+            assert_matches!(Pin::new(&mut receiver).poll(&mut cx), Poll::Pending);
 
             let send_thread = thread::spawn(move || {
                 HOOK_PARTICIPANT.set(true);

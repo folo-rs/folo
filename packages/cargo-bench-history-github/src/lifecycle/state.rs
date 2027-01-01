@@ -152,7 +152,7 @@ pub(crate) struct Annotation {
 }
 
 /// Terminal annotations remain interpreted but no longer belong to unfinished work.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AnnotationState {
     Preflight,
     Inconclusive,
