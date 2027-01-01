@@ -48,7 +48,9 @@ the installed skill with `gh skill update increment-versions`, then restart with
 its instructions. If the mismatch persists after updating, stop and report it to
 the caller rather than repeatedly upgrading or restarting. If GitHub CLI is
 unavailable, manually re-copy the complete `skills/increment-versions` directory
-from `folo-rs/folo`, including its command reference, decision guide and license.
+from `folo-rs/folo` into your agent's skills directory (for example,
+`.github/skills/increment-versions`), including its command reference, decision
+guide and license.
 If already working in the canonical `folo-rs/folo` repository, report the mismatch
 to the caller instead of overwriting the skill under development. Inspect any
 partial changes before restarting; an upgrade is not permission to repeat a failed

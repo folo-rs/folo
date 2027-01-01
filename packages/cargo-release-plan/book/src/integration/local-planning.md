@@ -19,9 +19,11 @@ gh skill install folo-rs/folo increment-versions
 GitHub CLI manages the installed location for the selected agent.
 
 If GitHub CLI is unavailable, manually copy the complete
-`skills/increment-versions` directory from `folo-rs/folo`, including its
-command reference, decision guide and license. The skill reports a mismatch
-rather than overwriting its own source when run in the canonical repository.
+`skills/increment-versions` directory from `folo-rs/folo` into your agent's
+skills directory (for example, `.github/skills/increment-versions` for GitHub
+Copilot in a repository), including its command reference, decision guide and
+license. The skill reports a mismatch rather than overwriting its own source
+when run in the canonical repository.
 
 The agent needs Git, the selected Cargo/Rust toolchain, `cargo-release-plan` and
 `cargo-semver-checks`. Tool installation and upgrades follow your authorization

@@ -38,8 +38,8 @@ gh skill install folo-rs/folo increment-versions
 Then ask an agent to assess the contribution. The skill is the supported
 version-planning interface; it reads the release report, chooses semantic
 impacts, previews workspace effects and applies the complete plan. If GitHub CLI
-is unavailable, manually copy `skills/increment-versions` from
-`folo-rs/folo`.
+is unavailable, manually copy `skills/increment-versions` from `folo-rs/folo` into
+your agent's skills directory (for example, `.github/skills/increment-versions`).
 
 For a stacked PR, identify its parent so the skill can assess the child's changes
 against that parent's final version and content. An explicitly requested

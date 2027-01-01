@@ -9,7 +9,8 @@ gh skill update increment-versions
 If an update cannot replace the installation, reinstall with
 `gh skill install folo-rs/folo increment-versions --force`. If GitHub CLI is
 unavailable, manually re-copy the complete `skills/increment-versions` directory
-from `folo-rs/folo`.
+from `folo-rs/folo` into your agent's skills directory (for example,
+`.github/skills/increment-versions`).
 
 ## Pin and upgrade automation
 
