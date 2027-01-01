@@ -864,7 +864,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "static_assertions",
- "syn 2.0.119",
  "tempfile",
  "testing",
  "tokio",
