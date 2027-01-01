@@ -4,14 +4,11 @@
 name = "cbh_storage"
 description = "Implementation crate for cargo-bench-history - do not reference directly"
 publish = true
-version = "0.8.1"
+version = "0.9.0"
 
 authors.workspace = true
 edition.workspace = true
-# Cargo must include the build script because it activates the host-side `syn` feature
-# workaround below. Return to the workspace include list when `azure_core_macros` enables
-# `syn/extra-traits` directly and this build script is no longer needed.
-include = ["build.rs", "src/**/*"]
+include.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
@@ -32,9 +29,13 @@ allowed_external_types = [
 # through that package, which is where its compatibility is assessed.
 private-api = true
 
-# The build dependency exists only to unify `syn` features across the dependency graph.
+# The dependency enforces the `azure_core_macros` 1.0.1 minimum for downstream consumers
+# without being used directly by this crate.
+[package.metadata.cargo-machete]
+ignored = ["azure_core_macros"]
+
 [package.metadata.cargo-udeps.ignore]
-build = ["syn2"]
+normal = ["azure_core_macros"]
 
 [lib]
 # This is an implementation crate whose surface is documented on `cargo-bench-history`.
@@ -49,6 +50,8 @@ private-test-util = []
 [dependencies]
 async-trait = { workspace = true }
 azure_core = { workspace = true }
+# Enforces the workspace's 1.0.1 minimum-version floor for downstream consumers.
+azure_core_macros = { workspace = true }
 azure_identity = { workspace = true, features = ["default"] }
 azure_storage_blob = { workspace = true, features = ["default"] }
 cbh_codec = { workspace = true }
@@ -62,12 +65,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt"] }
-
-[build-dependencies]
-# `azure_core_macros` 1.0.0 uses `Debug` implementations and formatting from
-# `syn/extra-traits` without enabling that feature. This feature edge makes isolated
-# `cbh_storage` builds work. Remove it when `azure_core_macros` enables the feature directly.
-syn2 = { workspace = true, features = ["extra-traits"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
