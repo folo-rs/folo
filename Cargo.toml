@@ -24,6 +24,11 @@ async-trait = { version = "0.1.89", default-features = false }
 awaiter_set = { version = "0.1.19", path = "packages/awaiter_set", default-features = false }
 axum = { version = "0.8.0", default-features = false }
 azure_core = { version = "1.0.0", default-features = false }
+# Published `azure_core` 1.0.0/1.1.0 still permits `azure_core_macros` 1.0.0, which fails to
+# compile without `syn/extra-traits` (Azure/azure-sdk-for-rust#5802, fixed in 1.0.1 via #5803).
+# Remove this floor once `cbh_storage` requires an `azure_core` release that specifies
+# `azure_core_macros >= 1.0.1`, or once 1.0.0 is yanked.
+azure_core_macros = { version = "1.0.1", default-features = false }
 azure_identity = { version = "1.0.0", default-features = false }
 azure_storage_blob = { version = "1.0.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
