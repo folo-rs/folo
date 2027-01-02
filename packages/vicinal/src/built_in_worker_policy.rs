@@ -197,24 +197,10 @@ impl BoundBuiltInPolicy {
                 let slot = groups
                     .get(processor as usize)
                     .expect("the topology supplies a slot for every processor ID");
-                let mut created = None;
-                let id = *slot.get_or_init(|| {
-                    let locality = GroupId::Processor(processor);
-                    let prepared = self.prepare_singleton(registry, locality, processor);
-                    let id = prepared.group.id();
-                    created = Some(prepared);
-                    id
-                });
-                // Start workers only after OnceLock publishes the route so a reentrant
-                // submission cannot deadlock on the slot. `PoolInner::select_group` defers
-                // `GroupAdded` until this call returns, and worker readiness ensures
-                // `GroupAdded` completes before `WorkerJoined`.
-                self.start_lazy_workers(
-                    created
-                        .as_ref()
-                        .map(|prepared| (&prepared.group, prepared.locality, &prepared.affinity)),
-                );
-                id
+                if let Some(&id) = slot.get() {
+                    return id;
+                }
+                self.initialize_processor_route(registry, slot, processor)
             }
             PolicyRoutes::MemoryRegion {
                 ids,
@@ -250,6 +236,36 @@ impl BoundBuiltInPolicy {
                 },
             ),
         }
+    }
+
+    // Keep established-route lookups to one `OnceLock` check without putting `PreparedGroup`
+    // setup/drop machinery on the hot stack frame, while preserving reentrancy-safe publication.
+    #[cold]
+    #[inline(never)]
+    fn initialize_processor_route(
+        &self,
+        registry: &WorkerGroups,
+        slot: &OnceLock<WorkerGroupId>,
+        processor: ProcessorId,
+    ) -> WorkerGroupId {
+        let mut created = None;
+        let id = *slot.get_or_init(|| {
+            let locality = GroupId::Processor(processor);
+            let prepared = self.prepare_singleton(registry, locality, processor);
+            let id = prepared.group.id();
+            created = Some(prepared);
+            id
+        });
+        // Start workers only after OnceLock publishes the route so a reentrant
+        // submission cannot deadlock on the slot. `PoolInner::select_group` defers
+        // `GroupAdded` until this call returns, and worker readiness ensures
+        // `GroupAdded` completes before `WorkerJoined`.
+        self.start_lazy_workers(
+            created
+                .as_ref()
+                .map(|prepared| (&prepared.group, prepared.locality, &prepared.affinity)),
+        );
+        id
     }
 
     fn select_shared_group(
