@@ -115,6 +115,110 @@ fn copy_from_handles_repeated_observations_on_same_bucket() {
 }
 
 #[test]
+fn copy_from_copies_full_mask_dirty_histogram() {
+    let magnitudes = &[10, 20, 30, 40];
+    let source = ObservationBag::new(magnitudes);
+    let target = ObservationBagSync::new(magnitudes);
+
+    source.insert(10, 1);
+    source.insert(20, 2);
+    source.insert(30, 3);
+    source.insert(40, 4);
+
+    target.copy_from(&source);
+
+    let snapshot = target.snapshot();
+    assert_eq!(&*snapshot.bucket_counts, &[1, 2, 3, 4]);
+}
+
+#[test]
+fn copy_from_copies_singleton_dirty_bucket() {
+    let magnitudes = &[10, 20, 30, 40];
+    let source = ObservationBag::new(magnitudes);
+    let setup_target = ObservationBagSync::new(magnitudes);
+    let target = ObservationBagSync::new(magnitudes);
+
+    source.insert(10, 1);
+    source.insert(20, 2);
+    source.insert(30, 3);
+    source.insert(40, 4);
+    setup_target.copy_from(&source);
+    source.insert(30, 5);
+
+    target.copy_from(&source);
+
+    let snapshot = target.snapshot();
+    assert_eq!(&*snapshot.bucket_counts, &[0, 0, 8, 0]);
+}
+
+#[test]
+fn copy_from_copies_only_partial_dirty_buckets() {
+    let magnitudes = &[10, 20, 30, 40];
+    let source = ObservationBag::new(magnitudes);
+    let primer = ObservationBag::new(magnitudes);
+    let setup_target = ObservationBagSync::new(magnitudes);
+    let target = ObservationBagSync::new(magnitudes);
+
+    primer.insert(10, 11);
+    primer.insert(20, 12);
+    primer.insert(30, 13);
+    primer.insert(40, 14);
+    target.copy_from(&primer);
+
+    source.insert(10, 1);
+    source.insert(20, 2);
+    source.insert(30, 3);
+    source.insert(40, 4);
+    setup_target.copy_from(&source);
+    source.insert(20, 5);
+    source.insert(40, 6);
+
+    target.copy_from(&source);
+
+    let snapshot = target.snapshot();
+    assert_eq!(&*snapshot.bucket_counts, &[11, 7, 13, 10]);
+}
+
+#[test]
+fn copy_from_copies_multiple_dirty_buckets_at_bitmap_width() {
+    const BUCKET_COUNT: usize = 64;
+    static MAGNITUDES: [Magnitude; BUCKET_COUNT] = {
+        let mut magnitudes = [0; BUCKET_COUNT];
+        let mut i = 0;
+        while i < BUCKET_COUNT {
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "The small bucket index cannot wrap during conversion."
+            )]
+            let magnitude = i as Magnitude;
+            magnitudes[i] = magnitude;
+            i += 1;
+        }
+        magnitudes
+    };
+
+    let source = ObservationBag::new(&MAGNITUDES);
+    let target = ObservationBagSync::new(&MAGNITUDES);
+
+    source.insert(MAGNITUDES[3], 4);
+    source.insert(MAGNITUDES[17], 5);
+    source.insert(MAGNITUDES[42], 6);
+
+    target.copy_from(&source);
+
+    let snapshot = target.snapshot();
+    for (i, &count) in snapshot.bucket_counts.iter().enumerate() {
+        let expected = match i {
+            3 => 4,
+            17 => 5,
+            42 => 6,
+            _ => 0,
+        };
+        assert_eq!(count, expected);
+    }
+}
+
+#[test]
 fn copy_from_handles_overflow_bucket_indices() {
     // Build a histogram with more buckets than the overflow threshold so that
     // observations targeting the overflow region exercise the catch-all branch in
