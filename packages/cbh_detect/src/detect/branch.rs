@@ -1,5 +1,6 @@
 //! Branch-mode current-regime selection and historical report comparison.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::num::NonZero;
 use std::ops::Range;
@@ -587,13 +588,33 @@ fn recent_step_is_unresolved(kind: MetricKind, selector: &[&BaseLevel]) -> bool 
 fn regime_is_stable(levels: &[BaseLevel]) -> bool {
     let values: Vec<f64> = levels.iter().map(|level| level.value).collect();
     let trend = stats::mann_kendall(&values);
+    // The significance gate rules out drift before the quadratic Theil–Sen fit is needed.
+    let trend_is_significant = matches!(
+        trend
+            .p_value
+            .partial_cmp(&noise_gates::MAX_DRIFT_CHANCE_LEVEL),
+        Some(Ordering::Less)
+    );
+    if !trend_is_significant {
+        // Minimum observations required for a line fit; preserve the invariant check on short slices.
+        const MIN_LINE_OBSERVATIONS: usize = 2;
+        if values.len() < MIN_LINE_OBSERVATIONS {
+            _ = stats::theil_sen_line(&values)
+                .expect("a judged current regime has multiple observations");
+        }
+        return true;
+    }
     let (slope, _) =
         stats::theil_sen_line(&values).expect("a judged current regime has multiple observations");
     let span = count_to_f64(values.len().saturating_sub(1));
     let movement = slope * span;
     let baseline = stats::median(&values).unwrap_or(0.0);
-    !(trend.p_value < noise_gates::MAX_DRIFT_CHANCE_LEVEL
-        && relative_delta(movement, baseline).abs() >= noise_gates::BRANCH_PRACTICAL_RELATIVE)
+    !matches!(
+        relative_delta(movement, baseline)
+            .abs()
+            .partial_cmp(&noise_gates::BRANCH_PRACTICAL_RELATIVE),
+        Some(Ordering::Greater | Ordering::Equal)
+    )
 }
 
 fn evaluate_excursion(
@@ -1171,11 +1192,13 @@ fn score_candidate(
                 .map(observation_of_level)
         });
         let candidate = candidate.unwrap_or(prepared.tip);
-        let mut references: Vec<Observation> = current
-            .iter()
-            .filter(|level| Some(level.topo_index) != held_base_commit)
-            .map(observation_of_level)
-            .collect();
+        let mut references = Vec::with_capacity(current.len());
+        references.extend(
+            current
+                .iter()
+                .filter(|level| Some(level.topo_index) != held_base_commit)
+                .map(observation_of_level),
+        );
         if held_base_commit.is_some() {
             references.push(prepared.tip);
         }

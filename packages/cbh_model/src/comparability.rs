@@ -11,6 +11,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::constants::{OBJECTS_SEGMENT, STORAGE_VERSION};
@@ -93,12 +94,16 @@ impl Engine {
     /// Parses an [`Engine`] from its stable identifier, case-insensitively.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "criterion" => Some(Self::Criterion),
-            "callgrind" => Some(Self::Callgrind),
-            "alloc_tracker" => Some(Self::AllocTracker),
-            "all_the_time" => Some(Self::AllTheTime),
-            _ => None,
+        if name.eq_ignore_ascii_case("criterion") {
+            Some(Self::Criterion)
+        } else if name.eq_ignore_ascii_case("callgrind") {
+            Some(Self::Callgrind)
+        } else if name.eq_ignore_ascii_case("alloc_tracker") {
+            Some(Self::AllocTracker)
+        } else if name.eq_ignore_ascii_case("all_the_time") {
+            Some(Self::AllTheTime)
+        } else {
+            None
         }
     }
 
@@ -386,6 +391,80 @@ impl StorageKey {
     }
 }
 
+/// A recognized storage key, classified without first collecting its path segments.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParsedStorageKey<'a> {
+    /// An ordinary object in an engine, target, and machine partition.
+    Object(StorageKey),
+    /// A project-level blessing, retaining a borrowed anchor commit.
+    ScopedBlessing {
+        /// The commit at which the blessing was issued.
+        commit: &'a str,
+    },
+}
+
+/// Parses and classifies a storage key with a single borrowed segment walk.
+///
+/// Ordinary object keys have exactly eight non-empty segments. Project-level
+/// blessing keys have exactly six, with `blessings` in the fourth segment.
+#[must_use]
+#[inline]
+pub fn parse_storage_key(key: &str) -> Option<ParsedStorageKey<'_>> {
+    let mut segments = key.split('/');
+    let version = segments.next()?;
+    let project = segments.next()?;
+    let objects = segments.next()?;
+    let partition = segments.next()?;
+    if version != STORAGE_VERSION
+        || project.is_empty()
+        || objects != OBJECTS_SEGMENT
+        || partition.is_empty()
+    {
+        return None;
+    }
+
+    if partition == "blessings" {
+        let commit = segments.next()?;
+        let file = segments.next()?;
+        if commit.is_empty() || file.is_empty() || segments.next().is_some() {
+            return None;
+        }
+        let issued = file
+            .strip_prefix("bless-")?
+            .strip_suffix(".json")?
+            .parse()
+            .ok()?;
+        Timestamp::from_nanosecond(issued).ok()?;
+        return Some(ParsedStorageKey::ScopedBlessing { commit });
+    }
+
+    let target_triple = segments.next()?;
+    let machine_key = segments.next()?;
+    let commit = segments.next()?;
+    let file = segments.next()?;
+    if target_triple.is_empty()
+        || machine_key.is_empty()
+        || commit.is_empty()
+        || file.is_empty()
+        || segments.next().is_some()
+    {
+        return None;
+    }
+
+    let engine = Engine::from_name(partition)?;
+    let kind = ObjectKind::from_file_segment(file)?;
+    Some(ParsedStorageKey::Object(StorageKey {
+        project: project.to_owned(),
+        set: DiscriminantSet {
+            engine,
+            target_triple: TargetTriple::from(target_triple),
+            machine_key: MachineKey::from(machine_key),
+        },
+        commit: commit.to_owned(),
+        kind,
+    }))
+}
+
 /// Parses a storage object key into its components.
 ///
 /// Keys have the form
@@ -399,38 +478,10 @@ impl StorageKey {
 /// cache-invalidation marker is skipped.
 #[must_use]
 pub fn parse_key(key: &str) -> Option<StorageKey> {
-    let parts: Vec<&str> = key.split('/').collect();
-    let [
-        version,
-        project,
-        objects,
-        engine,
-        target_triple,
-        machine_key,
-        commit,
-        file,
-    ] = parts.as_slice()
-    else {
-        return None;
-    };
-    if *version != STORAGE_VERSION || *objects != OBJECTS_SEGMENT {
-        return None;
+    match parse_storage_key(key)? {
+        ParsedStorageKey::Object(key) => Some(key),
+        ParsedStorageKey::ScopedBlessing { .. } => None,
     }
-    if parts.iter().any(|segment| segment.is_empty()) {
-        return None;
-    }
-    let engine = Engine::from_name(engine)?;
-    let kind = ObjectKind::from_file_segment(file)?;
-    Some(StorageKey {
-        project: (*project).to_owned(),
-        set: DiscriminantSet {
-            engine,
-            target_triple: TargetTriple::from(*target_triple),
-            machine_key: MachineKey::from(*machine_key),
-        },
-        commit: (*commit).to_owned(),
-        kind,
-    })
 }
 
 /// Canonicalizes a single path segment: lowercases ASCII letters, replaces every
@@ -736,6 +787,22 @@ mod tests {
         assert!(parsed.is_clean());
         assert!(!parsed.is_dirty());
         assert!(!parsed.is_bless());
+    }
+
+    #[test]
+    fn parse_storage_key_classifies_both_key_shapes() {
+        let object = "v1/folo/objects/callgrind/x86_64-unknown-linux-gnu/m1/abc123/clean.json";
+        assert_eq!(
+            parse_storage_key(object),
+            Some(ParsedStorageKey::Object(parse_key(object).unwrap()))
+        );
+
+        let scoped = "v1/folo/objects/blessings/abc123/bless-1700000000000000000.json";
+        assert_eq!(
+            parse_storage_key(scoped),
+            Some(ParsedStorageKey::ScopedBlessing { commit: "abc123" })
+        );
+        assert!(parse_key(scoped).is_none());
     }
 
     #[test]

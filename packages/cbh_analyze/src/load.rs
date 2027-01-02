@@ -13,8 +13,8 @@ use cbh_detect::{
 };
 use cbh_diag::{Reporter, ReporterExt, count_noun};
 use cbh_model::{
-    BenchmarkIdPrefix, DiscriminantSet, STORAGE_VERSION, StorageKey, parse_key,
-    parse_scoped_blessing_key, sanitize_segment,
+    BenchmarkIdPrefix, DiscriminantSet, ParsedStorageKey, STORAGE_VERSION, StorageKey,
+    parse_storage_key, sanitize_segment,
 };
 use cbh_storage::{Storage, project_objects_prefix};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -272,23 +272,26 @@ pub(crate) fn filter_candidates(
     let mut siblings: Vec<(String, StorageKey)> = Vec::new();
     let mut scoped_blessings = Vec::new();
     for key in keys {
-        if let Some(commit) = parse_scoped_blessing_key(&key) {
-            let candidate = BlessingCandidate {
-                commit: commit.to_owned(),
-                legacy_set: None,
-            };
-            scoped_blessings.push((key, candidate));
-            continue;
-        }
-        if !key.ends_with(".json") {
-            reporter.note_with(|| format!("skipping {key}: not a .json object"));
-            continue;
-        }
-        let Some(parsed) = parse_key(&key) else {
-            reporter.note_with(|| {
-                format!("skipping {key}: not a recognized {STORAGE_VERSION} storage key")
-            });
-            continue;
+        let parsed = match parse_storage_key(&key) {
+            Some(ParsedStorageKey::ScopedBlessing { commit }) => {
+                let candidate = BlessingCandidate {
+                    commit: commit.to_owned(),
+                    legacy_set: None,
+                };
+                scoped_blessings.push((key, candidate));
+                continue;
+            }
+            Some(ParsedStorageKey::Object(parsed)) => parsed,
+            None if !key.ends_with(".json") => {
+                reporter.note_with(|| format!("skipping {key}: not a .json object"));
+                continue;
+            }
+            None => {
+                reporter.note_with(|| {
+                    format!("skipping {key}: not a recognized {STORAGE_VERSION} storage key")
+                });
+                continue;
+            }
         };
         let matches_selection = discriminants.matches(&parsed.set);
         // A sibling is a clean run the selection does not cover but that shares the
@@ -537,7 +540,7 @@ pub(crate) fn ordinal_of(rank: usize) -> u32 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use cbh_detect::testing::synchronous_spawner;
-    use cbh_model::{DiscriminantSet, Engine};
+    use cbh_model::{DiscriminantSet, Engine, parse_key};
     use cbh_storage::MemoryStorage;
     use futures::executor::block_on;
     use serde_json::json;

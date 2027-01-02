@@ -50,7 +50,15 @@ on the reported hardware.
 ### Scope an accepted change by its cause
 
 A blessing records acceptance of an expected behavior change, not the location
-where a finding happened to be observed. Select the narrow benchmark-id prefixes
+where a finding happened to be observed. When an investigation identifies a
+harmless cause (such as an accepted allocator/layout side effect or a
+benchmark-harness codegen boundary shift), prefer applying a scoped blessing at
+the causal anchor over leaving the alert open for indefinite monitoring. A
+blessing also resets any gradual long-term climb accumulated before the anchor,
+which is an acceptable trade-off because genuine long-term slopes are rare
+compared to discrete commit-level shifts.
+
+Select the narrow benchmark-id prefixes
 whose behavior changed, then choose discriminant restrictions only where the
 expected behavior actually differs.
 
@@ -76,6 +84,13 @@ prefixes and unrestricted axes in the stored record view. A successful analysis
 on the investigating machine alone cannot establish that other partitions are
 covered. Use the current scoped-blessing-capable executable for both the write
 and the audit.
+
+### Record dispositions on the tracking issue
+
+After concluding triage of benchmark history findings, update existing
+discussion comments on the tracking issue with the final disposition or actions
+taken (PRs opened, blessings applied, or items explicitly deferred) so obsolete
+investigation notes do not confuse future triage passes.
 
 ## Codecov verification-key import failures
 

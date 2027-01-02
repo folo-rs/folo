@@ -83,6 +83,8 @@ const POSITIVE_DELTA_PER_BUCKET_COUNT: u64 = 2;
 const POSITIVE_DELTA_PLUS_INFINITY_BUCKET_COUNT: u64 = 2;
 // A stable synthetic name avoids introducing registry-dependent setup.
 const HISTOGRAM_EVENT_NAME: &str = "criterion_export_histogram";
+// Caps live export and delta inputs so SDK provider allocations do not bloat Criterion timings.
+const EXPORT_BATCH_SIZE: u64 = 32;
 
 /// Carries a warm publisher together with the report for one measured export.
 type ExportInputs = (Publisher, Report);
@@ -103,21 +105,21 @@ fn benchmark_bucket_cardinality(c: &mut Criterion) {
         b.iter_batched_ref(
             setup_low_bucket_cardinality_positive_delta,
             run_export,
-            BatchSize::SmallInput,
+            BatchSize::NumIterations(EXPORT_BATCH_SIZE),
         );
     });
     group.bench_function("low_bucket_cardinality_zero_delta", |b| {
         b.iter_batched_ref(
             setup_low_bucket_cardinality_zero_delta,
             run_export,
-            BatchSize::SmallInput,
+            BatchSize::NumIterations(EXPORT_BATCH_SIZE),
         );
     });
     group.bench_function("high_bucket_cardinality_positive_delta", |b| {
         b.iter_batched_ref(
             setup_high_bucket_cardinality_positive_delta,
             run_export,
-            BatchSize::SmallInput,
+            BatchSize::NumIterations(EXPORT_BATCH_SIZE),
         );
     });
 
@@ -131,14 +133,14 @@ fn benchmark_delta_computation(c: &mut Criterion) {
         b.iter_batched_ref(
             || setup_delta(LOW_CARDINALITY_BUCKET_BOUNDS),
             run_delta,
-            BatchSize::SmallInput,
+            BatchSize::NumIterations(EXPORT_BATCH_SIZE),
         );
     });
     group.bench_function("high_bucket_cardinality_positive_delta", |b| {
         b.iter_batched_ref(
             || setup_delta(HIGH_CARDINALITY_BUCKET_BOUNDS),
             run_delta,
-            BatchSize::SmallInput,
+            BatchSize::NumIterations(EXPORT_BATCH_SIZE),
         );
     });
 

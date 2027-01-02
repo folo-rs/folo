@@ -44,7 +44,8 @@ pub use bless::{BLESS_SCHEMA_VERSION, BlessingRecord};
 pub use blessing_scope::*;
 pub use collection::*;
 pub use comparability::{
-    DiscriminantSet, Engine, IntervalSupport, ObjectKind, StorageKey, parse_key, sanitize_segment,
+    DiscriminantSet, Engine, IntervalSupport, ObjectKind, ParsedStorageKey, StorageKey, parse_key,
+    parse_storage_key, sanitize_segment,
 };
 pub use constants::{OBJECTS_SEGMENT, STORAGE_VERSION};
 pub use context::{

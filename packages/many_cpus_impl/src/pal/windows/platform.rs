@@ -734,16 +734,24 @@ impl BuildTargetPlatform {
             .active_processors
             .min(u8::try_from(usize::BITS).expect("constant that always fits into u8"));
 
-        let mask = GroupMask::from_components(affinity.Mask, affinity.Group);
+        let mut remaining_mask = affinity.Mask;
+        let processors_in_group = usize::from(processors_in_group);
 
-        for index_in_group in 0..processors_in_group {
-            if !mask.contains_by_index_in_group(index_in_group) {
-                continue;
+        while remaining_mask != 0 {
+            let index_in_group = usize::try_from(remaining_mask.trailing_zeros())
+                .expect("a u32 always fits into usize on supported targets");
+
+            if index_in_group >= processors_in_group {
+                // Set bits beyond the active part of the group are not meaningful. As traversal
+                // is in ascending order, all remaining bits are beyond the same boundary.
+                break;
             }
 
-            result.push(*meta.all_processor_ids.get(index_in_group as usize).expect(
+            result.push(*meta.all_processor_ids.get(index_in_group).expect(
                 "internal conflict between processor group metadata - expected ID not found",
             ));
+
+            remaining_mask &= remaining_mask.wrapping_sub(1);
         }
 
         result
@@ -2005,6 +2013,39 @@ mod tests {
         assert_eq!(processors[1].as_target().memory_region_id, 1);
         assert_eq!(processors[2].as_target().memory_region_id, 0);
         assert_eq!(processors[3].as_target().memory_region_id, 1);
+    }
+
+    #[test]
+    fn affinity_mask_to_processor_ids_visits_only_valid_set_bits() {
+        let mut bindings = MockBindings::new();
+        bindings
+            .expect_get_maximum_processor_group_count()
+            .times(1)
+            .return_const(1 as ProcessorGroupIndex);
+        bindings
+            .expect_get_maximum_processor_count()
+            .times(1)
+            .withf(|group| *group == 0)
+            .return_const(8_u32);
+        bindings
+            .expect_get_active_processor_count()
+            .times(1)
+            .withf(|group| *group == 0)
+            .return_const(4_u32);
+
+        let platform = BuildTargetPlatform::new(BindingsFacade::from_mock(bindings));
+        let affinity = GROUP_AFFINITY {
+            Group: 0,
+            Mask: 0b1101_1010,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            platform
+                .affinity_mask_to_processor_ids(&affinity)
+                .as_slice(),
+            &[1, 3]
+        );
     }
 
     #[test]

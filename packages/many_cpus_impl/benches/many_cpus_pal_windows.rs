@@ -59,10 +59,22 @@ mod windows {
             });
         });
 
-        group.bench_function("affinity_mask_to_processor_id_16", |b| {
+        group.bench_function("affinity_mask_to_processor_id_8", |b| {
             let mask = GROUP_AFFINITY {
                 Group: 0,
                 Mask: 0xFF,
+                ..Default::default()
+            };
+
+            b.iter(|| {
+                black_box(BUILD_TARGET_PLATFORM.affinity_mask_to_processor_ids_for_bench(&mask))
+            });
+        });
+
+        group.bench_function("affinity_mask_to_processor_id_16", |b| {
+            let mask = GROUP_AFFINITY {
+                Group: 0,
+                Mask: 0xFFFF,
                 ..Default::default()
             };
 

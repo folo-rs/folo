@@ -1,9 +1,11 @@
 //! Project-level blessing records and keys, separate from concrete run partitions.
 
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlessingRecord, BlessingScope, OBJECTS_SEGMENT, STORAGE_VERSION, sanitize_segment};
+use crate::{
+    BlessingRecord, BlessingScope, OBJECTS_SEGMENT, ParsedStorageKey, STORAGE_VERSION,
+    parse_storage_key, sanitize_segment,
+};
 
 /// A blessing whose scope persists independently of stored measurements.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,32 +54,21 @@ impl ScopedBlessingRecord {
 /// Extracts the anchor commit from a project-level blessing key.
 #[must_use]
 pub fn parse_scoped_blessing_key(key: &str) -> Option<&str> {
-    let mut parts = key.split('/');
-    if parts.next()? != STORAGE_VERSION {
+    if key.split('/').nth(3)? != "blessings" {
         return None;
     }
-    let project = parts.next()?;
-    if project.is_empty() || parts.next()? != OBJECTS_SEGMENT || parts.next()? != "blessings" {
-        return None;
+    match parse_storage_key(key)? {
+        ParsedStorageKey::ScopedBlessing { commit } => Some(commit),
+        ParsedStorageKey::Object(_) => None,
     }
-    let commit = parts.next()?;
-    let file = parts.next()?;
-    if commit.is_empty() || parts.next().is_some() {
-        return None;
-    }
-    let issued = file
-        .strip_prefix("bless-")?
-        .strip_suffix(".json")?
-        .parse()
-        .ok()?;
-    Timestamp::from_nanosecond(issued).ok()?;
-    Some(commit)
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    use jiff::Timestamp;
 
     use super::*;
 

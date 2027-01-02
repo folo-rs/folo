@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::hint::cold_path;
 use std::iter;
+use std::ptr;
 use std::sync::atomic::{self, AtomicI64, AtomicU64};
 
 use crate::Magnitude;
@@ -61,7 +62,12 @@ fn select_bucket(bucket_magnitudes: &[Magnitude], magnitude: Magnitude) -> Optio
 ///
 /// This variant is intended for single-threaded use, though may be shared on that
 /// thread via `Rc` or similar mechanisms as it uses interior mutability.
+///
+/// Cache-line alignment avoids hardware-prefetch amplification from a sub-cache-line
+/// mimalloc stride during idle registry scans. This trades a larger per-event `Rc`
+/// allocation for more efficient idle scans.
 #[derive(Debug)]
+#[repr(align(64))]
 pub(crate) struct ObservationBag {
     count: Cell<u64>,
     sum: Cell<i64>,
@@ -121,7 +127,7 @@ impl ObservationBag {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             bucket_magnitudes,
-            dirty_buckets: Cell::new(0),
+            dirty_buckets: Cell::new(EMPTY_DIRTY_BITMAP),
         };
 
         // The unchecked bucket indexing on the hot path relies on this length invariant.
@@ -153,7 +159,7 @@ impl ObservationBag {
     /// modified since the previous copy. See `dirty_buckets` for the bit encoding.
     pub(crate) fn take_dirty_buckets(&self) -> u64 {
         let bits = self.dirty_buckets.get();
-        self.dirty_buckets.set(0);
+        self.dirty_buckets.set(EMPTY_DIRTY_BITMAP);
         bits
     }
 
@@ -181,6 +187,9 @@ impl ObservationBag {
 /// Histograms of this size are outside the expected workload, so scanning their tail
 /// does not justify a larger dirty-state representation on every event.
 pub(crate) const DIRTY_BUCKETS_OVERFLOW_INDEX: usize = 63;
+
+/// Represents a dirty-bucket bitmap with no pending bucket updates.
+const EMPTY_DIRTY_BITMAP: u64 = 0;
 
 /// Relaxed ordering minimizes synchronization on the observation hot path. Reports already
 /// permit fields from different instants, so they do not require ordering between independent
@@ -266,17 +275,41 @@ impl ObservationBagSync {
     /// # Panics
     ///
     /// Panics if the bags have incompatible bucket magnitudes.
+    // Benchmarks show this same-crate hot path is not reliably inlined, so provide an
+    // explicit hint for eliminating the call overhead.
+    #[inline]
     pub(crate) fn copy_from(&self, data: &ObservationBag) {
         // Validate compatibility before mutating any field so the copy is transactional and
-        // cannot panic partway through with a caller's lock held. Comparing magnitudes (not
-        // just lengths) rejects same-length histograms whose boundaries differ.
-        assert_eq!(self.bucket_magnitudes, data.bucket_magnitudes);
+        // cannot panic partway through with a caller's lock held. The pointer fast path avoids
+        // a `bcmp` for the common shared-slice case, including zero-length slices; distinct
+        // slices still compare by value and reject different same-length histograms.
+        if !ptr::eq(self.bucket_magnitudes, data.bucket_magnitudes) {
+            assert_eq!(self.bucket_magnitudes, data.bucket_magnitudes);
+        }
 
         self.count.store(data.count.get(), SYNC_BAG_ACCESS_ORDERING);
         self.sum.store(data.sum.get(), SYNC_BAG_ACCESS_ORDERING);
 
         let dirty = data.take_dirty_buckets();
         let mut dirty = self.drain_overflow_buckets(data, dirty);
+
+        if dirty == EMPTY_DIRTY_BITMAP {
+            return;
+        }
+
+        // Hoist the slice references for repeated indexed access below. A full-mask dense copy
+        // is worthwhile for multiple dirty buckets, but singleton masks retain the sparse loop.
+        let sources = &*data.bucket_counts;
+        let targets = &*self.bucket_counts;
+        if clear_lowest_set_bit(dirty) != EMPTY_DIRTY_BITMAP
+            && sources.len() < u64::BITS as usize
+            && dirty == (1_u64 << sources.len()).wrapping_sub(1)
+        {
+            for (target, source) in targets.iter().zip(sources) {
+                target.store(source.get(), SYNC_BAG_ACCESS_ORDERING);
+            }
+            return;
+        }
 
         // Iterate the remaining set bits one at a time.
         while let Some(bit) = dirty.lowest_one() {
@@ -296,11 +329,11 @@ impl ObservationBagSync {
             // SAFETY: Bit `i` (with `i < DIRTY_BUCKETS_OVERFLOW_INDEX`) is only set by
             // `ObservationBag::insert` when a bucket at exactly index `i` was modified, which
             // requires `i < data.bucket_counts.len()`.
-            let source = unsafe { data.bucket_counts.get_unchecked(i) };
+            let source = unsafe { sources.get_unchecked(i) };
             // SAFETY: The magnitudes are equal (asserted above) and each bag's bucket-count
             // length equals its magnitudes length, so `i` (in bounds for `data.bucket_counts`
             // as argued above) is also in bounds for `self.bucket_counts`.
-            let target = unsafe { self.bucket_counts.get_unchecked(i) };
+            let target = unsafe { targets.get_unchecked(i) };
             target.store(source.get(), SYNC_BAG_ACCESS_ORDERING);
         }
     }
@@ -342,7 +375,7 @@ impl ObservationBagSync {
         debug_assert_eq!(self.bucket_counts.len(), data.bucket_counts.len());
 
         let overflow_mask = 1_u64 << DIRTY_BUCKETS_OVERFLOW_INDEX;
-        if dirty & overflow_mask == 0 {
+        if dirty & overflow_mask == EMPTY_DIRTY_BITMAP {
             return dirty;
         }
 
