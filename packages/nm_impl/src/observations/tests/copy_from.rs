@@ -1,7 +1,54 @@
 #![allow(clippy::indexing_slicing, reason = "Panicking is acceptable in tests.")]
 
+use std::ptr;
+
 use crate::observations::DIRTY_BUCKETS_OVERFLOW_INDEX;
 use crate::{Magnitude, ObservationBag, ObservationBagSync, Observations};
+use testing::assert_panics;
+
+static EQUAL_SOURCE_MAGNITUDES: [Magnitude; 2] = [0, 10];
+static EQUAL_TARGET_MAGNITUDES: [Magnitude; 2] = [0, 10];
+static COMPATIBLE_MAGNITUDES: [Magnitude; 2] = [0, 11];
+static INCOMPATIBLE_MAGNITUDES: [Magnitude; 2] = [0, 10];
+
+#[test]
+fn copy_from_accepts_distinct_equal_bucket_slices() {
+    let source_magnitudes = &EQUAL_SOURCE_MAGNITUDES[..];
+    let target_magnitudes = &EQUAL_TARGET_MAGNITUDES[..];
+    assert!(!ptr::eq(source_magnitudes, target_magnitudes));
+
+    let source = ObservationBag::new(source_magnitudes);
+    source.insert(5, 2);
+    let target = ObservationBagSync::new(target_magnitudes);
+
+    target.copy_from(&source);
+
+    let snapshot = target.snapshot();
+    assert_eq!(snapshot.count, 2);
+    assert_eq!(snapshot.sum, 10);
+    assert_eq!(&*snapshot.bucket_counts, &[0, 2]);
+}
+
+#[test]
+fn copy_from_rejects_incompatible_bucket_slices_before_mutation() {
+    let source = ObservationBag::new(&COMPATIBLE_MAGNITUDES);
+    let incompatible_target = ObservationBagSync::new(&INCOMPATIBLE_MAGNITUDES);
+    source.insert(5, 2);
+
+    assert_panics(|| incompatible_target.copy_from(&source));
+
+    let incompatible_snapshot = incompatible_target.snapshot();
+    assert_eq!(incompatible_snapshot.count, 0);
+    assert_eq!(incompatible_snapshot.sum, 0);
+    assert_eq!(&*incompatible_snapshot.bucket_counts, &[0, 0]);
+
+    let compatible_target = ObservationBagSync::new(&COMPATIBLE_MAGNITUDES);
+    compatible_target.copy_from(&source);
+    let snapshot = compatible_target.snapshot();
+    assert_eq!(snapshot.count, 2);
+    assert_eq!(snapshot.sum, 10);
+    assert_eq!(&*snapshot.bucket_counts, &[0, 2]);
+}
 
 #[test]
 fn copy_from_transfers_non_empty_bucket_counts() {

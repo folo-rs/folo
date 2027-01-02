@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::hint::cold_path;
 use std::iter;
+use std::ptr;
 use std::sync::atomic::{self, AtomicI64, AtomicU64};
 
 use crate::Magnitude;
@@ -61,7 +62,12 @@ fn select_bucket(bucket_magnitudes: &[Magnitude], magnitude: Magnitude) -> Optio
 ///
 /// This variant is intended for single-threaded use, though may be shared on that
 /// thread via `Rc` or similar mechanisms as it uses interior mutability.
+///
+/// Cache-line alignment avoids hardware-prefetch amplification from a sub-cache-line
+/// mimalloc stride during idle registry scans. This trades a larger per-event `Rc`
+/// allocation for more efficient idle scans.
 #[derive(Debug)]
+#[repr(align(64))]
 pub(crate) struct ObservationBag {
     count: Cell<u64>,
     sum: Cell<i64>,
@@ -266,11 +272,17 @@ impl ObservationBagSync {
     /// # Panics
     ///
     /// Panics if the bags have incompatible bucket magnitudes.
+    // Benchmarks show this same-crate hot path is not reliably inlined, so provide an
+    // explicit hint for eliminating the call overhead.
+    #[inline]
     pub(crate) fn copy_from(&self, data: &ObservationBag) {
         // Validate compatibility before mutating any field so the copy is transactional and
-        // cannot panic partway through with a caller's lock held. Comparing magnitudes (not
-        // just lengths) rejects same-length histograms whose boundaries differ.
-        assert_eq!(self.bucket_magnitudes, data.bucket_magnitudes);
+        // cannot panic partway through with a caller's lock held. The pointer fast path avoids
+        // a `bcmp` for the common shared-slice case, including zero-length slices; distinct
+        // slices still compare by value and reject different same-length histograms.
+        if !ptr::eq(self.bucket_magnitudes, data.bucket_magnitudes) {
+            assert_eq!(self.bucket_magnitudes, data.bucket_magnitudes);
+        }
 
         self.count.store(data.count.get(), SYNC_BAG_ACCESS_ORDERING);
         self.sum.store(data.sum.get(), SYNC_BAG_ACCESS_ORDERING);
